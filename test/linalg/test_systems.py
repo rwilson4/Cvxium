@@ -2837,6 +2837,119 @@ class SaddleSolveRefinedTest(unittest.TestCase):
             SchurComplementSaddleSystem(H, A).solve_refined(np.ones((8, 2)))
 
 
+def _exact_low_rank_solve(
+    eta: npt.NDArray[np.float64],
+    kappa: npt.NDArray[np.float64],
+    d: npt.NDArray[np.float64],
+    b: npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64]:
+    """Solve (diag(eta) + kappa diag(d) kappa^T) x = b exactly, then round.
+
+    Unlike ``_exact_solve``, H is formed in rational arithmetic from its factors, so
+    the reference is the system the ``LowRankUpdatedSystem`` represents, not its
+    rounded dense form, which is where the Woodbury solve's error lives.
+    """
+    n, p = kappa.shape
+    k = [[Fraction(float(kappa[i, j])) for j in range(p)] for i in range(n)]
+    dq = [Fraction(float(v)) for v in d]
+    rows = []
+    for i in range(n):
+        row = [
+            sum((k[i][c] * dq[c] * k[j][c] for c in range(p)), Fraction(0))
+            for j in range(n)
+        ]
+        row[i] += Fraction(float(eta[i]))
+        rows.append([*row, Fraction(float(b[i]))])
+    for c in range(n):
+        pivot = max(range(c, n), key=lambda i: abs(rows[i][c]))
+        rows[c], rows[pivot] = rows[pivot], rows[c]
+        for i in range(c + 1, n):
+            factor = rows[i][c] / rows[c][c]
+            rows[i] = [a - factor * q for a, q in zip(rows[i], rows[c], strict=True)]
+    x = [Fraction(0)] * n
+    for i in reversed(range(n)):
+        tail = sum((rows[i][j] * x[j] for j in range(i + 1, n)), Fraction(0))
+        x[i] = (rows[i][n] - tail) / rows[i][i]
+    return np.array([float(v) for v in x])
+
+
+class WideLowRankUpdateTest(unittest.TestCase):
+    """An update at least as wide as the dimension is factored directly (#74).
+
+    Near the end of an interior-point solve with more linear rows than variables,
+    H = diag(eta) + G^T diag(d) G with d spanning 20 or more orders of magnitude. The
+    Woodbury capacitance matrix is then p x p with p - n unit eigenvalues beside ones
+    above 1e16, which rounding erases, and the step came out wrong by more than its
+    own size in the local norm while H was well conditioned.
+    """
+
+    @staticmethod
+    def _stiff_and_soft(
+        n: int = 12, p: int = 36, seed: int = 0
+    ) -> tuple[
+        npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+    ]:
+        """Half the columns at d = 1e17 (spanning R^n), half at 1e-2; eta = 1."""
+        rng = np.random.default_rng(seed)
+        kappa = rng.standard_normal((n, p))
+        d = np.where(np.arange(p) < p // 2, 1e17, 1e-2)
+        return np.ones(n), kappa, d
+
+    def test_the_solve_matches_exact_arithmetic(self) -> None:
+        eta, kappa, d = self._stiff_and_soft()
+        b = np.random.default_rng(1).standard_normal(eta.size)
+        system = LowRankUpdatedSystem(DiagonalSystem(eta), kappa, d)
+        x = system.solve(b)
+        exact = _exact_low_rank_solve(eta, kappa, d, b)
+        H = np.diag(eta) + (kappa * d) @ kappa.T
+        error = x - exact
+
+        def local(v: npt.NDArray[np.float64]) -> float:
+            return float(np.sqrt(v @ H @ v))
+
+        self.assertLess(np.linalg.cond(H), 1e4)  # H itself is benign
+        self.assertLess(local(error) / local(exact), 1e-10)
+        np.testing.assert_allclose(x, exact, rtol=1e-10, atol=0.0)
+
+    def test_a_matrix_right_hand_side_is_solved_column_by_column(self) -> None:
+        eta, kappa, d = self._stiff_and_soft()
+        B = np.random.default_rng(2).standard_normal((eta.size, 3))
+        system = LowRankUpdatedSystem(DiagonalSystem(eta), kappa, d)
+        X = system.solve(B)
+        for j in range(3):
+            np.testing.assert_allclose(X[:, j], system.solve(B[:, j]), rtol=1e-12)
+        np.testing.assert_allclose(system.multiply(X), B, rtol=1e-8, atol=1e-8)
+
+    def test_it_certifies_positive_definiteness(self) -> None:
+        eta, kappa, d = self._stiff_and_soft()
+        self.assertTrue(
+            LowRankUpdatedSystem(DiagonalSystem(eta), kappa, d).is_positive_definite()
+        )
+
+    @parameterized.expand(
+        [
+            ("wide_pure_update", 36, False, True),
+            ("square_pure_update", 12, False, True),
+            ("narrow_pure_update", 8, False, False),
+            ("wide_downdate", 36, True, False),
+        ]
+    )
+    def test_only_a_wide_pure_update_takes_the_direct_factor(
+        self, _name: str, p: int, downdate: bool, direct: bool
+    ) -> None:
+        rng = np.random.default_rng(3)
+        n = 12
+        kappa = rng.standard_normal((n, p))
+        d = np.full(p, 0.5)
+        if downdate:
+            d[0] = -1e-3
+        system = LowRankUpdatedSystem(DiagonalSystem(np.full(n, 10.0)), kappa, d)
+        system.solve(np.ones(n))
+        self.assertEqual(
+            isinstance(system._prep, systems_module._StackedDiagonalFactor), direct
+        )
+
+
 class SemidefiniteBaseLowRankUpdateTest(unittest.TestCase):
     """A low-rank update to a base with zero entries is solved directly (issue #31).
 
