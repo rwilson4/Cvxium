@@ -1,14 +1,18 @@
 """Every Cvxium logger has to hang off the `cvxium` root."""
 
 import importlib
+import io
+import itertools
 import logging
 import pkgutil
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import cvxium
 from cvxium.diagnostics import handlers
+from cvxium.solvers.optimization import _configure_verbose_logging
 
 
 class LoggerNamespaceTest(unittest.TestCase):
@@ -366,3 +370,118 @@ class EnableLoggingTest(unittest.TestCase):
                 if handler not in saved[0]:
                     handler.close()
             other.handlers, other.level, other.propagate = saved
+
+
+class VerboseLoggingTest(unittest.TestCase):
+    """`verbose=True` prints each record once, whoever else is listening (#62).
+
+    The verbose console handler used to check only the `cvxium` logger's own
+    handlers, so a console handler on the root (`logging.basicConfig`, a
+    notebook, a harness) received every propagated record too, and each line
+    printed twice.
+    """
+
+    def setUp(self) -> None:
+        self._log = logging.getLogger("cvxium")
+        self._root = logging.getLogger()
+        self._saved = (list(self._log.handlers), self._log.level, self._log.propagate)
+        self._saved_root = (list(self._root.handlers), self._root.level)
+        self._stderr = io.StringIO()
+        patcher = unittest.mock.patch("sys.stderr", self._stderr)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Keep only the NullHandler placeholder, as on a fresh import.
+        self._log.handlers = [
+            h for h in self._log.handlers if isinstance(h, logging.NullHandler)
+        ]
+        self._log.setLevel(logging.NOTSET)
+        self._log.propagate = True
+        self._root.handlers = []
+        self._root.setLevel(logging.WARNING)
+
+    def tearDown(self) -> None:
+        saved_handlers, level, propagate = self._saved
+        for handler in self._log.handlers + self._root.handlers:
+            if handler not in saved_handlers and handler not in self._saved_root[0]:
+                handler.close()
+        self._log.handlers = saved_handlers
+        self._log.setLevel(level)
+        self._log.propagate = propagate
+        self._root.handlers, root_level = self._saved_root
+        self._root.setLevel(root_level)
+
+    def _emit(self) -> int:
+        """Log one INFO and one DEBUG record; return how often the INFO line printed."""
+        logging.getLogger("cvxium.optimization").info("centering step 1")
+        logging.getLogger("cvxium.optimization").debug("newton step 1")
+        return self._stderr.getvalue().count("centering step 1")
+
+    def test_alone_it_adds_one_console_handler(self) -> None:
+        _configure_verbose_logging()
+        _configure_verbose_logging()  # a second solver: still one handler
+        self.assertEqual(self._emit(), 1)
+        self.assertIn("newton step 1", self._stderr.getvalue())
+
+    def test_a_root_console_handler_is_not_duplicated(self) -> None:
+        """`basicConfig` leaves the root at WARNING; verbose records still show."""
+        self._root.addHandler(logging.StreamHandler())  # writes to the patched stderr
+        _configure_verbose_logging()
+        self.assertEqual(self._emit(), 1)
+        self.assertIn("newton step 1", self._stderr.getvalue())
+        self.assertTrue(self._log.propagate)
+
+    def test_a_root_file_handler_still_gets_a_console_handler(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "root.log"
+            file_handler = logging.FileHandler(path)
+            self._root.addHandler(file_handler)
+            _configure_verbose_logging()
+            self.assertEqual(self._emit(), 1)
+            file_handler.flush()
+            # The file keeps receiving records: propagation is untouched.
+            self.assertIn("centering step 1", path.read_text())
+            self._root.removeHandler(file_handler)
+            file_handler.close()
+
+    def test_an_application_handler_on_cvxium_keeps_its_level(self) -> None:
+        handler = logging.StreamHandler(io.StringIO())
+        self._log.addHandler(handler)
+        self._log.setLevel(logging.INFO)
+        _configure_verbose_logging()
+        self.assertEqual(self._log.level, logging.INFO)
+        self.assertEqual(
+            [h for h in self._log.handlers if not isinstance(h, logging.NullHandler)],
+            [handler],
+        )
+
+    def test_a_verbose_solve_prints_each_line_once_under_basic_config(self) -> None:
+        """End to end, the issue's reproduction with a root console handler."""
+        import numpy as np
+
+        from cvxium import (
+            BarrierSolver,
+            BoundsConstraintLayer,
+            DiagonalSystem,
+            ObservabilitySettings,
+            OptimizationSettings,
+            Problem,
+            QuadraticObjective,
+        )
+
+        self._root.addHandler(logging.StreamHandler())
+        n = 3
+        problem = Problem.minimize(
+            QuadraticObjective(
+                c=-np.ones(n), hessian_contribution=DiagonalSystem(np.ones(n))
+            )
+        ).subject_to(ineq=[BoundsConstraintLayer(lb=0.0, ub=1.0, dimension=n)])
+        settings = OptimizationSettings(
+            observability=ObservabilitySettings(verbose=True)
+        )
+        problem.solve(solver=BarrierSolver(settings), x0=np.full(n, 0.5))
+        lines = [line.strip() for line in self._stderr.getvalue().splitlines()]
+        lines = [line for line in lines if line]
+        self.assertIn("Starting IPM (_BarrierAdapter)", lines)
+        self.assertEqual(lines.count("Starting IPM (_BarrierAdapter)"), 1)
+        repeated = [a for a, b in itertools.pairwise(lines) if a == b]
+        self.assertEqual(repeated, [])
