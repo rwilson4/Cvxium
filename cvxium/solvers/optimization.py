@@ -21,6 +21,7 @@ centering-step outcomes into ``SolveResult`` objects. The solver settings live i
 
 import logging
 import math
+import sys
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
@@ -67,11 +68,21 @@ def _configure_verbose_logging() -> None:
     level to ``DEBUG``, so both ``INFO`` records (centering steps) and ``DEBUG`` records
     (Newton steps, line search) are shown.
 
-    A no-op when the ``cvxium`` logger already has a ``logging.StreamHandler`` other
-    than a ``NullHandler`` (a ``FileHandler`` counts, being a ``StreamHandler``
-    subclass): the application has then configured logging itself. A handler of another
-    type, such as an ``IterationHandler``, does not count, so the console handler is
-    still added.
+    The handler is not added when the application has configured logging itself:
+    1. The ``cvxium`` logger already has a ``logging.StreamHandler`` other than a
+       ``NullHandler`` (a ``FileHandler`` counts, being a ``StreamHandler``
+       subclass). A handler of another type, such as an ``IterationHandler``, does
+       not count.
+    2. A logger the records propagate to (``root``, after ``logging.basicConfig``,
+       say) has a handler writing to the console, ``sys.stderr`` or ``sys.stdout``.
+       That handler already prints every ``cvxium`` record, so a second one would
+       print each line twice (issue #62). Its own level and format then decide what
+       is shown. A file handler there does not count: file and console are not
+       duplicates, and ``propagate`` is left alone so it keeps receiving records.
+    In the first case the function changes nothing, so the application's level
+    stands. In the second the ``cvxium`` level is still raised to ``DEBUG``: it is
+    usually unset there and would inherit the root's (``WARNING`` by default), which
+    hides the verbose records.
 
     """
     parent = logging.getLogger("cvxium")
@@ -79,11 +90,44 @@ def _configure_verbose_logging() -> None:
         isinstance(h, logging.StreamHandler) and not isinstance(h, logging.NullHandler)
         for h in parent.handlers
     )
-    if not has_real_handler:
+    if has_real_handler:
+        return
+    if not _propagates_to_console(parent):
         handler = logging.StreamHandler()
         handler.setFormatter(logging.Formatter("%(message)s"))
         parent.addHandler(handler)
-        parent.setLevel(logging.DEBUG)
+    parent.setLevel(logging.DEBUG)
+
+
+def _propagates_to_console(log: logging.Logger) -> bool:
+    """Whether a record logged on ``log`` propagates to an ancestor's console handler.
+
+    Parameters
+    ----------
+     log : logging.Logger
+        The logger whose records are followed up the hierarchy.
+
+    Returns
+    -------
+     console : bool
+        True when an ancestor reached through ``propagate`` has a ``StreamHandler``
+        (not a ``FileHandler``) writing to ``sys.stderr`` or ``sys.stdout``.
+
+    """
+    consoles = (sys.stderr, sys.stdout, sys.__stderr__, sys.__stdout__)
+    current: logging.Logger | None = log
+    while current is not None and current.propagate:
+        current = current.parent
+        if current is None:
+            break
+        for h in current.handlers:
+            if (
+                isinstance(h, logging.StreamHandler)
+                and not isinstance(h, logging.FileHandler)
+                and any(h.stream is stream for stream in consoles if stream is not None)
+            ):
+                return True
+    return False
 
 
 # Relative rounding allowance when comparing a dual value against a feasible

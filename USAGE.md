@@ -819,7 +819,10 @@ it, that the derivative methods use.
 ### 8a. Console output
 
 `ObservabilitySettings(verbose=True)` attaches a console handler to the
-`cvxium` logger:
+`cvxium` logger. When the records already reach a console handler, such
+as the root's after `logging.basicConfig()`, it attaches none (only
+raising the `cvxium` level to `DEBUG`), so each line prints once in that
+handler's format:
 
 ```text
   Starting IPM (_BarrierAdapter)
