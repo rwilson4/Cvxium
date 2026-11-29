@@ -43,6 +43,13 @@ def _empty_interior_problem() -> Problem:
 
     The feasible set is nonempty with no interior; the barrier's Phase I breaks
     down in its line search ("not a descent direction").
+
+    That breakdown comes from inaccurate Newton steps, not from the problem: near the
+    boundary the Woodbury solve of its Hessian, an update narrower than the dimension,
+    loses the step (issue #78, closed as won't fix for now). Solved accurately, Phase
+    I reaches the same marginal verdict without breaking down. The two tests below
+    that need the breakdown itself depend on that inaccuracy; if #78 is fixed they
+    need another way to force a Phase I breakdown, such as a patched Newton step.
     """
     n = 5
     rng = np.random.default_rng(0)
@@ -132,6 +139,7 @@ class Phase1BreakdownVerdictTest(unittest.TestCase):
     def test_the_barrier_verdict_keeps_the_breakdown_and_the_last_iterate(
         self,
     ) -> None:
+        """Relies on #78's inaccurate solves to break down (see the problem's note)."""
         problem = _empty_interior_problem()
         with self.assertRaises(ProblemMarginallyFeasibleError) as ctx:
             problem.solve(solver=BarrierSolver())
@@ -145,7 +153,10 @@ class Phase1BreakdownVerdictTest(unittest.TestCase):
         self.assertIn("last Phase I iterate", result.message)
 
     def test_continue_lets_the_barrier_breakdown_propagate(self) -> None:
-        """``continue`` wants a best-effort point, which a breakdown cannot give."""
+        """``continue`` wants a best-effort point, which a breakdown cannot give.
+
+        Relies on #78's inaccurate solves to break down (see the problem's note).
+        """
         with self.assertRaises(InteriorPointMethodError) as ctx:
             _empty_interior_problem().solve(
                 solver=BarrierSolver(), on_infeasible="continue"
