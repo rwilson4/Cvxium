@@ -1274,8 +1274,11 @@ class LowRankUpdatedSystem(MatrixSystem):
     O(n p), or two when the update dominates the base, as near the boundary of an
     interior-point method: there the one-pass Woodbury formula cancels catastrophically,
     and a second pass on the data with the update's share removed restores the accuracy
-    (see ``_apply_rank_p_update``). A multiply is the base multiply plus O(n p). The
-    preparation is cached, so
+    (see ``_apply_rank_p_update``). A positive diagonal base with a pure update at
+    least as wide as the dimension, p ≥ n (a linear layer with more rows than
+    variables), is the exception: there Woodbury is both slower and, near the boundary,
+    inaccurate, so H is factored directly instead (``_StackedDiagonalFactor``, issue
+    #74). A multiply is the base multiply plus O(n p). The preparation is cached, so
     the solves of one Newton step share one capacitance factorization (and, through the
     base's own cache, one base factorization).
 
@@ -1309,7 +1312,11 @@ class LowRankUpdatedSystem(MatrixSystem):
         # reused across the solves of one Newton step. Safe because the matrix
         # is immutable (see BandedSystem).
         self._prep: (
-            _RankOneUpdatePrep | _RankPUpdatePrep | _SemidefiniteDiagonalBase | None
+            _RankOneUpdatePrep
+            | _RankPUpdatePrep
+            | _SemidefiniteDiagonalBase
+            | _StackedDiagonalFactor
+            | None
         ) = None
 
     @property
@@ -1336,20 +1343,27 @@ class LowRankUpdatedSystem(MatrixSystem):
 
     def _ensure_prep(
         self,
-    ) -> _RankOneUpdatePrep | _RankPUpdatePrep | _SemidefiniteDiagonalBase:
+    ) -> (
+        _RankOneUpdatePrep
+        | _RankPUpdatePrep
+        | _SemidefiniteDiagonalBase
+        | _StackedDiagonalFactor
+    ):
         """Compute and cache the Woodbury preparation, or return the cached copy.
 
         Shared by ``solve`` and ``is_positive_definite``, so the choice of path and the
         scalar-weight conversion live in one place. A single column uses the rank-one
         (Sherman-Morrison) preparation. A diagonal base that vanishes on some
         coordinates, a ``ZeroSystem`` included, has no solve for the Woodbury identity
-        to start from, and takes ``_SemidefiniteDiagonalBase`` instead.
+        to start from, and takes ``_SemidefiniteDiagonalBase`` instead. A positive
+        diagonal base with a pure update at least as wide as the dimension takes
+        ``_StackedDiagonalFactor``, which factors H itself (issue #74).
 
         Returns
         -------
-         prep : _RankOneUpdatePrep | _RankPUpdatePrep | _SemidefiniteDiagonalBase
-            The right-hand-side-independent Woodbury data, or the semidefinite-base
-            factorization.
+         prep : _RankOneUpdatePrep | _RankPUpdatePrep | _SemidefiniteDiagonalBase | _StackedDiagonalFactor
+            The right-hand-side-independent Woodbury data, or a direct factorization
+            of H.
 
         Raises
         ------
@@ -1370,9 +1384,18 @@ class LowRankUpdatedSystem(MatrixSystem):
                     self._kappa[:, 0], self._base.solve, d=d
                 )
             else:
-                self._prep = _prepare_rank_p_update(
-                    self._kappa, self._base.solve, d=self._d
-                )
+                diagonal = _diagonal_entries(self._base)
+                pure = self._d is None or bool(np.all(self._d > 0))
+                if (
+                    diagonal is not None
+                    and pure
+                    and self._kappa.shape[1] >= self._kappa.shape[0]
+                ):
+                    self._prep = _StackedDiagonalFactor(diagonal, self._kappa, self._d)
+                else:
+                    self._prep = _prepare_rank_p_update(
+                        self._kappa, self._base.solve, d=self._d
+                    )
         return self._prep
 
     def solve(self, b: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
@@ -1400,7 +1423,7 @@ class LowRankUpdatedSystem(MatrixSystem):
 
         """
         prep = self._ensure_prep()
-        if isinstance(prep, _SemidefiniteDiagonalBase):
+        if isinstance(prep, _SemidefiniteDiagonalBase | _StackedDiagonalFactor):
             return prep.solve(b)
         if isinstance(prep, _RankOneUpdatePrep):
             return _apply_rank_one_update(b, prep, self._base.solve)
@@ -1666,6 +1689,71 @@ def _diagonal_entries(system: MatrixSystem) -> npt.NDArray[np.float64] | None:
             return None
         return np.concatenate([none_throws(block) for block in blocks])
     return None
+
+
+class _StackedDiagonalFactor:
+    """Solve H = diag(η) + κ diag(d) κ^T, η > 0, d > 0, by factoring H itself.
+
+    For an update at least as wide as the dimension, p ≥ M, the Woodbury identity is
+    the expensive way round, O(M p^2 + p^3) against O(M^2 p) here, and the inaccurate
+    one: its p × p capacitance matrix has p - M unit eigenvalues, which rounding
+    erases beside the large ones once d spans the 20 or more orders of magnitude of an
+    interior-point method's last steps (issue #74). Instead, with
+    κ_eq = κ diag(d)^{1/2}, H = N^T N for N the stack of diag(η)^{1/2} over κ_eq^T,
+    so the QR factorization N = Q R gives H = R^T R without forming H, and a solve is
+    two triangular solves, accurate to about ε cond(H).
+
+    Parameters
+    ----------
+     eta : npt.NDArray[np.float64]
+        The base's diagonal, of length M, positive.
+     kappa : npt.NDArray[np.float64]
+        The update factor κ, of shape (M, p).
+     d : npt.NDArray[np.float64] | None
+        The weights, of length p, positive, or ``None`` for unit weights.
+
+    Raises
+    ------
+     NewtonStepError
+        When an entry is non-finite, or R is singular to working precision.
+
+    """
+
+    def __init__(
+        self,
+        eta: npt.NDArray[np.float64],
+        kappa: npt.NDArray[np.float64],
+        d: npt.NDArray[np.float64] | None,
+    ) -> None:
+        kappa_eq = kappa if d is None else kappa * np.sqrt(d)
+        if not (np.all(np.isfinite(kappa_eq)) and np.all(np.isfinite(eta))):
+            raise NewtonStepError("H has non-finite entries.")
+        stacked = np.vstack([np.diag(np.sqrt(eta)), kappa_eq.T])
+        # numpy's stubs type mode="r" as the full QR result; it returns R alone.
+        r = np.asarray(np.linalg.qr(stacked, mode="r"), dtype=np.float64)
+        diag = np.abs(np.diag(r))
+        if not diag.min() > eta.size * _EPS * diag.max():
+            raise NewtonStepError(
+                "H is singular or nearly singular to working precision."
+            )
+        self._r = r
+
+    def solve(self, b: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Solve H x = b with two triangular solves.
+
+        Parameters
+        ----------
+         b : npt.NDArray[np.float64]
+            Right-hand side, a vector of length M or a matrix with M rows.
+
+        Returns
+        -------
+         x : npt.NDArray[np.float64]
+            The solution, of the same shape as ``b``.
+
+        """
+        y = linalg.solve_triangular(self._r, b, trans="T")
+        return np.asarray(linalg.solve_triangular(self._r, y), dtype=np.float64)
 
 
 class _SemidefiniteDiagonalBase:
