@@ -1316,6 +1316,7 @@ class LowRankUpdatedSystem(MatrixSystem):
             | _RankPUpdatePrep
             | _SemidefiniteDiagonalBase
             | _StackedDiagonalFactor
+            | DenseSystem
             | None
         ) = None
 
@@ -1348,6 +1349,7 @@ class LowRankUpdatedSystem(MatrixSystem):
         | _RankPUpdatePrep
         | _SemidefiniteDiagonalBase
         | _StackedDiagonalFactor
+        | DenseSystem
     ):
         """Compute and cache the Woodbury preparation, or return the cached copy.
 
@@ -1357,11 +1359,14 @@ class LowRankUpdatedSystem(MatrixSystem):
         coordinates, a ``ZeroSystem`` included, has no solve for the Woodbury identity
         to start from, and takes ``_SemidefiniteDiagonalBase`` instead. A positive
         diagonal base with a pure update at least as wide as the dimension takes
-        ``_StackedDiagonalFactor``, which factors H itself (issue #74).
+        ``_StackedDiagonalFactor``, which factors H itself (issue #74). When the
+        structured preparation fails on a dense base, which a singular one does, the
+        update is folded into it and H is factored densely (``_folded_dense``, issue
+        #61).
 
         Returns
         -------
-         prep : _RankOneUpdatePrep | _RankPUpdatePrep | _SemidefiniteDiagonalBase | _StackedDiagonalFactor
+         prep : _RankOneUpdatePrep | _RankPUpdatePrep | _SemidefiniteDiagonalBase | _StackedDiagonalFactor | DenseSystem
             The right-hand-side-independent Woodbury data, or a direct factorization
             of H.
 
@@ -1375,28 +1380,86 @@ class LowRankUpdatedSystem(MatrixSystem):
 
         """
         if self._prep is None:
-            eta = _semidefinite_diagonal(self._base)
-            if eta is not None:
-                self._prep = _SemidefiniteDiagonalBase(eta, self._kappa, self._d)
-            elif self._kappa.shape[1] == 1:
-                d = None if self._d is None else float(self._d[0])
-                self._prep = _prepare_rank_one_update(
-                    self._kappa[:, 0], self._base.solve, d=d
-                )
-            else:
-                diagonal = _diagonal_entries(self._base)
-                pure = self._d is None or bool(np.all(self._d > 0))
-                if (
-                    diagonal is not None
-                    and pure
-                    and self._kappa.shape[1] >= self._kappa.shape[0]
-                ):
-                    self._prep = _StackedDiagonalFactor(diagonal, self._kappa, self._d)
-                else:
-                    self._prep = _prepare_rank_p_update(
-                        self._kappa, self._base.solve, d=self._d
-                    )
+            try:
+                self._prep = self._structured_prep()
+            except NewtonStepError:
+                folded = self._folded_dense()
+                if folded is None:
+                    raise
+                self._prep = folded
         return self._prep
+
+    def _structured_prep(
+        self,
+    ) -> (
+        _RankOneUpdatePrep
+        | _RankPUpdatePrep
+        | _SemidefiniteDiagonalBase
+        | _StackedDiagonalFactor
+    ):
+        """Choose and compute the structured preparation (see ``_ensure_prep``).
+
+        Returns
+        -------
+         prep : _RankOneUpdatePrep | _RankPUpdatePrep | _SemidefiniteDiagonalBase | _StackedDiagonalFactor
+            The preparation.
+
+        Raises
+        ------
+         NewtonStepError
+            As described in ``_ensure_prep``.
+
+        """
+        eta = _semidefinite_diagonal(self._base)
+        if eta is not None:
+            return _SemidefiniteDiagonalBase(eta, self._kappa, self._d)
+        if self._kappa.shape[1] == 1:
+            d = None if self._d is None else float(self._d[0])
+            return _prepare_rank_one_update(self._kappa[:, 0], self._base.solve, d=d)
+        diagonal = _diagonal_entries(self._base)
+        pure = self._d is None or bool(np.all(self._d > 0))
+        if (
+            diagonal is not None
+            and pure
+            and self._kappa.shape[1] >= self._kappa.shape[0]
+        ):
+            return _StackedDiagonalFactor(diagonal, self._kappa, self._d)
+        return _prepare_rank_p_update(self._kappa, self._base.solve, d=self._d)
+
+    def _folded_dense(self) -> DenseSystem | None:
+        """Fold the update into a dense base whose own solve failed (issue #61).
+
+        The Woodbury identity starts from a solve with the base, which a singular
+        dense base does not have, although H itself can be positive definite: a
+        quadratic objective with a rank-deficient Q under linear constraints, with
+        no bounds to add a diagonal, has the Hessian Q + G^T diag(d) G. A dense base
+        is already n x n, so forming H costs O(n^2 p) on top of the O(n^3)
+        factorization the base needed anyway, and Cholesky of the formed H settles
+        its definiteness directly.
+
+        Returns
+        -------
+         folded : DenseSystem | None
+            The dense H, already factored, or ``None`` when the base is not a
+            ``DenseSystem`` (and the original error stands).
+
+        Raises
+        ------
+         NewtonStepError
+            When the folded H is not positive definite either.
+
+        """
+        if not isinstance(self._base, DenseSystem):
+            return None
+        weighted = self._kappa if self._d is None else self._kappa * self._d
+        matrix = self._base._matrix + weighted @ self._kappa.T
+        folded = DenseSystem(0.5 * (matrix + matrix.T))
+        if not folded.is_positive_definite():
+            raise NewtonStepError(
+                "H is not positive definite: neither the dense base nor its sum "
+                "with the low-rank update has a Cholesky factorization."
+            )
+        return folded
 
     def solve(self, b: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         """Solve H x = b by a Woodbury correction to the base solve.
@@ -1423,7 +1486,9 @@ class LowRankUpdatedSystem(MatrixSystem):
 
         """
         prep = self._ensure_prep()
-        if isinstance(prep, _SemidefiniteDiagonalBase | _StackedDiagonalFactor):
+        if isinstance(
+            prep, _SemidefiniteDiagonalBase | _StackedDiagonalFactor | DenseSystem
+        ):
             return prep.solve(b)
         if isinstance(prep, _RankOneUpdatePrep):
             return _apply_rank_one_update(b, prep, self._base.solve)

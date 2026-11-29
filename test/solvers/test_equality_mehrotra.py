@@ -18,6 +18,7 @@ from __future__ import annotations
 import unittest
 
 import numpy as np
+from parameterized import parameterized
 
 from cvxium.linalg.systems import DenseSystem, DiagonalSystem
 from cvxium.problems.linear_constraints import (
@@ -117,13 +118,17 @@ class CentralPathDualsTest(unittest.TestCase):
 class FullSystemRefinementTest(unittest.TestCase):
     """The equality-path direction solves the unreduced KKT system near the boundary."""
 
-    def test_full_kkt_residual_is_small_with_near_active_rows(self) -> None:
+    @parameterized.expand([("nonsingular_q", 0.1), ("singular_q", 0.0)])
+    def test_full_kkt_residual_is_small_with_near_active_rows(
+        self, _name: str, ridge: float
+    ) -> None:
         rng = np.random.default_rng(9)
         n, m = 12, 20
         F = rng.standard_normal((n, 4))
-        # Nonsingular: the layer's Hessian is a low-rank update on the objective's
-        # DenseSystem, which must factor on its own (bounds do that in practice).
-        Q = F @ F.T + 0.1 * np.eye(n)
+        # With ridge = 0, Q has rank 4: the layer's Hessian is a low-rank update on
+        # a singular DenseSystem, which is folded into it (issue #61; this test once
+        # needed a nonsingular Q to avoid it).
+        Q = F @ F.T + ridge * np.eye(n)
         G = rng.standard_normal((m, n))
         x = rng.uniform(0.5, 1.5, n)
         slack = np.where(np.arange(m) < 8, 1e-9, 1.0)  # eight rows nearly active

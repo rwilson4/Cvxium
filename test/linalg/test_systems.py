@@ -2950,6 +2950,65 @@ class WideLowRankUpdateTest(unittest.TestCase):
         )
 
 
+class SingularDenseBaseLowRankUpdateTest(unittest.TestCase):
+    """A low-rank update on a singular dense base is folded into it (#61).
+
+    The Woodbury solve starts by factoring the base, and Cholesky of a singular Q
+    fails, although Q + G^T diag(d) G can be positive definite: a quadratic
+    objective with rank-deficient Q under linear constraints and no bounds. The
+    update is now folded into the dense base and the sum factored.
+    """
+
+    @staticmethod
+    def _system(
+        rows: int = 20, weights: npt.NDArray[np.float64] | None = None
+    ) -> tuple[LowRankUpdatedSystem, npt.NDArray[np.float64]]:
+        """Issue #61's reproduction: Q of rank 4 in R^12, plus G^T diag(d) G."""
+        rng = np.random.default_rng(0)
+        n = 12
+        F = rng.standard_normal((n, 4))
+        Q = F @ F.T
+        G = rng.standard_normal((rows, n))
+        d = np.ones(rows) if weights is None else weights
+        H = DenseSystem(Q).plus(ZeroSystem(n).low_rank_update(G.T, d))
+        assert isinstance(H, LowRankUpdatedSystem)
+        return H, Q + (G.T * d) @ G
+
+    def test_the_sum_is_solved(self) -> None:
+        H, dense = self._system()
+        b = np.random.default_rng(1).standard_normal(12)
+        np.testing.assert_allclose(H.solve(b), np.linalg.solve(dense, b), rtol=1e-10)
+        B = np.random.default_rng(2).standard_normal((12, 3))
+        np.testing.assert_allclose(H.solve(B), np.linalg.solve(dense, B), rtol=1e-10)
+        self.assertTrue(H.is_positive_definite())
+
+    def test_a_singular_sum_still_raises_and_says_so(self) -> None:
+        # 4 + 6 < 12: the update cannot lift the base's 8-dimensional null space.
+        H, _ = self._system(rows=6)
+        with self.assertRaisesRegex(NewtonStepError, "neither the dense base nor"):
+            H.solve(np.ones(12))
+        self.assertFalse(H.is_positive_definite())
+
+    def test_a_downdate_that_breaks_definiteness_raises(self) -> None:
+        weights = np.ones(20)
+        weights[0] = -1e6
+        H, _ = self._system(weights=weights)
+        with self.assertRaises(NewtonStepError):
+            H.solve(np.ones(12))
+
+    def test_a_nonsingular_dense_base_keeps_the_woodbury_path(self) -> None:
+        rng = np.random.default_rng(3)
+        Q = _random_spd(12, 3)
+        G = rng.standard_normal((5, 12))
+        H = DenseSystem(Q).plus(ZeroSystem(12).low_rank_update(G.T, np.ones(5)))
+        assert isinstance(H, LowRankUpdatedSystem)
+        b = rng.standard_normal(12)
+        np.testing.assert_allclose(
+            H.solve(b), np.linalg.solve(Q + G.T @ G, b), rtol=1e-10
+        )
+        self.assertNotIsInstance(H._prep, DenseSystem)
+
+
 class SemidefiniteBaseLowRankUpdateTest(unittest.TestCase):
     """A low-rank update to a base with zero entries is solved directly (issue #31).
 
