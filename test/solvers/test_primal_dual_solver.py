@@ -39,6 +39,7 @@ from cvxium.problems.result import (
 )
 from cvxium.solvers.barrier_solver import (
     BarrierSolver,
+    _BarrierAdapter,
 )
 from cvxium.solvers.line_search import (
     fraction_to_boundary,
@@ -46,6 +47,7 @@ from cvxium.solvers.line_search import (
 from cvxium.solvers.optimization import (
     ProblemCertifiablyInfeasibleError,
     ProblemMarginallyFeasibleError,
+    _certifies_infeasibility,
 )
 from cvxium.solvers.primal_dual_solver import (
     PrimalDualSolver,
@@ -2014,3 +2016,68 @@ class EmptyInteriorPhase1Test(unittest.TestCase):
     ) -> None:
         with self.assertRaises(ProblemCertifiablyInfeasibleError):
             self._problem(gap=1e-5).solve(solver=solver())
+
+    @staticmethod
+    def _rounded_up_dual() -> Any:
+        """Patch Phase I dual values to max(true value, +1e-27), as rounding can.
+
+        Under one OpenBLAS kernel (``OPENBLAS_CORETYPE=Sandybridge``) the
+        primal-dual solve of the empty-interior problem ends with a dual value of
+        +1.3e-27 instead of a hair below zero, and a bare ``dual_value > 0`` test
+        certified the feasible problem infeasible (issue #70). The patch reproduces
+        that on any machine.
+        """
+        evaluate_dual = _BarrierAdapter.evaluate_dual
+
+        def rounded(self: _BarrierAdapter, *args: Any, **kwargs: Any) -> float:
+            value = evaluate_dual(self, *args, **kwargs)
+            if self._feasibility_threshold() is None:
+                return value
+            return max(value, 1e-27)
+
+        return patch.object(_BarrierAdapter, "evaluate_dual", rounded)
+
+    @parameterized.expand(
+        [("barrier", BarrierSolver), ("primal_dual", PrimalDualSolver)]
+    )
+    def test_a_rounding_level_positive_dual_is_no_certificate(
+        self, _name: str, solver: type[BarrierSolver] | type[PrimalDualSolver]
+    ) -> None:
+        with (
+            self._rounded_up_dual(),
+            self.assertRaises(ProblemMarginallyFeasibleError) as ctx,
+        ):
+            self._problem(gap=0.0).solve(solver=solver())
+        self.assertNotIsInstance(ctx.exception, ProblemCertifiablyInfeasibleError)
+
+    @parameterized.expand(
+        [("barrier", BarrierSolver), ("primal_dual", PrimalDualSolver)]
+    )
+    def test_a_real_certificate_clears_the_margin(
+        self, _name: str, solver: type[BarrierSolver] | type[PrimalDualSolver]
+    ) -> None:
+        with (
+            self._rounded_up_dual(),
+            self.assertRaises(ProblemCertifiablyInfeasibleError),
+        ):
+            self._problem(gap=1e-5).solve(solver=solver())
+
+
+class CertifiesInfeasibilityTest(unittest.TestCase):
+    """The shared infeasibility test needs a dual positive by more than rounding (#70)."""
+
+    @parameterized.expand(
+        [
+            ("rounding_level", 1.3e-27, 1e-8, False),
+            ("zero", 0.0, 0.0, False),
+            ("negative", -5e-8, 1e-8, False),
+            ("just_below_margin", 0.9e-9, 0.5, False),
+            ("just_above_margin", 1.1e-9, 0.5, True),
+            ("scaled_by_a_large_objective", 1e-6, 1e4, False),
+            ("thin_gap_certificate", 3.6e-4, 5.1e-4, True),
+        ]
+    )
+    def test_the_margin(
+        self, _name: str, dual: float, objective: float, certified: bool
+    ) -> None:
+        self.assertIs(_certifies_infeasibility(dual, objective), certified)

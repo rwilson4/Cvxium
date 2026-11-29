@@ -1843,14 +1843,15 @@ class _BarrierAdapter(InteriorPointMethodSolver):
         Raises
         ------
          ProblemCertifiablyInfeasibleError
-            When the dual value of ``result`` is strictly positive.
+            When the dual value of ``result`` is positive by more than rounding
+            (``_certifies_infeasibility``).
 
         """
         if self._is_infeasible_certified(result):
             raise ProblemCertifiablyInfeasibleError(
                 message=(
                     "Problem certifiably infeasible: dual value was "
-                    f"{result.dual_value} > 0.0"
+                    f"{result.dual_value} > 0"
                 ),
                 result=result,
             )

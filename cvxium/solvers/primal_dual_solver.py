@@ -67,6 +67,7 @@ from ..solvers.line_search import (
 )
 from ..solvers.optimization import (
     ProblemCertifiablyInfeasibleError,
+    _certifies_infeasibility,
     _dual_scale,
     _duals_from,
     _gap_scale,
@@ -1189,8 +1190,11 @@ class PrimalDualSolver(Solver):
         )
         # A positive dual value certifies infeasibility only for a Phase I problem,
         # whose objective is the slack (marked by a feasibility threshold); for any
-        # other problem it is just a positive lower bound on the optimal value.
-        if feasibility_threshold is not None and dual_value > 0.0:
+        # other problem it is just a positive lower bound on the optimal value. It
+        # must clear the rounding margin of ``_certifies_infeasibility`` (issue #70).
+        if feasibility_threshold is not None and _certifies_infeasibility(
+            dual_value, objective_value
+        ):
             trace.on_pd_done(
                 solver=solver_name,
                 nits=nit + 1,
