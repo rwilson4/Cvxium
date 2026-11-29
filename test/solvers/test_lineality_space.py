@@ -102,6 +102,16 @@ class LinealitySpaceTest(unittest.TestCase):
             reference.fun,
             delta=1e-5 * max(1.0, abs(reference.fun)),
         )
+        # The dual is certified, a valid lower bound on p*, rather than -inf: the
+        # barrier's multiplier correction once failed on the singular J^T W J of the
+        # lineality space, and its status fell back to the m / t surrogate (#84).
+        self.assertTrue(np.isfinite(result.dual_value), result.message)
+        self.assertLessEqual(
+            result.dual_value, reference.fun + 1e-9 * max(1.0, abs(reference.fun))
+        )
+        if solver is BarrierSolver:
+            self.assertIn("certified", result.message)
+            self.assertNotIn("surrogate", result.message)
 
     @parameterized.expand(SOLVERS)
     def test_an_unbounded_lp_is_certified(

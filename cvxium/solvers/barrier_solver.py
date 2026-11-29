@@ -83,6 +83,43 @@ _DUAL_REGION_DECREMENT_SQ_MAX: float = 0.68**2
 _SINGULAR_DAMPING: float = 1e-8
 
 
+def _singular_damping(
+    system: MatrixSystem, rhs: npt.NDArray[np.float64]
+) -> MatrixSystem | None:
+    """Return H + delta I for retrying a singular solve H y = rhs, or ``None``.
+
+    delta is ``_SINGULAR_DAMPING`` times the curvature rhs^T H rhs / rhs^T rhs along
+    the right-hand side. When H is singular only along directions orthogonal to
+    rhs (a lineality space, issue #71), the system is consistent and the damped
+    solve is its minimum-norm solution to a relative error of
+    delta / lambda_min(H on its range). Used by ``_BarrierAdapter.newton_step`` and
+    by the dual evaluator's multiplier correction (issue #84).
+
+    Parameters
+    ----------
+     system : MatrixSystem
+        The singular H.
+     rhs : npt.NDArray[np.float64]
+        The right-hand side of the failed solve.
+
+    Returns
+    -------
+     damped : MatrixSystem | None
+        H + delta I, or ``None`` when rhs is zero or the curvature along it is not
+        positive and finite, so no damping scale exists.
+
+    """
+    denominator = float(np.dot(rhs, rhs))
+    if not denominator > 0.0:
+        return None
+    curvature = float(np.dot(rhs, system.multiply(rhs))) / denominator
+    if not (np.isfinite(curvature) and curvature > 0.0):
+        return None
+    return system.plus(
+        DiagonalSystem(np.full(system.dimension, _SINGULAR_DAMPING * curvature))
+    )
+
+
 def _gradient_balance_t0(
     grad_f0: npt.NDArray[np.float64],
     grad_phi: npt.NDArray[np.float64],
@@ -1147,19 +1184,11 @@ class _BarrierAdapter(InteriorPointMethodSolver):
         try:
             return self._solve_newton_system(system, rhs, x)
         except NewtonStepError as e:
-            denominator = float(np.dot(rhs, rhs))
-            curvature = (
-                float(np.dot(rhs, system.multiply(rhs))) / denominator
-                if denominator > 0.0
-                else 0.0
-            )
-            if not (np.isfinite(curvature) and curvature > 0.0):
+            damped = _singular_damping(system, rhs)
+            if damped is None:
                 raise
-            damping = DiagonalSystem(
-                np.full(system.dimension, _SINGULAR_DAMPING * curvature)
-            )
             try:
-                return self._solve_newton_system(system.plus(damping), rhs, x)
+                return self._solve_newton_system(damped, rhs, x)
             except NewtonStepError:
                 raise e from None
 
@@ -1431,21 +1460,40 @@ class _BarrierAdapter(InteriorPointMethodSolver):
         # ``build_hessian_system`` weights each constraint by λ_i / (-f_i), so these
         # pseudo-multipliers give it the weights w.
         pseudo = weights * (-f)
+
+        def correction(
+            system: MatrixSystem,
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64] | None]:
+            if nu is None:
+                return system.solve(-r), None
+            return (
+                none_throws(self._problem.eq)
+                .saddle_system(system)
+                .solve(-r, np.zeros(nu.size))
+            )
+
         try:
             system = self._problem.build_hessian_system(
                 x, self._point(x), objective_scale, pseudo
             )
-            if nu is None:
-                y = system.solve(-r)
-                delta_nu = None
-            else:
-                y, delta_nu = (
-                    none_throws(self._problem.eq)
-                    .saddle_system(system)
-                    .solve(-r, np.zeros(nu.size))
-                )
         except NewtonStepError:
             return None
+        try:
+            y, delta_nu = correction(system)
+        except NewtonStepError:
+            # A Lagrangian with a lineality space (an LP whose free variables the
+            # rows do not pin down) makes J^T W J singular, but r lies in its range
+            # when the problem is bounded, so the system is consistent: retry it
+            # damped, as the Newton step does (issue #84). Any solution gives an
+            # exactly stationary correction; the stationarity and sign checks
+            # below decide whether it certifies.
+            try:
+                damped = _singular_damping(system, -r)
+                if damped is None:
+                    return None
+                y, delta_nu = correction(damped)
+            except NewtonStepError:
+                return None
         # A multiplier the correction pushes just below zero is clamped back; the
         # stationarity check below decides whether the clamped set still certifies.
         lmbda_corrected = np.maximum(
