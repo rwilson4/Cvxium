@@ -15,6 +15,8 @@ late in the solve.
 from __future__ import annotations
 
 import unittest
+from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import numpy.typing as npt
@@ -117,6 +119,62 @@ class SingularQuadraticTest(unittest.TestCase):
         primal_dual = problem.solve(solver=PrimalDualSolver())
         self.assertLessEqual(barrier.dual_value, primal_dual.objective_value + 1e-9)
         self.assertLessEqual(primal_dual.dual_value, barrier.objective_value + 1e-9)
+
+
+class FreeVariablesTest(unittest.TestCase):
+    """A singular Q with no bounds layer, so nothing adds a diagonal (#61).
+
+    The Hessian Q + G^T diag(d) G is then a low-rank update on the singular dense
+    base Q, whose Woodbury solve failed at the base's factorization although the sum
+    is positive definite. The solves still finished, but only through the singular
+    Newton step's damped retry (#71), which every Newton step then needed; the
+    update is now folded into the dense base instead.
+    """
+
+    @staticmethod
+    def _problem() -> Problem:
+        rng = np.random.default_rng(0)
+        n = 12
+        F = rng.standard_normal((n, 4))
+        G = rng.standard_normal((20, n))
+        x_c = rng.standard_normal(n)
+        return Problem.minimize(
+            QuadraticObjective(
+                c=rng.standard_normal(n), hessian_contribution=DenseSystem(F @ F.T)
+            )
+        ).subject_to(ineq=[LinearInequalityConstraintLayer(G, cu=G @ x_c + 1.0)])
+
+    def test_both_solvers_agree_with_certified_duals(self) -> None:
+        problem = self._problem()
+        barrier = problem.solve(solver=BarrierSolver())
+        primal_dual = problem.solve(solver=PrimalDualSolver())
+        for result in (barrier, primal_dual):
+            self.assertIn(
+                result.status,
+                (SolveStatus.OPTIMAL, SolveStatus.ACCEPTABLE),
+                result.message,
+            )
+            self.assertTrue(np.isfinite(result.dual_value))
+        self.assertAlmostEqual(
+            barrier.objective_value, primal_dual.objective_value, delta=1e-6
+        )
+        self.assertLessEqual(barrier.dual_value, primal_dual.objective_value + 1e-9)
+        self.assertLessEqual(primal_dual.dual_value, barrier.objective_value + 1e-9)
+
+    def test_the_barrier_needs_no_damped_retry(self) -> None:
+        import cvxium.solvers.barrier_solver as barrier_module
+
+        calls: list[int] = []
+        damping = barrier_module._singular_damping
+
+        def counted(system: Any, rhs: npt.NDArray[np.float64]) -> Any:
+            calls.append(1)
+            return damping(system, rhs)
+
+        with patch.object(barrier_module, "_singular_damping", counted):
+            result = self._problem().solve(solver=BarrierSolver())
+        self.assertEqual(result.status, SolveStatus.OPTIMAL, result.message)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
