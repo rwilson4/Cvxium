@@ -37,6 +37,7 @@ from cvxium.solvers.barrier_solver import (
 )
 from cvxium.solvers.optimization import (
     _CenteringOutcome,
+    _certified_gap,
 )
 from cvxium.solvers.settings import (
     OptimizationSettings,
@@ -289,3 +290,63 @@ class WeakDualityTest(unittest.TestCase):
         self.assertTrue(all(g > 0.0 for g in gaps), gaps)
         np.testing.assert_allclose(result.dual_value, 4.9999, rtol=1e-9)
         np.testing.assert_allclose(result.suboptimality, 1e-4, rtol=1e-6)
+
+
+class CertifiedGapTest(unittest.TestCase):
+    """The status rests on the certified gap, not the m / t surrogate (#75).
+
+    The surrogate m / t is the duality gap of an exactly centered point; a barrier
+    iterate is only approximately centered, so it is no certificate. It once set the
+    status whenever it was the smaller of the two, so a result could report OPTIMAL
+    with a gap its own dual bound did not support (80 times the tolerance in #75's
+    example). It now stands in only when no dual is certified, and says so.
+    """
+
+    def _solve(self, dual_offset: float) -> SolveResult:
+        problem = Problem(
+            obj=QuadraticObjective(
+                c=-np.ones(3), hessian_contribution=DiagonalSystem(np.ones(3))
+            ),
+            ineq=[BoundsConstraintLayer(lb=0.0, dimension=3)],
+        )
+        adapter = _BarrierAdapter(problem=problem, settings=OptimizationSettings())
+
+        def scripted(
+            x: npt.NDArray[np.float64],
+            t: float,
+            last_step: bool,
+            outer_nit: int,
+        ) -> _CenteringOutcome:
+            # The objective falls step by step, as in a real solve, so the best
+            # primal is the last step, whose surrogate m / t is the smallest.
+            # The dual stays put at 5 - dual_offset.
+            objective = 5.0 + 1e-3 * 10.0 ** (-outer_nit)
+            return _result(objective, 5.0 - dual_offset, float(outer_nit))
+
+        with (
+            patch.object(adapter, "initialize_barrier_parameter", new=_pinned_t0),
+            patch.object(adapter, "centering_step", new=scripted),
+        ):
+            return adapter.solve(x0=np.full(3, 0.5))
+
+    def test_a_loose_certified_dual_is_not_rescued_by_the_surrogate(self) -> None:
+        # Certified gap 5e-5, between the 1e-6 tolerance and the soft one; the
+        # schedule runs to its end, where m / t is below the tolerance.
+        result = self._solve(dual_offset=5e-5)
+        self.assertEqual(result.status, SolveStatus.ACCEPTABLE, result.message)
+        np.testing.assert_allclose(result.suboptimality, 5e-5, rtol=1e-4)
+        self.assertIn("certified", result.message)
+        self.assertNotIn("surrogate", result.message)
+
+    def test_without_a_certified_dual_the_surrogate_stands_in_and_says_so(
+        self,
+    ) -> None:
+        result = self._solve(dual_offset=float("inf"))
+        self.assertEqual(result.status, SolveStatus.OPTIMAL, result.message)
+        self.assertIn("surrogate m / t", result.message)
+
+    def test_the_gap(self) -> None:
+        self.assertEqual(_certified_gap(5.0, 4.9, 1e-9), (5.0 - 4.9, False))
+        self.assertEqual(_certified_gap(5.0, 5.0 + 1e-12, 1e-9), (0.0, False))
+        self.assertEqual(_certified_gap(5.0, float("-inf"), 1e-9), (1e-9, True))
+        self.assertEqual(_certified_gap(5.0, float("nan"), 2e-9), (2e-9, True))

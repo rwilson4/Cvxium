@@ -153,6 +153,39 @@ def _weak_duality_slack(objective_value: float) -> float:
     return _WEAK_DUALITY_RTOL * max(1.0, abs(objective_value))
 
 
+def _certified_gap(
+    objective_value: float, dual_value: float, surrogate: float
+) -> tuple[float, bool]:
+    """Return the barrier's reported duality gap, and whether it is the surrogate.
+
+    The gap is the certified one, f0(x_best) - g_best, a proof by weak duality that
+    the best primal is within it of p*. The barrier surrogate m / t is exact only at
+    a perfectly centered point, so it is used only when no certified dual bound
+    exists (g_best = -inf, as when the dual evaluator cannot bound inf_x L, e.g. a
+    Lagrangian with a null space), and the caller flags it then (issue #75).
+
+    Parameters
+    ----------
+     objective_value : float
+        The best primal objective, an upper bound on p*.
+     dual_value : float
+        The best certified dual value, a lower bound on p*, or -inf.
+     surrogate : float
+        The surrogate gap m / t at the best primal's step.
+
+    Returns
+    -------
+     gap : float
+        The gap, clamped at 0 against rounding.
+     from_surrogate : bool
+        True when ``gap`` is the surrogate because the dual is not finite.
+
+    """
+    if math.isfinite(dual_value):
+        return max(0.0, objective_value - dual_value), False
+    return max(0.0, surrogate), True
+
+
 # Relative margin a Phase I dual value must clear to certify infeasibility.
 # Rounding in a dual value is about eps times the Lagrangian's magnitude, so a
 # value a hair above zero carries no information about its sign (issue #70).
@@ -1061,13 +1094,11 @@ class BaseInteriorPointMethodSolver(Optimizer):
         #
         # ``best_primal_subopt`` is the barrier surrogate bound ``m / t`` (B&V
         # 11.3) for the central point that produced ``best_primal``, evaluated at
-        # that step's ``t``. The reported suboptimality is
-        # the *tighter* of the reconstructed gap (``best_primal.objective -
-        # best_dual.dual``) and this surrogate -- both are valid upper bounds on
-        # the same suboptimality, and the reconstructed dual can be loose or even
-        # ``-inf`` (e.g. degenerate LP duals) where the surrogate is the only
-        # usable bound, while the reconstructed gap is tighter when the dual is
-        # well-behaved (e.g. a smooth, well-conditioned objective).
+        # that step's ``t``. The reported suboptimality is the certified gap
+        # (``best_primal.objective - best_dual.dual``). The surrogate is exact only
+        # at a perfectly centered point, which an iterate never is, so it stands
+        # in only when the dual is ``-inf`` and nothing is certified (see
+        # ``_certified_gap``, issue #75).
         best_primal: _CenteringOutcome | None = None
         best_primal_subopt: float = float("inf")
         best_dual: _CenteringOutcome | None = None
@@ -1134,9 +1165,9 @@ class BaseInteriorPointMethodSolver(Optimizer):
             )
             # Record the running-best certificate, not the raw per-step gap. Each
             # verified primal is a valid upper bound on p* and each valid dual a
-            # lower bound, so ``min(primal) - max(dual)`` through this step --
-            # floored at the B&V 11.3 surrogate ``m / t`` -- is the honest gap
-            # achieved so far. It is non-increasing except when a new, lower primal
+            # lower bound, so ``min(primal) - max(dual)`` through this step is the
+            # honest gap achieved so far (the surrogate ``m / t`` only while no
+            # dual is certified; see ``_certified_gap``). It is non-increasing except when a new, lower primal
             # exposes the previous best dual as invalid; the gap then grows to what
             # was honestly certified all along. The raw per-step gap is non-monotone and
             # inflates in the ill-conditioned high-``t`` regime even while the
@@ -1145,13 +1176,11 @@ class BaseInteriorPointMethodSolver(Optimizer):
             # best-bounds certificate the solve ultimately reports (``suboptimality``
             # / ``dual_value`` via ``_result_from_best_bounds``).
             duality_gaps.append(
-                max(
-                    0.0,
-                    min(
-                        best_primal.objective_value - best_dual.dual_value,
-                        best_primal_subopt,
-                    ),
-                )
+                _certified_gap(
+                    best_primal.objective_value,
+                    best_dual.dual_value,
+                    best_primal_subopt,
+                )[0]
                 if best_primal is not None and best_dual is not None
                 else math.inf
             )
@@ -1556,10 +1585,11 @@ class BaseInteriorPointMethodSolver(Optimizer):
         multipliers; see the Notes of ``solve`` for why, and for the caveat that the
         multipliers need not be KKT-consistent with the solution.
 
-        The reported suboptimality is
-           max(0, min(f0(x_best) - g_best, s_best)),
-        the smaller of the best-bounds gap and the surrogate ``best_primal_subopt``. The
-        status is 0 when it is within ``outer.tolerance``, 1 when within
+        The reported suboptimality is the certified gap
+           max(0, f0(x_best) - g_best),
+        or, when no dual is certified (g_best = -inf), the surrogate
+        ``best_primal_subopt``, which the message then names (``_certified_gap``,
+        issue #75). The status is 0 when it is within ``outer.tolerance``, 1 when within
         ``outer.tolerance_soft``, and 2 otherwise, in which case the result (with a
         failing message) is attached to a raised ``InteriorPointMethodError`` so the
         caller can inspect it or re-run with a looser tolerance.
@@ -1629,18 +1659,18 @@ class BaseInteriorPointMethodSolver(Optimizer):
                 ),
             ) from cause
 
-        # Suboptimality of ``best_primal`` is bounded by BOTH the reconstructed
-        # gap ``objective - best_dual.dual`` (weak duality) and the barrier
-        # surrogate ``best_primal_subopt`` (B&V 11.3) -- take the tighter. The
-        # reconstructed gap wins when the dual is well-behaved (tighter, honest);
-        # the surrogate wins when the dual is loose or ``-inf`` (e.g. LP). Clamp
-        # tiny floating-point negatives.
-        gap = max(
-            0.0,
-            min(
-                best_primal.objective_value - best_dual.dual_value,
-                best_primal_subopt,
-            ),
+        # The certified gap ``objective - best_dual.dual`` (weak duality) is the
+        # reported suboptimality. The barrier surrogate ``best_primal_subopt`` (B&V
+        # 11.3) is exact only at a perfectly centered point, so it is not a
+        # certificate; it stands in only when no dual is certified, and the message
+        # says so (issue #75).
+        gap, from_surrogate = _certified_gap(
+            best_primal.objective_value, best_dual.dual_value, best_primal_subopt
+        )
+        basis = (
+            "the surrogate m / t: no certified dual bound was available"
+            if from_surrogate
+            else "certified"
         )
         # Status ladder: 0 within ``tolerance``, 1 within ``tolerance_soft``, 2
         # when even the best bounds miss ``tolerance_soft``. The status-2 result
@@ -1654,13 +1684,13 @@ class BaseInteriorPointMethodSolver(Optimizer):
             status: Literal[0, 1, 2] = 0
             message = (
                 "Interior Point Method converged to the desired tolerance "
-                f"(duality gap {gap:.3g})."
+                f"(duality gap {gap:.3g}, {basis})."
             )
         elif gap <= outer.tolerance_soft * scale:
             status = 1
             message = (
                 "Interior Point Method reached an acceptable tolerance "
-                f"(duality gap {gap:.3g})."
+                f"(duality gap {gap:.3g}, {basis})."
             )
         else:
             status = 2

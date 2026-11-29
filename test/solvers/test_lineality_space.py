@@ -70,7 +70,13 @@ class LinealitySpaceTest(unittest.TestCase):
             )
         ).subject_to(ineq=[LinearInequalityConstraintLayer(A, cu=h)])
         result = problem.solve(solver=solver())
-        self.assertEqual(result.status, SolveStatus.OPTIMAL, result.message)
+        # The barrier's certified gap ends a hair above the 1e-6 tolerance on the
+        # larger cases (the answer is within 8e-7 of primal-dual's); since #75 the
+        # status reflects the certified gap, not the m / t surrogate, so it is
+        # ACCEPTABLE there. Either way Phase II was reached and finished.
+        self.assertIn(
+            result.status, (SolveStatus.OPTIMAL, SolveStatus.ACCEPTABLE), result.message
+        )
         self.assertTrue(problem.is_feasible(result.solution))
 
     @parameterized.expand(CASES)
