@@ -2961,14 +2961,24 @@ class SingularDenseBaseLowRankUpdateTest(unittest.TestCase):
 
     @staticmethod
     def _system(
-        rows: int = 20, weights: npt.NDArray[np.float64] | None = None
+        rows: int = 20,
+        weights: npt.NDArray[np.float64] | None = None,
+        dead_coordinate: bool = False,
     ) -> tuple[LowRankUpdatedSystem, npt.NDArray[np.float64]]:
-        """Issue #61's reproduction: Q of rank 4 in R^12, plus G^T diag(d) G."""
+        """Issue #61's reproduction: Q of rank 4 in R^12, plus G^T diag(d) G.
+
+        With ``dead_coordinate`` the last variable enters neither Q nor G, so H has
+        an exactly zero row and column: singular in floating point too, not just in
+        exact arithmetic, where rounding could leave a Cholesky pivot positive.
+        """
         rng = np.random.default_rng(0)
         n = 12
         F = rng.standard_normal((n, 4))
-        Q = F @ F.T
         G = rng.standard_normal((rows, n))
+        if dead_coordinate:
+            F[-1] = 0.0
+            G[:, -1] = 0.0
+        Q = F @ F.T
         d = np.ones(rows) if weights is None else weights
         H = DenseSystem(Q).plus(ZeroSystem(n).low_rank_update(G.T, d))
         assert isinstance(H, LowRankUpdatedSystem)
@@ -2983,8 +2993,11 @@ class SingularDenseBaseLowRankUpdateTest(unittest.TestCase):
         self.assertTrue(H.is_positive_definite())
 
     def test_a_singular_sum_still_raises_and_says_so(self) -> None:
-        # 4 + 6 < 12: the update cannot lift the base's 8-dimensional null space.
-        H, _ = self._system(rows=6)
+        # The last coordinate has no curvature from Q or G, so H is exactly singular.
+        # (A sum singular only by rank counting, such as 4 + 6 < 12, has eigenvalues
+        # of order eps ||H|| instead of zero, and whether Cholesky then fails depends
+        # on the BLAS kernel: it passed locally and failed in CI.)
+        H, _ = self._system(dead_coordinate=True)
         with self.assertRaisesRegex(NewtonStepError, "neither the dense base nor"):
             H.solve(np.ones(12))
         self.assertFalse(H.is_positive_definite())
