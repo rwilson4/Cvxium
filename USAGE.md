@@ -625,9 +625,17 @@ The same `Problem` goes to any solver that supports its shape:
 | `HsdSolver`        | homogeneous self-dual method for linear conic programs (section 11); needs no Phase I  |
 
 `BarrierSolver` is the most general and the best-instrumented default
-(only it supports `on_infeasible="continue"`, section 5c). Neither
-interior-point method dominates the other, so time both on the
-problem at hand.
+(only it supports `on_infeasible="continue"`, section 5c). On problems
+with only linear inequalities neither interior-point method dominates
+the other, so time both on the problem at hand. With a curved
+inequality (a norm or squared-norm ball, the squared imbalance here, a
+quadratic or Hessian inequality layer), prefer `BarrierSolver`, and
+check a `PrimalDualSolver` result's status: the primal-dual method
+keeps its iterate strictly feasible, and on such a constraint it can
+reach the boundary before its duals converge, then stall at its
+iteration cap with an inaccurate answer (issue #80; on random
+ball-constrained QPs this happens about one time in four). The solve
+below succeeds.
 
 ```python
 pd_result = problem.solve(solver=PrimalDualSolver())

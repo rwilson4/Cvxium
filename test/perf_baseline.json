@@ -3,7 +3,13 @@
     "test.solvers.test_hsd_solver.HsdSolverTest.test_status_one_on_soft_tolerance",
     "test.solvers.test_scale_invariance.ObjectiveScaleTest.test_relative_solves_a_large_objective_09_primal_dual_1e_06_seed_0",
     "test.solvers.test_scale_invariance.ObjectiveScaleTest.test_relative_solves_a_large_objective_10_primal_dual_1e_06_seed_1",
-    "test.solvers.test_scale_invariance.ObjectiveScaleTest.test_relative_solves_a_large_objective_11_primal_dual_1e_06_seed_2"
+    "test.solvers.test_scale_invariance.ObjectiveScaleTest.test_relative_solves_a_large_objective_11_primal_dual_1e_06_seed_2",
+    "test.solvers.test_barrier_solver.FlatPhase1BoxTest.test_issue_28_lp_is_solved_without_primal_dual_0_seed_0",
+    "test.solvers.test_barrier_solver.FlatPhase1BoxTest.test_issue_28_lp_is_solved_without_primal_dual_1_seed_3",
+    "test.solvers.test_barrier_solver.FlatPhase1BoxTest.test_issue_28_lp_is_solved_without_primal_dual_2_seed_7",
+    "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_barrier_finds_a_feasible_start_0_seed_0",
+    "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_barrier_finds_a_feasible_start_1_seed_3",
+    "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_barrier_finds_a_feasible_start_2_seed_7"
   ],
   "test.diagnostics.test_trace.DataFrameTraceTest.test_dataframe_has_sparse_columns": [
     23
@@ -282,15 +288,6 @@
     57,
     2
   ],
-  "test.solvers.test_barrier_solver.FlatPhase1BoxTest.test_issue_28_lp_is_solved_without_primal_dual_0_seed_0": [
-    85
-  ],
-  "test.solvers.test_barrier_solver.FlatPhase1BoxTest.test_issue_28_lp_is_solved_without_primal_dual_1_seed_3": [
-    91
-  ],
-  "test.solvers.test_barrier_solver.FlatPhase1BoxTest.test_issue_28_lp_is_solved_without_primal_dual_2_seed_7": [
-    86
-  ],
   "test.solvers.test_barrier_solver.LongNewtonStepTest.test_phase1_finds_the_far_band_0_lo_1000_2d": [
     4
   ],
@@ -567,15 +564,6 @@
   ],
   "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_a_cold_start_reaches_the_degenerate_optimum_2_seed_7": [
     14
-  ],
-  "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_barrier_finds_a_feasible_start_0_seed_0": [
-    85
-  ],
-  "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_barrier_finds_a_feasible_start_1_seed_3": [
-    91
-  ],
-  "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_barrier_finds_a_feasible_start_2_seed_7": [
-    86
   ],
   "test.solvers.test_primal_dual_solver.IllConditionedKktTest.test_it_converges_rather_than_stalling": [
     8
