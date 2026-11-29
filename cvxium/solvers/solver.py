@@ -57,6 +57,7 @@ from ..solvers.optimization import (
     FeasibilitySolver,
     ProblemCertifiablyInfeasibleError,
     ProblemMarginallyFeasibleError,
+    _certifies_infeasibility,
     _configure_verbose_logging,
     _duals_from,
 )
@@ -696,7 +697,8 @@ class Solver(ABC):
             ``BacktrackingLineSearchError``, bare or as the cause of the barrier's
             ``InteriorPointMethodError``) under ``on_infeasible="raise"``, or when
             the recovered point is not strictly feasible but the Phase I dual value is
-            not positive (as for a feasible set with empty interior).
+            not positive by more than rounding (as for a feasible set with empty
+            interior; see ``_certifies_infeasibility``).
          NewtonStepError
             Propagated unchanged from the Phase I solve under
             ``on_infeasible="continue"``.
@@ -709,7 +711,8 @@ class Solver(ABC):
             under ``on_infeasible="continue"``.
          ProblemCertifiablyInfeasibleError
             When the recovered point is not strictly feasible for ``problem`` and the
-            Phase I dual value is positive; also propagated unchanged when the inner
+            Phase I dual value is positive by more than rounding
+            (``_certifies_infeasibility``); also propagated unchanged when the inner
             solve raises it.
          ValueError
             Propagated unchanged from the inner solve, for a problem the solver cannot
@@ -852,13 +855,16 @@ class Solver(ABC):
             # none_throws so a violated invariant fails loudly at the source
             # rather than embedding nan in the infeasibility message.
             dual_value = none_throws(none_throws(result.objective).dual_value)
-            # Only a strictly positive dual value bounds the minimal slack away
-            # from zero and so proves infeasibility. Otherwise the slack's optimum
-            # may be zero: a feasible set with empty interior (an equality written
-            # as two opposed inequalities, issue #57) ends exactly here, with the
-            # slack a hair above zero and the dual a hair below. That is the
-            # barrier engine's marginal verdict too.
-            if dual_value > 0.0:
+            # Only a positive dual value bounds the minimal slack away from zero
+            # and so proves infeasibility, and it must be positive by more than
+            # rounding (``_certifies_infeasibility``, issue #70). Otherwise the
+            # slack's optimum may be zero: a feasible set with empty interior (an
+            # equality written as two opposed inequalities, issue #57) ends
+            # exactly here, with the slack a hair above zero and the dual a hair
+            # either side of it. That is the barrier engine's marginal verdict too.
+            if _certifies_infeasibility(
+                dual_value, none_throws(result.objective).value
+            ):
                 raise ProblemCertifiablyInfeasibleError(
                     message=(
                         "Phase I converged but the recovered point is not strictly "

@@ -153,6 +153,42 @@ def _weak_duality_slack(objective_value: float) -> float:
     return _WEAK_DUALITY_RTOL * max(1.0, abs(objective_value))
 
 
+# Relative margin a Phase I dual value must clear to certify infeasibility.
+# Rounding in a dual value is about eps times the Lagrangian's magnitude, so a
+# value a hair above zero carries no information about its sign (issue #70).
+_INFEASIBILITY_MARGIN: float = 1e-9
+
+
+def _certifies_infeasibility(dual_value: float, objective_value: float) -> bool:
+    """Whether a Phase I dual value proves the problem infeasible.
+
+    The dual value is a lower bound on the minimal Phase I slack, so in exact
+    arithmetic any positive value proves that no feasible point exists. In floating
+    point a dual that should be zero or slightly negative (a feasible set with empty
+    interior, whose minimal slack is exactly 0) can round to a tiny positive value;
+    on issue #72's problem one OpenBLAS kernel gave 1.3e-27, and a bare ``> 0`` test
+    then certified a feasible problem infeasible (issue #70). So the value must
+    clear ``_INFEASIBILITY_MARGIN * max(1, |objective_value|)``, the same allowance
+    ``_weak_duality_slack`` grants a dual against a primal. A problem infeasible by
+    less than that gets the marginal verdict instead of a certificate. Shared by the
+    barrier and primal-dual in-loop checks and by ``Solver._solve_phase1``.
+
+    Parameters
+    ----------
+     dual_value : float
+        The Phase I dual value, a lower bound on the minimal slack.
+     objective_value : float
+        The Phase I objective (the slack) at the same point, for scale.
+
+    Returns
+    -------
+     certified : bool
+        True when ``dual_value`` exceeds the margin.
+
+    """
+    return bool(dual_value > _INFEASIBILITY_MARGIN * max(1.0, abs(objective_value)))
+
+
 def _gap_scale(
     outer: OuterSettings,
     objective_value: float,
@@ -1260,8 +1296,9 @@ class BaseInteriorPointMethodSolver(Optimizer):
             raise ProblemMarginallyFeasibleError(
                 message=(
                     "Problem may be infeasible: dual value was "
-                    f"{result.dual_value} < 0, but last centering step resulted in "
-                    f"a point with value {result.objective_value}"
+                    f"{result.dual_value}, which does not certify infeasibility, but "
+                    "last centering step resulted in a point with value "
+                    f"{result.objective_value}"
                 ),
                 result=best_effort,
             )
@@ -2776,10 +2813,11 @@ class BaseInteriorPointMethodSolver(Optimizer):
     def _is_infeasible_certified(self, result: SolveResult) -> bool:
         """Check whether a result carries a dual certificate of infeasibility.
 
-        For a Phase I problem minimizing a slack, a strictly positive dual value is a
-        positive lower bound on the minimal slack, which proves no feasible point
-        exists. Subclasses may override this to refine the condition. ``solve`` consults
-        it under ``on_infeasible="continue"``, and the barrier adapter's
+        For a Phase I problem minimizing a slack, a positive dual value is a positive
+        lower bound on the minimal slack, which proves no feasible point exists; it
+        must clear the rounding margin of ``_certifies_infeasibility`` to count.
+        Subclasses may override this to refine the condition. ``solve`` consults it
+        under ``on_infeasible="continue"``, and the barrier adapter's
         ``check_for_infeasibility`` consults it too.
 
         Parameters
@@ -2790,10 +2828,10 @@ class BaseInteriorPointMethodSolver(Optimizer):
         Returns
         -------
          certified : bool
-            True when the dual value is strictly positive.
+            True when the dual value is positive by more than rounding.
 
         """
-        return result.dual_value > 0.0
+        return _certifies_infeasibility(result.dual_value, result.objective_value)
 
     def check_for_infeasibility(self, result: SolveResult) -> None:
         """Raise if an intermediate Phase I result certifies infeasibility.
