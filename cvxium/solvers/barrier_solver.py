@@ -289,6 +289,11 @@ _DUAL_RESIDUAL_RTOL = 1e-8
 # ``_BarrierAdapter._corrected_dual``).
 _DUAL_WEIGHT_RANGE = 1e8
 
+# How many times the dual correction may fix the multipliers it drives negative at zero
+# and re-solve (see ``_BarrierAdapter._dual_after_correction``). Each pass fixes at
+# least one more, so this caps the solves at one plus this count per weighting.
+_DUAL_ACTIVE_SET_PASSES = 4
+
 
 class _BarrierAdapter(InteriorPointMethodSolver):
     """Bridge from a ``Problem`` to ``InteriorPointMethodSolver``, auto-dispatching.
@@ -1354,8 +1359,12 @@ class _BarrierAdapter(InteriorPointMethodSolver):
         rounding level, ``_DUAL_RESIDUAL_RTOL`` of the magnitudes it cancels
         (‖∇f0‖ + ‖J^T λ‖ + ‖A^T ν‖). A corrected λ_i below zero is clamped to zero
         and the clamped set re-checked, so the bound is always taken at
-        nonnegative, stationary multipliers; when no weighting passes, nothing is
-        certified and the bound is -inf.
+        nonnegative, stationary multipliers. A clamp that costs stationarity (a
+        correction that overshoots small multipliers, as when the iterate stopped
+        far from stationary) is not a rounding effect, so those multipliers are
+        fixed at zero, dropped from the weighting, and the correction re-solved
+        (issue #65). When no weighting passes, nothing is certified and the bound
+        is -inf.
 
         With a curved objective (``objective_scale`` 1) the same idea is a Wolfe dual.
         L is convex in x, so if ∇_x L(x', λ', ν') = 0 at some x', then
@@ -1457,6 +1466,73 @@ class _BarrierAdapter(InteriorPointMethodSolver):
         """
         if not np.all(np.isfinite(weights)) or not np.any(weights > 0.0):
             return None
+        # A pass that clamps away stationarity fixes the multipliers it drove
+        # negative at zero, drops their weights (so they stay at zero), and corrects
+        # again from x. Each retry fixes at least one more multiplier, and a fixed
+        # one never re-enters, so the loop ends; the stationarity test certifies
+        # whichever pass succeeds, so a retry can only turn -inf into a valid bound.
+        lmbda_pass, weights_pass, r_pass = lmbda, weights, r
+        atnu = None if nu is None else self.A.T @ nu
+        for attempt in range(_DUAL_ACTIVE_SET_PASSES + 1):
+            outcome = self._correction_pass(
+                x, lmbda_pass, nu, f, r_pass, weights_pass, objective_scale
+            )
+            if outcome is None:
+                return None
+            bound, negative = outcome
+            if bound is not None:
+                return bound
+            if not np.any(negative) or attempt == _DUAL_ACTIVE_SET_PASSES:
+                return None
+            lmbda_pass = np.where(negative, 0.0, lmbda_pass)
+            weights_pass = np.where(negative, 0.0, weights_pass)
+            if not np.any(weights_pass > 0.0):
+                return None
+            r_pass = self._lagrangian_gradient(x, lmbda_pass, atnu)
+            if not np.all(np.isfinite(r_pass)):
+                return None
+        return None
+
+    def _correction_pass(
+        self,
+        x: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        nu: npt.NDArray[np.float64] | None,
+        f: npt.NDArray[np.float64],
+        r: npt.NDArray[np.float64],
+        weights: npt.NDArray[np.float64],
+        objective_scale: float,
+    ) -> tuple[float | None, npt.NDArray[np.bool_]] | None:
+        """One correction solve of ``_dual_after_correction``, clamped and checked.
+
+        Parameters
+        ----------
+         x : npt.NDArray[np.float64]
+            The iterate.
+         lmbda : npt.NDArray[np.float64]
+            Inequality multipliers, zero where an earlier pass fixed them.
+         nu : npt.NDArray[np.float64] | None
+            Equality multipliers, or ``None``.
+         f : npt.NDArray[np.float64]
+            Constraint values at x, all negative.
+         r : npt.NDArray[np.float64]
+            The Lagrangian gradient at (x, lmbda, nu).
+         weights : npt.NDArray[np.float64]
+            The weights w of the correction's norm, nonnegative: zero for the
+            multipliers an earlier pass fixed at zero, which the correction then
+            leaves there.
+         objective_scale : float
+            As in ``_dual_after_correction``.
+
+        Returns
+        -------
+         outcome : tuple[float | None, npt.NDArray[np.bool_]] | None
+            ``None`` when the correction cannot be computed. Otherwise the bound (or
+            ``None`` when the clamped multipliers are not stationary to
+            ``_DUAL_RESIDUAL_RTOL``) and the mask of multipliers the correction drove
+            below zero.
+
+        """
         # ``build_hessian_system`` weights each constraint by λ_i / (-f_i), so these
         # pseudo-multipliers give it the weights w.
         pseudo = weights * (-f)
@@ -1496,9 +1572,9 @@ class _BarrierAdapter(InteriorPointMethodSolver):
                 return None
         # A multiplier the correction pushes just below zero is clamped back; the
         # stationarity check below decides whether the clamped set still certifies.
-        lmbda_corrected = np.maximum(
-            lmbda + weights * self.grad_constraints_multiply(x, y), 0.0
-        )
+        lmbda_raw = lmbda + weights * self.grad_constraints_multiply(x, y)
+        negative = lmbda_raw < 0.0
+        lmbda_corrected = np.maximum(lmbda_raw, 0.0)
         nu_corrected = None if nu is None else nu + none_throws(delta_nu)
         atnu_corrected = None if nu_corrected is None else self.A.T @ nu_corrected
         # A linear correction is stationary at x itself; a curved one at x + y.
@@ -1515,9 +1591,9 @@ class _BarrierAdapter(InteriorPointMethodSolver):
                 np.all(np.isfinite(residual))
                 and self._stationary(x_eval, lmbda_corrected, atnu_corrected, residual)
             ):
-                return None
+                return None, negative
             bound = self._evaluate_lagrangian(x_eval, lmbda_corrected, nu_corrected)
-        return bound if np.isfinite(bound) else None
+        return (bound if np.isfinite(bound) else None), negative
 
     def _stationary(
         self,

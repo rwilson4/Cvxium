@@ -121,6 +121,61 @@ class SingularQuadraticTest(unittest.TestCase):
         self.assertLessEqual(primal_dual.dual_value, barrier.objective_value + 1e-9)
 
 
+class BadlyScaledTest(unittest.TestCase):
+    """The dual correction re-solves when its clamp costs stationarity (#65).
+
+    With the objective scaled by 1e-6, primal-dual's absolute stopping test passes
+    while ‖r_dual‖ is still a sizeable fraction of ‖∇f0‖, so the correction to
+    stationarity is large and drives a few small multipliers negative. Clamping them
+    to zero left a residual far above rounding, every weighting was rejected, and
+    the solve ended at ``MAX_ITERATIONS`` with no bound. Fixing those multipliers at
+    zero and re-solving the correction certifies it.
+    """
+
+    @staticmethod
+    def _problem() -> Problem:
+        """The singular-Q QP, objective scaled by 1e-6, rows by up to 1e±3."""
+        rng = np.random.default_rng(1)
+        F = rng.standard_normal((N, RANK))
+        F[RANK:] = 0.0
+        q = rng.standard_normal(N)
+        G = rng.standard_normal((M, N))
+        h = G @ rng.uniform(0.5, 1.0, N) + 0.5
+        rows = np.vstack([-np.eye(N), G])
+        upper = np.concatenate([np.zeros(N), h])
+        d = np.exp(np.random.default_rng(2).uniform(-np.log(1e3), np.log(1e3), N + M))
+        return Problem.minimize(
+            QuadraticObjective(
+                c=1e-6 * q, hessian_contribution=DenseSystem(1e-6 * (F @ F.T))
+            )
+        ).subject_to(
+            eq=EqualityConstraintLayer(
+                A=1e3 * np.ones((1, N)), b=np.array([1e3 * 0.7 * N])
+            ),
+            ineq=[LinearInequalityConstraintLayer(d[:, None] * rows, cu=d * upper)],
+        )
+
+    def test_primal_dual_certifies_a_valid_bound(self) -> None:
+        problem = self._problem()
+        result = problem.solve(solver=PrimalDualSolver())
+        self.assertIs(result.status, SolveStatus.OPTIMAL, result.message)
+        self.assertTrue(np.isfinite(result.dual_value))
+        barrier = problem.solve(solver=BarrierSolver())
+        self.assertIs(barrier.status, SolveStatus.OPTIMAL, barrier.message)
+        # Weak duality against the other solver's feasible point.
+        self.assertLessEqual(result.dual_value, barrier.objective_value + 1e-12)
+        self.assertLessEqual(barrier.dual_value, result.objective_value + 1e-12)
+
+    def test_without_the_retry_the_bound_is_lost(self) -> None:
+        # Guards that the test above exercises the retry: with no passes the
+        # clamp's lost stationarity leaves no certified bound.
+        import cvxium.solvers.barrier_solver as barrier_module
+
+        with patch.object(barrier_module, "_DUAL_ACTIVE_SET_PASSES", 0):
+            result = self._problem().solve(solver=PrimalDualSolver())
+        self.assertFalse(np.isfinite(result.dual_value))
+
+
 class FreeVariablesTest(unittest.TestCase):
     """A singular Q with no bounds layer, so nothing adds a diagonal (#61).
 
