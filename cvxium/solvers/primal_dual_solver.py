@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -108,6 +108,10 @@ if TYPE_CHECKING:
 # Initial damping after a singular modified Hessian in the no-equality MPC step,
 # relative to the usual initial damping (see ``PrimalDualSolver._mpc_solve_step``).
 _SINGULAR_DAMPING: float = 1e-8
+
+# Components of a recession candidate below this fraction of its largest are snapped to
+# zero for a second, exactly verified candidate (``_verify_recession_direction``).
+_RAY_SNAP_RTOL: float = 1.5e-8
 
 
 # The unit dual start is rescaled when its constraint force ‖G^T 1‖ and the
@@ -268,8 +272,9 @@ class _StallWatch:
 class _PdStepInfo:
     """Diagnostics for one accepted Mehrotra predictor-corrector step.
 
-    Returned by ``PrimalDualSolver._mpc_solve_step``; ``_run`` applies the step and
-    passes the diagnostics to the trace.
+    Returned by ``PrimalDualSolver._safeguarded_mehrotra_step`` (through
+    ``_mpc_solve_step`` and ``_solve_damped_step_equality``); the run loops apply the
+    step and pass the diagnostics to the trace.
 
     Fields
     ------
@@ -292,6 +297,15 @@ class _PdStepInfo:
      attempts : int
         Number of damping growths before a feasible step was found (0 when the first try
         was accepted).
+     delta_nu : npt.NDArray[np.float64]
+        Equality-multiplier direction, of length p (empty without equalities).
+     mehrotra_delta_x : npt.NDArray[np.float64] | None
+        The Mehrotra corrector's primal direction at the accepted damping, before any
+        fallback replaced it; the recession test reads it. ``None`` means
+        ``delta_x``.
+     kind : str
+        Which step was taken: "mehrotra", "scaled" (the corrector with its
+        second-order term scaled by the affine step) or "centering" (the fallback).
 
     """
 
@@ -303,6 +317,14 @@ class _PdStepInfo:
     rho: float | None
     damping_used: float
     attempts: int
+    delta_nu: npt.NDArray[np.float64] = field(default_factory=lambda: np.zeros(0))
+    mehrotra_delta_x: npt.NDArray[np.float64] | None = None
+    kind: Literal["mehrotra", "scaled", "centering"] = "mehrotra"
+
+    @property
+    def ray_candidate(self) -> npt.NDArray[np.float64]:
+        """The direction the recession test reads: the Mehrotra direction."""
+        return self.delta_x if self.mehrotra_delta_x is None else self.mehrotra_delta_x
 
 
 def _clamp_dual_after_update(
@@ -374,16 +396,52 @@ def _verify_recession_direction(
     feasibility_error: float,
     tolerance: float,
 ) -> npt.NDArray[np.float64] | None:
-    """Verify a descending recession ray from a feasible iterate."""
+    """Verify a descending recession ray from a feasible iterate.
+
+    The candidate is the step's primal direction, and then the same direction with
+    every component below ``_RAY_SNAP_RTOL`` times its largest set to zero. On an
+    unbounded problem the direction's components along the ray grow without bound
+    while those on bounded coordinates stay O(1), but they are only exactly zero,
+    as the exact verification needs, once they underflow relative to the rest. Snapping
+    tests the ray as soon as it dominates. Both candidates pass the same exact test
+    (``recession_slope``), so the snap only proposes directions; it cannot
+    certify a false one.
+
+    Parameters
+    ----------
+     adapter : _BarrierAdapter
+        The problem's adapter, which verifies a candidate.
+     x : npt.NDArray[np.float64]
+        Feasible iterate, of length M.
+     delta_x : npt.NDArray[np.float64]
+        Candidate direction, of length M.
+     feasibility_error : float
+        Largest constraint violation at ``x``.
+     tolerance : float
+        Violation above which no ray is tested.
+
+    Returns
+    -------
+     d : npt.NDArray[np.float64] | None
+        A verified unit recession direction of negative slope, or ``None``.
+
+    """
     if not feasibility_error <= tolerance:
         return None
     delta_x = adapter.prepare_recession_direction(delta_x)
-    norm = float(np.linalg.norm(delta_x))
-    if 0.0 < norm < math.inf:
-        d = delta_x / norm
-        slope = adapter.recession_slope(x, d)
-        if slope is not None and slope < 0.0:
-            return d
+    largest = float(np.max(np.abs(delta_x), initial=0.0))
+    candidates = [delta_x]
+    if 0.0 < largest < math.inf:
+        snapped = np.where(np.abs(delta_x) <= _RAY_SNAP_RTOL * largest, 0.0, delta_x)
+        if not np.array_equal(snapped, delta_x):
+            candidates.append(snapped)
+    for candidate in candidates:
+        norm = float(np.linalg.norm(candidate))
+        if 0.0 < norm < math.inf:
+            d = candidate / norm
+            slope = adapter.recession_slope(x, d)
+            if slope is not None and slope < 0.0:
+                return d
     witness = adapter.find_structured_recession_direction(x)
     if witness is not None:
         return witness[0]
@@ -868,8 +926,9 @@ class PrimalDualSolver(Solver):
         evaluates the surrogate gap
         and the dual residual,
            η = -f^T λ,   r_dual = ∇f0(x) + G^T λ,
-        sets t = μ m / η, and takes one damped Mehrotra predictor-corrector step
-        (``_mpc_solve_step``).
+        sets t = μ m / η, and takes one safeguarded, damped Mehrotra
+        predictor-corrector step (``_mpc_solve_step``, the case p = 0 of
+        ``_safeguarded_mehrotra_step``).
 
         Parameters
         ----------
@@ -928,6 +987,7 @@ class PrimalDualSolver(Solver):
         mu = settings.outer.barrier_multiplier
         outer_tol = settings.outer.tolerance
         max_iter = settings.inner.max_iterations
+        alpha = settings.armijo.alpha
         beta = settings.armijo.beta
         min_step = settings.armijo.min_step
         tau_min = settings.pd_fraction_to_boundary_min
@@ -1064,6 +1124,7 @@ class PrimalDualSolver(Solver):
                     r_cent,
                     eta=eta,
                     t=t,
+                    alpha=alpha,
                     beta=beta,
                     min_step=min_step,
                     tau_min=tau_min,
@@ -1092,7 +1153,11 @@ class PrimalDualSolver(Solver):
                 trace.on_pd_damping_engaged(nit, info.damping_used, info.attempts)
             if check_ray:
                 direction = _verify_recession_direction(
-                    adapter, x, info.delta_x, float(np.max(f, initial=0.0)), outer_tol
+                    adapter,
+                    x,
+                    info.ray_candidate,
+                    float(np.max(f, initial=0.0)),
+                    outer_tol,
                 )
                 if direction is not None:
                     status = 2
@@ -1540,83 +1605,6 @@ class PrimalDualSolver(Solver):
             return 0.0
         return damping
 
-    def _mpc_direction(
-        self,
-        problem: Problem,
-        x: npt.NDArray[np.float64],
-        lmbda: npt.NDArray[np.float64],
-        f: npt.NDArray[np.float64],
-        r_dual: npt.NDArray[np.float64],
-        eta: float,
-        wrapped: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]],
-    ) -> tuple[
-        npt.NDArray[np.float64], npt.NDArray[np.float64], float, npt.NDArray[np.float64]
-    ]:
-        """Compute the Mehrotra predictor-corrector direction from a prebuilt solve.
-
-        With slacks s = -f and μ = η / m:
-        1. The affine predictor solves with r_cent = -λ ∘ f (zero complementarity
-           target), giving (Δx_aff, Δλ_aff) and Δs_aff = -G Δx_aff.
-        2. The fraction-to-boundary steps α_pri and α_dual on s and λ give
-              μ_aff = (s + α_pri Δs_aff)^T (λ + α_dual Δλ_aff) / m,
-           and the centering parameter σ = (μ_aff / μ)^3, clipped to [0, 1].
-        3. The corrector solves with
-              r_cent = -λ ∘ f - σ μ + Δλ_aff ∘ Δs_aff,
-           which recenters toward σ μ and carries the second-order term.
-        This is the predictor-corrector scheme of (Mehrotra, 1992). Both solves reuse
-        ``wrapped`` (one factorization).
-
-        Parameters
-        ----------
-         problem : Problem
-            The problem whose layers supply G.
-         x : npt.NDArray[np.float64]
-            Primal iterate, of length M.
-         lmbda : npt.NDArray[np.float64]
-            Inequality duals λ, of length m.
-         f : npt.NDArray[np.float64]
-            Constraint values at ``x``, of length m.
-         r_dual : npt.NDArray[np.float64]
-            Dual residual, of length M.
-         eta : float
-            Surrogate duality gap -f^T λ.
-         wrapped : Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]
-            Solve closure for the reduced system, from ``_build_pd_solve``.
-
-        Returns
-        -------
-         delta_x : npt.NDArray[np.float64]
-            Corrector primal step, of length M.
-         delta_lmbda : npt.NDArray[np.float64]
-            Corrector dual step, of length m.
-         sigma : float
-            The centering parameter σ.
-         r_cent_cor : npt.NDArray[np.float64]
-            Corrector centering residual, including the affine cross term.
-
-        References
-        ----------
-        Mehrotra, Sanjay, On the Implementation of a Primal-Dual Interior Point Method,
-        SIAM Journal on Optimization 2, 1992.
-
-        """
-        m = max(lmbda.size, 1)
-        s = -f
-        mu = eta / m
-        dx_aff, dlam_aff = self._direction_from_rcent(
-            problem, x, lmbda, f, r_dual, -lmbda * f, wrapped
-        )
-        ds_aff = -_PrimalDualKernel.g_times(problem, x, dx_aff)
-        a_pri = fraction_to_boundary(s, ds_aff)
-        a_dual = fraction_to_boundary(lmbda, dlam_aff)
-        mu_aff = float(np.dot(s + a_pri * ds_aff, lmbda + a_dual * dlam_aff)) / m
-        sigma = min(max((mu_aff / mu) ** 3 if mu > 0.0 else 0.0, 0.0), 1.0)
-        r_cent_cor = -lmbda * f - sigma * mu + dlam_aff * ds_aff
-        delta_x, delta_lmbda = self._direction_from_rcent(
-            problem, x, lmbda, f, r_dual, r_cent_cor, wrapped
-        )
-        return delta_x, delta_lmbda, sigma, r_cent_cor
-
     @staticmethod
     def _feasible_step(
         problem: Problem,
@@ -1758,29 +1746,26 @@ class PrimalDualSolver(Solver):
         *,
         eta: float,
         t: float,
+        alpha: float,
         beta: float,
         min_step: float,
         tau_min: float,
         damping: float,
         lm: LevenbergSettings,
     ) -> _PdStepInfo:
-        """Take one Mehrotra predictor-corrector step with adaptive Levenberg damping.
+        """Take one safeguarded Mehrotra step on a problem without equalities.
 
-        Tries the step at the incoming ``damping`` (0 on a healthy iterate, giving the
-        undamped step). When no feasible step exists (``_feasible_step`` returns
-        ``None``), it grows the damping and re-solves, up to ``lm.max_attempts`` times.
-        A singular modified Hessian (``NewtonStepError``) also grows the damping, from
-        zero to ``_SINGULAR_DAMPING`` times the usual initial damping.
-        After a damped success, the ratio
-           ρ = (‖r_t‖ - ‖r_t(trial)‖) / (‖r_t‖ - ‖r_t(model)‖),
-        with r_t = (r_dual, r_cent) at the fixed t, decides how far ``_relax_damping``
-        relaxes the damping for the next iteration. The linear model uses the
-        residual change induced by the damped predictor-corrector direction.
+        The case p = 0 of ``_safeguarded_mehrotra_step``, with the reduced solve of
+        ``_build_pd_solve``. A singular modified Hessian grows the damping from zero to
+        ``_SINGULAR_DAMPING`` times the usual initial damping: the common cause is a
+        lineality space (issue #71), free variables the constraints do not pin down,
+        where the system is consistent and a tiny damping recovers the minimum-norm
+        Newton step.
 
         Parameters
         ----------
          problem : Problem
-            The problem, with an objective.
+            The problem, with an objective and no equality constraints.
          x : npt.NDArray[np.float64]
             Primal iterate, of length M.
          lmbda : npt.NDArray[np.float64]
@@ -1790,17 +1775,17 @@ class PrimalDualSolver(Solver):
          r_dual : npt.NDArray[np.float64]
             Dual residual, of length M.
          r_cent : npt.NDArray[np.float64]
-            Standard centering residual -λ ∘ f - 1 / t, of length m; used only for the
-            ratio test and the damping initialization (the Mehrotra direction builds its
-            own centering residuals).
+            Standard centering residual -λ ∘ f - 1 / t, of length m.
          eta : float
             Surrogate duality gap.
          t : float
-            Barrier parameter of the ratio test.
+            Barrier parameter of the centering fallback and the ratio test.
+         alpha : float
+            Sufficient-decrease coefficient of the centering fallback's line search.
          beta : float
-            Shrink factor of the feasibility search.
+            Shrink factor of the step searches.
          min_step : float
-            Depth bound of the feasibility search.
+            Depth bound of the step searches.
          tau_min : float
             Floor τ_min of the Mehrotra boundary factor.
          damping : float
@@ -1816,30 +1801,266 @@ class PrimalDualSolver(Solver):
         Raises
         ------
          NewtonStepError
-            When no feasible step is found after ``lm.max_attempts`` attempts; also
-            propagated from ``_build_pd_solve`` when damping cannot be engaged.
+            Propagated from ``_safeguarded_mehrotra_step``.
 
         """
+        empty = np.zeros(0)
+
+        def build(
+            current: float,
+        ) -> Callable[
+            [npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]],
+            tuple[
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+            ],
+        ]:
+            reduced = self._build_pd_solve(problem, x, lmbda, f, current)
+
+            def solve(
+                e_dual: npt.NDArray[np.float64],
+                e_cent: npt.NDArray[np.float64],
+                e_pri: npt.NDArray[np.float64],
+            ) -> tuple[
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+            ]:
+                delta_x, delta_lmbda = self._direction_from_rcent(
+                    problem, x, lmbda, f, -e_dual, -e_cent, reduced
+                )
+                return delta_x, delta_lmbda, empty
+
+            return solve
+
+        return self._safeguarded_mehrotra_step(
+            problem,
+            x,
+            lmbda,
+            empty,
+            f,
+            r_dual,
+            r_cent,
+            empty,
+            np.zeros((0, x.shape[0])),
+            empty,
+            build,
+            eta=eta,
+            t=t,
+            alpha=alpha,
+            beta=beta,
+            min_step=min_step,
+            tau_min=tau_min,
+            damping=damping,
+            lm=lm,
+            singular_scale=_SINGULAR_DAMPING,
+        )
+
+    def _safeguarded_mehrotra_step(
+        self,
+        problem: Problem,
+        x: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        nu: npt.NDArray[np.float64],
+        f: npt.NDArray[np.float64],
+        r_dual: npt.NDArray[np.float64],
+        r_cent: npt.NDArray[np.float64],
+        r_pri: npt.NDArray[np.float64],
+        a_eq: npt.NDArray[np.float64],
+        b_eq: npt.NDArray[np.float64],
+        build: Callable[
+            [float],
+            Callable[
+                [
+                    npt.NDArray[np.float64],
+                    npt.NDArray[np.float64],
+                    npt.NDArray[np.float64],
+                ],
+                tuple[
+                    npt.NDArray[np.float64],
+                    npt.NDArray[np.float64],
+                    npt.NDArray[np.float64],
+                ],
+            ],
+        ],
+        *,
+        eta: float,
+        t: float,
+        alpha: float,
+        beta: float,
+        min_step: float,
+        tau_min: float,
+        damping: float,
+        lm: LevenbergSettings,
+        singular_scale: float,
+    ) -> _PdStepInfo:
+        """Take one Mehrotra predictor-corrector step, safeguarded and damped.
+
+        Both primal-dual paths use this step; without equality constraints p = 0 and
+        the equality blocks are empty. With slacks s = -f and μ = η / m, on one
+        factorization from ``build``:
+        1. The affine predictor solves with zero complementarity target,
+           r_cent = -λ ∘ f, and the full primal residual -r_pri, giving Δs_aff = -G Δx_aff.
+        2. The fraction-to-boundary steps α_pri on s and α_dual on λ give
+              μ_aff = (s + α_pri Δs_aff)^T (λ + α_dual Δλ_aff) / m,
+           and σ = (μ_aff / μ)^3, clipped to [0, 1] (Mehrotra, 1992).
+        3. The corrector solves with
+              r_cent = -λ ∘ f - σ μ + Δλ_aff ∘ Δs_aff,
+           and takes the fraction-to-boundary step of ``_feasible_step``.
+        The primal residual A x - b shrinks by exactly 1 - step.
+
+        A Mehrotra step exists to cut complementarity, so a step that would raise the
+        surrogate gap η, or the absence of a feasible step, marks a step gone wrong.
+        To first order the corrector changes η by
+           -(1 - σ) η - ∑ (Δλ_aff ∘ Δs_aff)_i,
+        so a rise means the second-order term is large and negative: the affine
+        predictor, whose step α_aff = min(α_pri, α_dual) is then short, is unreliable.
+        Two fallbacks follow, each tried only when the one before fails the same test:
+        - the corrector with its second-order term scaled by α_aff (Salahi, Peng and
+          Terlaky, 2007), one more solve on the same factorization;
+        - the centering step at t with the residual line search of
+          ``_residual_line_search`` (Boyd and Vandenberghe, 2004, section 11.7.3).
+        Without them, on RadOptLIB rt-qp-0023 (6,557 variables) η grew from 2e6 to
+        4e27 over the first 36 iterations at steps near 1e-4, while ‖r_dual‖ stayed
+        near 4e6, and the main solve took 227 iterations; with the centering fallback
+        alone it took 43, and with both fallbacks 35. The same instance with its
+        equality relaxed to a thin slab, solved on the no-equality path, took 218, 56
+        and 43. The centering fallback alone also cost a fifth more iterations on
+        bound-constrained QPs, where the scaled corrector resolves every rejected step,
+        and raised the failures on 60 of #80's ball-constrained QPs from 17 to 19,
+        which the scaled corrector brings to 9. Scaling the corrector in every iteration instead does not
+        stop the growth of η (242 iterations on the slab).
+
+        When no step is found, or the factorization fails, the damping grows (from zero
+        to ‖rhs‖ / x_scale, rhs = -r_dual - G^T (r_cent / f), times ``singular_scale``
+        after a failed factorization; otherwise by ``lm.grow``) and the step is
+        re-solved, up to ``lm.max_attempts`` times. After a damped step, the gain ratio
+           ρ = (‖r_t‖ - ‖r_t(trial)‖) / (‖r_t‖ - ‖r_t(model)‖),
+        with r_t = (r_dual, r_cent, r_pri) at the fixed t, sets the next damping
+        (``_relax_damping``).
+
+        Parameters
+        ----------
+         problem : Problem
+            The problem, with an objective.
+         x : npt.NDArray[np.float64]
+            Primal iterate, of length M.
+         lmbda : npt.NDArray[np.float64]
+            Inequality duals λ, of length m.
+         nu : npt.NDArray[np.float64]
+            Equality multipliers ν, of length p (0 without equalities).
+         f : npt.NDArray[np.float64]
+            Constraint values at ``x``, of length m.
+         r_dual : npt.NDArray[np.float64]
+            Dual residual, of length M.
+         r_cent : npt.NDArray[np.float64]
+            Standard centering residual -λ ∘ f - 1 / t, of length m; the target of the
+            centering fallback and the ratio test, and the damping initialization.
+         r_pri : npt.NDArray[np.float64]
+            Primal residual A x - b, of length p.
+         a_eq : npt.NDArray[np.float64]
+            Equality matrix A, of shape (p, M).
+         b_eq : npt.NDArray[np.float64]
+            Equality right-hand side b, of length p.
+         build : Callable
+            Maps a damping to a solve closure taking (e_dual, e_cent, e_pri) to
+            (Δx, Δλ, Δν), the solution of
+               H Δx + G^T Δλ + A^T Δν = e_dual,
+               -λ ∘ (G Δx) - f ∘ Δλ = e_cent,
+               A Δx = e_pri,
+            with H damped; it raises ``NewtonStepError`` when the factorization fails.
+         eta : float
+            Surrogate duality gap.
+         t : float
+            Barrier parameter of the centering fallback and the ratio test.
+         alpha : float
+            Sufficient-decrease coefficient of the centering fallback's line search.
+         beta : float
+            Shrink factor of the step searches.
+         min_step : float
+            Depth bound of the step searches.
+         tau_min : float
+            Floor τ_min of the Mehrotra boundary factor.
+         damping : float
+            Damping carried from the previous iteration.
+         lm : LevenbergSettings
+            The damping schedule.
+         singular_scale : float
+            Factor on the initial damping after a failed factorization from zero.
+
+        Returns
+        -------
+         info : _PdStepInfo
+            The accepted direction and step, with its trace diagnostics.
+
+        Raises
+        ------
+         NewtonStepError
+            When no step is found after ``lm.max_attempts`` attempts, or the damping
+            cannot be engaged; also propagated from
+            ``_PrimalDualKernel.validate_pd_iterate``.
+
+        References
+        ----------
+        Boyd, Stephen and Vandenberghe, Lieven, Convex Optimization, Cambridge
+        University Press, 2004.
+
+        Mehrotra, Sanjay, On the Implementation of a Primal-Dual Interior Point Method,
+        SIAM Journal on Optimization 2, 1992.
+
+        Salahi, Maziar, Peng, Jiming and Terlaky, Tamás, On Mehrotra-Type
+        Predictor-Corrector Algorithms, SIAM Journal on Optimization 18, 2007.
+
+        """
+        _PrimalDualKernel.validate_pd_iterate(lmbda, f)
         gamma = mehrotra_boundary_factor(eta, lmbda.size, tau_min)
         x_scale = max(1.0, float(np.linalg.norm(x)))
-        r_norm0 = float(np.sqrt(np.dot(r_dual, r_dual) + np.dot(r_cent, r_cent)))
+        r_norm0 = math.sqrt(
+            float(
+                np.dot(r_dual, r_dual) + np.dot(r_cent, r_cent) + np.dot(r_pri, r_pri)
+            )
+        )
+        m = max(lmbda.size, 1)
+        s = -f
+        mu = eta / m
+
+        def trial_gap(
+            step: float | None,
+            delta_x: npt.NDArray[np.float64],
+            delta_lmbda: npt.NDArray[np.float64],
+        ) -> float:
+            if step is None:
+                return math.inf
+            f_trial = _PrimalDualKernel.concat_constraints(problem, x + step * delta_x)
+            return float(-np.dot(f_trial, lmbda + step * delta_lmbda))
+
+        def rejected(
+            step: float | None,
+            delta_x: npt.NDArray[np.float64],
+            delta_lmbda: npt.NDArray[np.float64],
+        ) -> bool:
+            return not trial_gap(step, delta_x, delta_lmbda) <= eta
+
         for attempt in range(lm.max_attempts):
             try:
-                wrapped = self._build_pd_solve(problem, x, lmbda, f, damping)
-                dx, dlam, sigma, r_cent_cor = self._mpc_direction(
-                    problem, x, lmbda, f, r_dual, eta, wrapped
+                solve = build(damping)
+                dx_aff, dlam_aff, _ = solve(-r_dual, lmbda * f, -r_pri)
+                ds_aff = -_PrimalDualKernel.g_times(problem, x, dx_aff)
+                a_pri = fraction_to_boundary(s, ds_aff)
+                a_dual = fraction_to_boundary(lmbda, dlam_aff)
+                mu_aff = (
+                    float(np.dot(s + a_pri * ds_aff, lmbda + a_dual * dlam_aff)) / m
                 )
+                sigma = min(max((mu_aff / mu) ** 3 if mu > 0.0 else 0.0, 0.0), 1.0)
+                cross = dlam_aff * ds_aff
+                r_cent_cor = -lmbda * f - sigma * mu + cross
+                delta_x, delta_lmbda, delta_nu = solve(-r_dual, -r_cent_cor, -r_pri)
             except NewtonStepError:
-                # A singular modified Hessian, as in the equality path. From zero,
-                # start far below the usual initial damping: the common cause is a
-                # lineality space (issue #71), free variables the constraints do not
-                # pin down, where the system is consistent and a tiny damping
-                # recovers the minimum-norm Newton step. Growth from there follows
-                # the schedule.
                 damping = (
                     damping * lm.grow
                     if damping > 0.0
-                    else _SINGULAR_DAMPING
+                    else singular_scale
                     * self._grow_damping(
                         problem, x, lmbda, f, r_dual, r_cent, 0.0, x_scale, lm
                     )
@@ -1847,9 +2068,54 @@ class PrimalDualSolver(Solver):
                 if not damping > 0.0:
                     raise
                 continue
+            # The recession test reads the Mehrotra direction, before any fallback
+            # replaces it: on an unbounded problem it is the ray, and the centering
+            # direction is not (a fallback there took certification from 6 to 312
+            # iterations).
+            mehrotra_dx = delta_x
+            kind: Literal["mehrotra", "scaled", "centering"] = "mehrotra"
             step = self._feasible_step(
-                problem, x, f, dx, lmbda, dlam, gamma, beta, min_step
+                problem, x, f, delta_x, lmbda, delta_lmbda, gamma, beta, min_step
             )
+            a_aff = min(a_pri, a_dual)
+            if rejected(step, delta_x, delta_lmbda) and a_aff < 1.0:
+                kind = "scaled"
+                r_cent_cor = -lmbda * f - sigma * mu + a_aff * cross
+                delta_x, delta_lmbda, delta_nu = solve(-r_dual, -r_cent_cor, -r_pri)
+                step = self._feasible_step(
+                    problem, x, f, delta_x, lmbda, delta_lmbda, gamma, beta, min_step
+                )
+            if rejected(step, delta_x, delta_lmbda):
+                kind = "centering"
+                # The fixed-t KKT residual is deliberately not the acceptance test
+                # above: the corrector targets σ μ rather than 1 / t, so a good
+                # Mehrotra step routinely raises it (on RadOptLIB rt-qp-0062 that test
+                # rejected most steps and doubled the iteration count).
+                delta_x, delta_lmbda, delta_nu = solve(-r_dual, -r_cent, -r_pri)
+                r_cent_cor = r_cent
+                try:
+                    step = self._residual_line_search(
+                        problem,
+                        x,
+                        lmbda,
+                        nu,
+                        delta_x,
+                        delta_lmbda,
+                        delta_nu,
+                        r_dual,
+                        r_cent,
+                        r_pri,
+                        a_eq,
+                        b_eq,
+                        eta=eta,
+                        t=t,
+                        alpha=alpha,
+                        beta=beta,
+                        min_step=min_step,
+                        tau_min=tau_min,
+                    )
+                except NewtonStepError:
+                    step = None
             if step is None:
                 damping = self._grow_damping(
                     problem, x, lmbda, f, r_dual, r_cent, damping, x_scale, lm
@@ -1858,32 +2124,44 @@ class PrimalDualSolver(Solver):
             rho: float | None = None
             next_damping = 0.0
             if damping > 0.0:
-                r_norm_new = self._residual_norm(
-                    problem, x + step * dx, lmbda + step * dlam, t
+                r_norm_new = self._residual_norm_equality(
+                    problem,
+                    x + step * delta_x,
+                    lmbda + step * delta_lmbda,
+                    nu + step * delta_nu,
+                    a_eq,
+                    b_eq,
+                    t,
                 )
-                # The damped KKT equations give J_dual d = -r_dual - damping dx
-                # and J_cent d = -r_cent_cor. The merit residual still uses 1 / t
-                # as its target, so its baseline centering block is r_cent.
-                r_dual_model = (1.0 - step) * r_dual - (step * damping) * dx
+                # Gain ratio against the *damped* linear model (issue #23): the damped
+                # step leaves (1 - s) r_dual - s δ Δx in the dual block, the step's own
+                # centering target in the centering block (r_cent - s r_cent_cor; for
+                # the centering fallback, (1 - s) r_cent), and (1 - s) r_pri in the
+                # primal block.
+                r_dual_model = (1.0 - step) * r_dual - (step * damping) * delta_x
                 r_cent_model = r_cent - step * r_cent_cor
                 r_norm_model = math.sqrt(
                     float(
                         np.dot(r_dual_model, r_dual_model)
                         + np.dot(r_cent_model, r_cent_model)
                     )
+                    + (1.0 - step) ** 2 * float(np.dot(r_pri, r_pri))
                 )
                 predicted = r_norm0 - r_norm_model
                 rho = (r_norm0 - r_norm_new) / predicted if predicted > 0.0 else 0.0
                 next_damping = self._relax_damping(damping, rho, x_scale, lm)
             return _PdStepInfo(
-                delta_x=dx,
-                delta_lmbda=dlam,
+                delta_x=delta_x,
+                delta_lmbda=delta_lmbda,
                 step=step,
                 next_damping=next_damping,
                 sigma=sigma,
                 rho=rho,
                 damping_used=damping,
                 attempts=attempt,
+                delta_nu=delta_nu,
+                mehrotra_delta_x=mehrotra_dx,
+                kind=kind,
             )
 
         raise NewtonStepError(
@@ -1908,7 +2186,9 @@ class PrimalDualSolver(Solver):
     # with ``H_pd = H + G^T diag(lambda / -f) G`` (same modified Hessian as the
     # no-equality variant). The equality block has a non-zero RHS when ``x`` is
     # equality-infeasible; the solve is routed through the equality's
-    # ``saddle_system`` seam (the saddle's ``b_bottom``).
+    # ``saddle_system`` seam (the saddle's ``b_bottom``). The step itself, with its
+    # safeguard and damping, is ``_safeguarded_mehrotra_step``, shared with the
+    # no-equality path.
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -1996,9 +2276,10 @@ class PrimalDualSolver(Solver):
         (``_central_path_duals``; λ = 1 in Phase I), and at each
         iteration evaluates
            r_dual = ∇f0(x) + G^T λ + A^T ν,   r_pri = A x - b,   η = -f^T λ,
-        sets t = μ m / η, and takes one Mehrotra predictor-corrector step
-        (``_solve_damped_step_equality``). After eliminating Δλ, each of its two solves
-        is
+        sets t = μ m / η, and takes one safeguarded, damped Mehrotra
+        predictor-corrector step (``_solve_damped_step_equality``, through
+        ``_safeguarded_mehrotra_step``, the step the no-equality path shares). After
+        eliminating Δλ, each of its solves is
             _           _  _    _     _                            _
            |  H_pd  A^T  ||  Δx  |   |  -r_dual - G^T (r_cent / f)  |
            |_  A     0  _||_ Δν _| = |_          -r_pri            _|
@@ -2193,27 +2474,25 @@ class PrimalDualSolver(Solver):
             r_cent = -lmbda * f - 1.0 / t
 
             try:
-                delta_x, delta_lmbda, delta_nu, step, damping = (
-                    self._solve_damped_step_equality(
-                        problem,
-                        x,
-                        lmbda,
-                        nu,
-                        f,
-                        r_dual,
-                        r_cent,
-                        r_pri,
-                        A_eq,
-                        b_eq,
-                        eta=eta,
-                        t=t,
-                        alpha=alpha,
-                        beta=beta,
-                        min_step=min_step,
-                        tau_min=tau_min,
-                        damping=damping,
-                        lm=lm,
-                    )
+                info = self._solve_damped_step_equality(
+                    problem,
+                    x,
+                    lmbda,
+                    nu,
+                    f,
+                    r_dual,
+                    r_cent,
+                    r_pri,
+                    A_eq,
+                    b_eq,
+                    eta=eta,
+                    t=t,
+                    alpha=alpha,
+                    beta=beta,
+                    min_step=min_step,
+                    tau_min=tau_min,
+                    damping=damping,
+                    lm=lm,
                 )
             except NewtonStepError as e:
                 # Same fallback as the inequality-only path (see ``_run``).
@@ -2234,7 +2513,7 @@ class PrimalDualSolver(Solver):
                 direction = _verify_recession_direction(
                     adapter,
                     x,
-                    delta_x,
+                    info.ray_candidate,
                     max(float(np.max(f, initial=0.0)), pri_norm),
                     outer_tol,
                 )
@@ -2244,10 +2523,12 @@ class PrimalDualSolver(Solver):
                         "Verified a feasible recession direction with negative slope."
                     )
                     break
+            damping = info.next_damping
+            step = info.step
             step_sizes.append(step)
-            x = x + step * delta_x
-            lmbda = _clamp_dual_after_update(lmbda + step * delta_lmbda)
-            nu = nu + step * delta_nu
+            x = x + step * info.delta_x
+            lmbda = _clamp_dual_after_update(lmbda + step * info.delta_lmbda)
+            nu = nu + step * info.delta_nu
             trace.on_pd_iteration(
                 nit=nit,
                 eta=eta,
@@ -2566,13 +2847,12 @@ class PrimalDualSolver(Solver):
         solve = self._build_pd_solve_equality(problem, x, lmbda, f, damping)
         return solve(-r_dual, -r_cent, -r_pri)
 
-    def _backtracking_step_equality(
+    def _residual_line_search(
         self,
         problem: Problem,
         x: npt.NDArray[np.float64],
         lmbda: npt.NDArray[np.float64],
         nu: npt.NDArray[np.float64],
-        f: npt.NDArray[np.float64],
         delta_x: npt.NDArray[np.float64],
         delta_lmbda: npt.NDArray[np.float64],
         delta_nu: npt.NDArray[np.float64],
@@ -2588,7 +2868,10 @@ class PrimalDualSolver(Solver):
         min_step: float,
         tau_min: float,
     ) -> float:
-        """Choose the equality-path step by a residual line search that includes r_pri.
+        """Choose a step by the residual line search, r_pri included when p > 0.
+
+        The centering fallback of ``_safeguarded_mehrotra_step``, on both paths;
+        without equality constraints p = 0, and ν, Δν, r_pri, A and b are empty.
 
         Three stages:
         1. Cap the step at the Mehrotra fraction-to-boundary bound on dual positivity,
@@ -2614,8 +2897,6 @@ class PrimalDualSolver(Solver):
             Inequality duals λ, of length m.
          nu : npt.NDArray[np.float64]
             Equality multipliers ν, of length p.
-         f : npt.NDArray[np.float64]
-            Constraint values at ``x``, of length m; unused by the computation.
          delta_x : npt.NDArray[np.float64]
             Primal step, of length M.
          delta_lmbda : npt.NDArray[np.float64]
@@ -2826,40 +3107,13 @@ class PrimalDualSolver(Solver):
         tau_min: float,
         damping: float,
         lm: LevenbergSettings,
-    ) -> tuple[
-        npt.NDArray[np.float64],
-        npt.NDArray[np.float64],
-        npt.NDArray[np.float64],
-        float,
-        float,
-    ]:
-        """Take one equality-path Mehrotra predictor-corrector step, with damping.
+    ) -> _PdStepInfo:
+        """Take one safeguarded Mehrotra step on a problem with equality constraints.
 
-        The infeasible-start counterpart of ``_mpc_solve_step``. With slacks s = -f and
-        μ = η / m, on one factorization (``_build_pd_solve_equality``):
-        1. The affine predictor solves with zero complementarity target,
-           r_cent = -λ ∘ f, and the full primal residual -r_pri.
-        2. The fraction-to-boundary steps α_pri on s and α_dual on λ give
-              μ_aff = (s + α_pri Δs_aff)^T (λ + α_dual Δλ_aff) / m,
-           and σ = (μ_aff / μ)^3, clipped to [0, 1].
-        3. The corrector solves with
-              r_cent = -λ ∘ f - σ μ + Δλ_aff ∘ Δs_aff.
-        The step is the Mehrotra fraction-to-boundary step of ``_feasible_step``. The
-        primal residual A x - b then shrinks by exactly 1 - step, as in any
-        infeasible-start method. One safeguard remains: when the step would raise the
-        surrogate gap η, or no feasible step exists, the iteration falls back to the
-        centering step at t with the residual line search of
-        ``_backtracking_step_equality`` (Boyd and Vandenberghe, 2004, section 11.7.3),
-        the method this one replaced. That method alone took about three times as many
-        iterations (103 against 26 on RadOptLIB rt-qp-0062, and 20 against 7 on the
-        test suite's equality problems).
-
-        When neither step is feasible, or the factorization fails (a numerically
-        singular H), the damping grows (from zero to ‖rhs‖ / x_scale,
-        rhs = -r_dual - G^T (r_cent / f); otherwise by ``lm.grow``) and the step is
-        re-solved, up to ``lm.max_attempts`` times. After a damped step, the gain ratio
-           ρ = (‖r_t‖ - ‖r_t(trial)‖) / (‖r_t‖ - ‖r_t(model)‖),
-        with r_t = (r_dual, r_cent, r_pri) at the fixed t, sets the next damping.
+        The infeasible-start case of ``_safeguarded_mehrotra_step``, with the full-system
+        refined saddle solve of ``_build_pd_solve_equality``. A singular H (an LP far
+        from the central path, where every weight λ / -f is small) grows the damping
+        from zero to the usual initial damping.
 
         Parameters
         ----------
@@ -2876,8 +3130,7 @@ class PrimalDualSolver(Solver):
          r_dual : npt.NDArray[np.float64]
             Dual residual, of length M.
          r_cent : npt.NDArray[np.float64]
-            Standard centering residual -λ ∘ f - 1 / t, of length m; used for the
-            ratio test and the damping initialization.
+            Standard centering residual -λ ∘ f - 1 / t, of length m.
          r_pri : npt.NDArray[np.float64]
             Primal residual A x - b, of length p.
          a_eq : npt.NDArray[np.float64]
@@ -2887,11 +3140,13 @@ class PrimalDualSolver(Solver):
          eta : float
             Surrogate duality gap.
          t : float
-            Barrier parameter of the ratio test.
+            Barrier parameter of the centering fallback and the ratio test.
+         alpha : float
+            Sufficient-decrease coefficient of the centering fallback's line search.
          beta : float
-            Shrink factor of the feasibility search.
+            Shrink factor of the step searches.
          min_step : float
-            Depth bound of the feasibility search.
+            Depth bound of the step searches.
          tau_min : float
             Floor τ_min of the Mehrotra boundary factor.
          damping : float
@@ -2901,153 +3156,47 @@ class PrimalDualSolver(Solver):
 
         Returns
         -------
-         delta_x : npt.NDArray[np.float64]
-            Primal step, of length M.
-         delta_lmbda : npt.NDArray[np.float64]
-            Inequality-dual step, of length m.
-         delta_nu : npt.NDArray[np.float64]
-            Equality-multiplier step, of length p.
-         step : float
-            Accepted step length.
-         next_damping : float
-            Damping for the next iteration; 0 when the step was undamped.
+         info : _PdStepInfo
+            The accepted direction (with Δν) and step, with its trace diagnostics.
 
         Raises
         ------
          NewtonStepError
-            When no feasible step is found after ``lm.max_attempts`` attempts; also
-            propagated from ``_build_pd_solve_equality``.
-
-        References
-        ----------
-        Mehrotra, Sanjay, On the Implementation of a Primal-Dual Interior Point Method,
-        SIAM Journal on Optimization 2, 1992.
+            Propagated from ``_safeguarded_mehrotra_step``.
 
         """
-        gamma = mehrotra_boundary_factor(eta, lmbda.size, tau_min)
-        x_scale = max(1.0, float(np.linalg.norm(x)))
-        r_norm0 = math.sqrt(
-            float(
-                np.dot(r_dual, r_dual) + np.dot(r_cent, r_cent) + np.dot(r_pri, r_pri)
-            )
-        )
-        m = max(lmbda.size, 1)
-        s = -f
-        mu = eta / m
 
-        def grown(current: float) -> float:
-            if current > 0.0:
-                return current * lm.grow
-            rhs = -r_dual - _PrimalDualKernel.g_transpose_times(problem, x, r_cent / f)
-            return float(np.linalg.norm(rhs)) / x_scale
+        def build(
+            current: float,
+        ) -> Callable[
+            [npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]],
+            tuple[
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+            ],
+        ]:
+            return self._build_pd_solve_equality(problem, x, lmbda, f, current)
 
-        _PrimalDualKernel.validate_pd_iterate(lmbda, f)
-        for _attempt in range(lm.max_attempts):
-            try:
-                solve = self._build_pd_solve_equality(problem, x, lmbda, f, damping)
-                dx_aff, dlam_aff, _ = solve(-r_dual, lmbda * f, -r_pri)
-            except NewtonStepError:
-                # A numerically singular H (an LP far from the central path, where
-                # every weight λ / -f is small) is what the damping is for.
-                damping = grown(damping)
-                continue
-            ds_aff = -_PrimalDualKernel.g_times(problem, x, dx_aff)
-            a_pri = fraction_to_boundary(s, ds_aff)
-            a_dual = fraction_to_boundary(lmbda, dlam_aff)
-            mu_aff = float(np.dot(s + a_pri * ds_aff, lmbda + a_dual * dlam_aff)) / m
-            sigma = min(max((mu_aff / mu) ** 3 if mu > 0.0 else 0.0, 0.0), 1.0)
-            r_cent_cor = -lmbda * f - sigma * mu + dlam_aff * ds_aff
-            delta_x, delta_lmbda, delta_nu = solve(-r_dual, -r_cent_cor, -r_pri)
-            step = self._feasible_step(
-                problem, x, f, delta_x, lmbda, delta_lmbda, gamma, beta, min_step
-            )
-            eta_new = (
-                math.inf
-                if step is None
-                else float(
-                    -np.dot(
-                        _PrimalDualKernel.concat_constraints(
-                            problem, x + step * delta_x
-                        ),
-                        lmbda + step * delta_lmbda,
-                    )
-                )
-            )
-            if step is None or not eta_new <= eta:
-                # Safeguard: a Mehrotra step exists to cut complementarity (its
-                # predicted surrogate gap is about (1 - step (1 - σ)) η), so a trial
-                # gap above η, or no feasible step at all, marks a step gone wrong.
-                # Take the centering step at t instead, with the residual line search
-                # of (Boyd and Vandenberghe, 2004, section 11.7.3). On the c x 1e6
-                # scaled LPs of the test suite this cuts the iterations from 25 / 69 /
-                # 21 to 17 / 20 / 16. It is no substitute for a well-scaled start:
-                # from λ = 1 on those LPs the method still fails, which is why the
-                # duals start at the objective's scale (``_central_path_duals``).
-                # The fixed-t KKT residual is deliberately not the test: the
-                # corrector targets σ μ rather than 1 / t, so a good Mehrotra step
-                # routinely raises it (on RadOptLIB rt-qp-0062 that test rejected
-                # most steps and doubled the iteration count).
-                delta_x, delta_lmbda, delta_nu = solve(-r_dual, -r_cent, -r_pri)
-                r_cent_cor = r_cent
-                try:
-                    step = self._backtracking_step_equality(
-                        problem,
-                        x,
-                        lmbda,
-                        nu,
-                        f,
-                        delta_x,
-                        delta_lmbda,
-                        delta_nu,
-                        r_dual,
-                        r_cent,
-                        r_pri,
-                        a_eq,
-                        b_eq,
-                        eta=eta,
-                        t=t,
-                        alpha=alpha,
-                        beta=beta,
-                        min_step=min_step,
-                        tau_min=tau_min,
-                    )
-                except NewtonStepError:
-                    step = None
-                if step is None:
-                    damping = grown(damping)
-                    continue
-            assert step is not None
-            if damping <= 0.0:
-                return delta_x, delta_lmbda, delta_nu, step, 0.0
-            r_norm_new = self._residual_norm_equality(
-                problem,
-                x + step * delta_x,
-                lmbda + step * delta_lmbda,
-                nu + step * delta_nu,
-                a_eq,
-                b_eq,
-                t,
-            )
-            # Gain ratio against the *damped* linear model (issue #23): the damped
-            # step leaves (1 - s) r_dual - s δ Δx in the dual block, the step's own
-            # centering target in the centering block (r_cent - s r_cent_cor; for the
-            # centering fallback, (1 - s) r_cent), and (1 - s) r_pri in the primal
-            # block.
-            r_dual_model = (1.0 - step) * r_dual - (step * damping) * delta_x
-            r_cent_model = r_cent - step * r_cent_cor
-            r_norm_model = math.sqrt(
-                float(
-                    np.dot(r_dual_model, r_dual_model)
-                    + np.dot(r_cent_model, r_cent_model)
-                )
-                + (1.0 - step) ** 2 * float(np.dot(r_pri, r_pri))
-            )
-            predicted = r_norm0 - r_norm_model
-            rho = (r_norm0 - r_norm_new) / predicted if predicted > 0.0 else 0.0
-            next_damping = self._relax_damping(damping, rho, x_scale, lm)
-            return delta_x, delta_lmbda, delta_nu, step, next_damping
-        raise NewtonStepError(
-            f"MPC (equality) failed to find a feasible step after {lm.max_attempts} "
-            f"attempts (final damping={damping:.3e}); the modified Hessian could not be "
-            "regularized into a usable step."
+        return self._safeguarded_mehrotra_step(
+            problem,
+            x,
+            lmbda,
+            nu,
+            f,
+            r_dual,
+            r_cent,
+            r_pri,
+            a_eq,
+            b_eq,
+            build,
+            eta=eta,
+            t=t,
+            alpha=alpha,
+            beta=beta,
+            min_step=min_step,
+            tau_min=tau_min,
+            damping=damping,
+            lm=lm,
+            singular_scale=1.0,
         )

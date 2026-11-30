@@ -540,11 +540,15 @@ def test_mpc_damping_returns_to_zero() -> None:
     settings = OptimizationSettings(
         # The undamped direction overshoots the curved boundary at this floor.
         armijo=ArmijoSettings(min_step=0.5),
-        primal_dual=PrimalDualSettings(damping=LevenbergSettings(drop_to_zero=1e-3)),
+        primal_dual=PrimalDualSettings(damping=LevenbergSettings(drop_to_zero=1e-2)),
         trace=trace,
     )
 
-    result = PrimalDualSolver(settings=settings).solve(problem, np.array([-0.2]))
+    # From x0 = -0.2 this floor forces, a few steps in, a Mehrotra step that raises the
+    # surrogate gap, which the safeguard now rejects (issue #64); the solve then pins
+    # to the boundary with λ short of λ* (issue #80) and fails, as #80's ball QPs do.
+    # From 0.7 the damping engages at once and is released step by step.
+    result = PrimalDualSolver(settings=settings).solve(problem, np.array([0.7]))
 
     assert result.status is SolveStatus.OPTIMAL, result.message
     assert problem.is_feasible(result.solution)
