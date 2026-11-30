@@ -134,8 +134,15 @@ class BadlyScaledTest(unittest.TestCase):
 
     @staticmethod
     def _problem() -> Problem:
-        """The singular-Q QP, objective scaled by 1e-6, rows by up to 1e±3."""
-        rng = np.random.default_rng(1)
+        """The singular-Q QP, objective scaled by 1e-6, rows by up to 1e±3.
+
+        The seeds pick an instance on which the clamp loses stationarity, so that
+        ``test_without_the_retry_the_bound_is_lost`` holds; that depends on the
+        iterate the solve stops at, and the first instance (seeds 1 and 2) stopped
+        stationary enough to need no retry once the Mehrotra step was safeguarded
+        (issue #64).
+        """
+        rng = np.random.default_rng(7)
         F = rng.standard_normal((N, RANK))
         F[RANK:] = 0.0
         q = rng.standard_normal(N)
@@ -143,7 +150,7 @@ class BadlyScaledTest(unittest.TestCase):
         h = G @ rng.uniform(0.5, 1.0, N) + 0.5
         rows = np.vstack([-np.eye(N), G])
         upper = np.concatenate([np.zeros(N), h])
-        d = np.exp(np.random.default_rng(2).uniform(-np.log(1e3), np.log(1e3), N + M))
+        d = np.exp(np.random.default_rng(0).uniform(-np.log(1e3), np.log(1e3), N + M))
         return Problem.minimize(
             QuadraticObjective(
                 c=1e-6 * q, hessian_contribution=DenseSystem(1e-6 * (F @ F.T))
