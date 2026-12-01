@@ -65,9 +65,11 @@ which have no slack. Measured on random sparse problems with signed entries, who
 factored matrix fills in completely: M = 2000 with 10,000 rows takes 5 s, where HiGHS
 does not finish its first linear program in 300 s, and M = 5000 with 27,000 rows takes
 19 s. (On nonnegative random data HiGHS's presolve removes every row through forcing
-columns and finishes in 0.5 s, so data with sign structure can favor it.) A dense
-factorization of order 10,000 costs a few seconds per iteration, about a minute per
-solve; past that, HiGHS."""
+columns and finishes in 0.5 s, so data with sign structure can favor it.) On
+RadOptLIB's rt-qp-0062 (8,665 variables, 27,313 rows, 1.3 million nonzeros plus
+bounds) HSD finds and certifies the opposed pair in 264 s, 28 steps each dominated
+by an 11 s dense Cholesky of order 8,665, and HiGHS finds it in 368 s. The dense
+factorization's cubic cost makes HiGHS the better default past this order."""
 
 
 @dataclass(frozen=True, eq=False)
