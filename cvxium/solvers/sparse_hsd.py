@@ -178,10 +178,12 @@ class _ColumnStructure:
         keys: dict[tuple[bytes, int], int] = {}
         for j in range(n):
             start, end = int(indptr[j]), int(indptr[j + 1])
-            if start == end:
-                continue  # An empty column contributes nothing to A W^2 A^T.
+            if start == end and (pinned is None or not pinned[j]):
+                # An empty column contributes nothing to A W^2 A^T. A pinned one is
+                # kept: P couples it to other columns through K = W^{-2} + P.
+                continue
             rows = indices[start:end]
-            lead = float(data[start])
+            lead = float(data[start]) if start < end else 1.0
             scaled = data[start:end] / lead
             digest = hashlib.blake2b(rows.tobytes(), digest_size=16)
             digest.update(scaled.tobytes())
@@ -706,6 +708,8 @@ class _IterateFactors:
         M^{-1} u, unrefined.
      pivot : float
         The bordered system's pivot ω + v^T z_2.
+     x2 : npt.NDArray[np.float64]
+        K^{-1} (A^T z_2 - c), the x-part of the second solve.
      c_hat : npt.NDArray[np.float64]
         The gap row's gradient c + 2 P x / τ (c without a quadratic objective).
      quadratic : _QuadraticWeight | None
@@ -720,6 +724,7 @@ class _IterateFactors:
     normal: _NormalEquations | None
     z2: npt.NDArray[np.float64]
     pivot: float
+    x2: npt.NDArray[np.float64]
     c_hat: npt.NDArray[np.float64]
     quadratic: _QuadraticWeight | None
 
@@ -868,7 +873,27 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
             z2 = normal.approx_solve(u)
         else:
             z2 = np.zeros(0)
-        pivot = omega + float(v @ z2)
+        # The pivot ω + v^T z_2 is a difference of two terms that both grow like
+        # W^2 as the iterate nears the boundary: on RadOptLIB rt-qp-0062 they reached
+        # 5e11 while their sum fell to 4e-3, and one step later it rounded to 0.
+        # With x_2 = K^{-1} (A^T z_2 - c), the x-part of the second solve, A x_2 = b
+        # gives b^T z_2 = x_2^T K x_2 + c^T x_2, and with ξ = x / τ the pivot is
+        #    κ / τ + x_2^T W^{-2} x_2 + (x_2 - ξ)^T P (x_2 - ξ),
+        # a sum of nonnegative terms (Goulart and Chen's Clarabel uses the same
+        # form). For an LP it is κ / τ + ‖A^T z_2 - c‖^2 in the W^2 norm. z_2 comes
+        # from the factored approximation of M, so A x_2 = b holds only to its
+        # accuracy; the exact identity adds (b - A x_2)^T z_2, a small residual
+        # vector dotted with z_2, which keeps the pivot consistent with the system
+        # the elimination inverts (without it, refinement stopped contracting once
+        # the pivot was small).
+        ATz2_c = (np.asarray(A.T @ z2).ravel() if self._num_eq > 0 else 0.0) - c
+        x2 = d * ATz2_c if quadratic is None else quadratic.solve(ATz2_c)
+        pivot = kappa / tau + float(x2 @ (x2 / d))
+        if self._P is not None:
+            e = x2 - x / tau
+            pivot += float(e @ (self._P @ e))
+        if self._num_eq > 0:
+            pivot += float((b - np.asarray(A @ x2).ravel()) @ z2)
         if not np.isfinite(pivot) or pivot == 0.0:
             raise np.linalg.LinAlgError(
                 f"HSD bordered system is singular (pivot {pivot!r})."
@@ -881,6 +906,7 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
             normal=normal,
             z2=z2,
             pivot=pivot,
+            x2=x2,
             c_hat=c_hat,
             quadratic=quadratic,
         )
@@ -1042,6 +1068,10 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         c = self._c
 
         factors = self._iterate_factors()
+        if self._P is not None and factors.normal is not None:
+            return self._kkt_solve_quadratic(
+                factors, rhs_p, rhs_d, rhs_g, rhs_xs, rhs_tk
+            )
 
         # With a quadratic objective, equation (II) gains P Δx and (III) gains the
         # linearized x^T P x / τ, so W^{-2} is replaced by K = W^{-2} + P and the
@@ -1060,3 +1090,102 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
             delta_s = delta_s + np.asarray(self._P @ delta_x).ravel()
         delta_kappa = (rhs_tk - kappa * delta_tau) / tau
         return delta_x, delta_y, delta_tau, delta_s, delta_kappa
+
+    def _kkt_solve_quadratic(
+        self,
+        factors: _IterateFactors,
+        rhs_p: npt.NDArray[np.float64],
+        rhs_d: npt.NDArray[np.float64],
+        rhs_g: float,
+        rhs_xs: npt.NDArray[np.float64],
+        rhs_tk: float,
+    ) -> tuple[
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        float,
+        npt.NDArray[np.float64],
+        float,
+    ]:
+        """Solve the Newton system of a QP, refined against equations (I) and (III).
+
+        The bordered elimination of ``_solve_bordered`` divides r_τ - v^T z_1, a
+        difference of terms that grow like W^2, by a pivot that does not (see
+        ``_iterate_factors``); near the boundary its rounding swamped Δτ and the
+        primal equation (I) lost all accuracy (RadOptLIB rt-qp-0062, from iteration
+        20). Here, with z_1 = M^{-1} (rhs_p - A K^{-1} p) and
+        x_1 = K^{-1} (A^T z_1 + p), p = rhs_d + rhs_xs,
+           Δτ = (rhs_g + rhs_tk / τ + c_hat^T x_1 - b^T z_1) / pivot,
+           Δy = z_1 + Δτ z_2,   Δx = x_1 + Δτ x_2,
+        which forms the vectors before taking inner products, and then Δs and Δκ by
+        back-substitution, which satisfies (II), (IV) and (V) exactly. Refinement
+        recomputes the residuals of the unreduced (I) and (III), which carry no ω,
+        and solves for a correction with them as the only right-hand sides, up to
+        ``REFINEMENT_STEPS`` times, keeping the best step.
+
+        Parameters
+        ----------
+         factors : _IterateFactors
+            The iterate's cached factors, with a quadratic weight.
+         rhs_p : npt.NDArray[np.float64]
+            Right-hand side of (I).
+         rhs_d : npt.NDArray[np.float64]
+            Right-hand side of (II).
+         rhs_g : float
+            Right-hand side of (III).
+         rhs_xs : npt.NDArray[np.float64]
+            Right-hand side of (IV).
+         rhs_tk : float
+            Right-hand side of (V).
+
+        Returns
+        -------
+         step : tuple
+            (Δx, Δy, Δτ, Δs, Δκ).
+
+        """
+        tau = self._tau
+        kappa = self._kappa
+        x = self._x
+        P = self._P
+        assert tau is not None and kappa is not None and x is not None
+        assert P is not None and factors.normal is not None
+        A, b, c = self._A, self._b, self._c
+        normal = factors.normal
+        c_hat, x2, z2, pivot = factors.c_hat, factors.x2, factors.z2, factors.pivot
+        corner = float(x @ (P @ x)) / tau**2
+
+        def solve(
+            rp: npt.NDArray[np.float64],
+            p: npt.NDArray[np.float64],
+            rg: float,
+            rtk: float,
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], float]:
+            z1 = normal.approx_solve(rp - np.asarray(A @ factors.solve_k(p)).ravel())
+            x1 = factors.solve_k(np.asarray(A.T @ z1).ravel() + p)
+            dt = (rg + rtk / tau + float(c_hat @ x1) - float(b @ z1)) / pivot
+            return x1 + dt * x2, z1 + dt * z2, dt
+
+        def residual(
+            dx: npt.NDArray[np.float64], dy: npt.NDArray[np.float64], dt: float
+        ) -> tuple[npt.NDArray[np.float64], float, float]:
+            dk = (rhs_tk - kappa * dt) / tau
+            e1 = rhs_p - (np.asarray(A @ dx).ravel() - b * dt)
+            e3 = rhs_g - (float(b @ dy) - float(c_hat @ dx) - dk + corner * dt)
+            return e1, e3, float(np.hypot(np.linalg.norm(e1), e3))
+
+        dx, dy, dt = solve(rhs_p, rhs_d + rhs_xs, rhs_g, rhs_tk)
+        rhs_norm = float(np.hypot(np.linalg.norm(rhs_p), rhs_g))
+        e1, e3, best = residual(dx, dy, dt)
+        for _ in range(REFINEMENT_STEPS):
+            if best <= REFINEMENT_RTOL * max(rhs_norm, 1e-300):
+                break
+            cx, cy, ct = solve(e1, np.zeros_like(dx), e3, 0.0)
+            cand = (dx + cx, dy + cy, dt + ct)
+            ce1, ce3, cnorm = residual(*cand)
+            if not cnorm < best:
+                break
+            (dx, dy, dt), e1, e3, best = cand, ce1, ce3, cnorm
+        ATdy = np.asarray(A.T @ dy).ravel()
+        ds = -ATdy + c * dt - rhs_d + np.asarray(P @ dx).ravel()
+        dk = (rhs_tk - kappa * dt) / tau
+        return dx, dy, dt, ds, dk
