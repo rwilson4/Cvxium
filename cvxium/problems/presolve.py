@@ -56,15 +56,18 @@ _HSD_CHECK_RTOL: float = 1e-5
 """Relative tolerance of the checks ``_tight_by_hsd`` makes on HSD's answer: ten times
 ``HsdSolver``'s default convergence tolerance."""
 
-HSD_MAX_ORDER: int = 2000
+HSD_MAX_ORDER: int = 10000
 """Largest order of the matrix HSD factors per iteration for which
 ``find_implicit_equalities(method="auto")`` uses ``HsdSolver``. On the sparse standard
 form the inequality rows fold into a diagonal and the split halves of each variable
 merge (``sparse_hsd``), so the factored matrix has order M plus the equality rows,
-which have no slack. Measured on random sparse problems, whose factored matrix fills
-in completely: M = 2000 with 10,000 rows takes about 4 s, and M = 5000 with 27,000
-rows about 17 s against HiGHS's 0.5 s on the same problem. Above this order the
-certificate costs too much to buy by default; ``method="hsd"`` still asks for it."""
+which have no slack. Measured on random sparse problems with signed entries, whose
+factored matrix fills in completely: M = 2000 with 10,000 rows takes 5 s, where HiGHS
+does not finish its first linear program in 300 s, and M = 5000 with 27,000 rows takes
+19 s. (On nonnegative random data HiGHS's presolve removes every row through forcing
+columns and finishes in 0.5 s, so data with sign structure can favor it.) A dense
+factorization of order 10,000 costs a few seconds per iteration, about a minute per
+solve; past that, HiGHS."""
 
 
 @dataclass(frozen=True, eq=False)

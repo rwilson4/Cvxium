@@ -107,7 +107,7 @@ Cvxium separates the *statement* of a problem from the *algorithm* that solves i
   rows, found by `LinearInequalityConstraintLayer.implicit_equalities`) to the equality
   layer before `Problem.solve` runs a solver, and maps the multipliers back;
   `find_implicit_equalities` diagnoses the general case with one sparse `HsdSolver`
-  solve (which also certifies the tight rows) or, past 2000 variables, HiGHS LPs.
+  solve (which also certifies the tight rows) or, past 10,000 variables, HiGHS LPs.
   `result.py` defines `SolveResult`, a frozen composition of parts
   (spine, `objective`, `duals`, solver-specific `diagnostics`, optional `certificate`
   and `phase1`) rather than an inheritance chain; it imports no other Cvxium module, to
