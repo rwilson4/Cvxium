@@ -440,6 +440,7 @@ class Problem:
         solver: Solver,
         x0: npt.NDArray[np.float64] | None = None,
         on_infeasible: OnInfeasible = "raise",
+        presolve: bool = True,
     ) -> SolveResult:
         """Run a solver on this problem, reporting the result in this problem's sense.
 
@@ -448,8 +449,15 @@ class Problem:
         the objective outcome is negated back (``ObjectiveOutcome.negated``) and
         ``objective_value`` reads g(w*). The solution point is never altered.
 
-        This is the sense-aware entry point: calling ``solver.solve(problem)`` directly
-        skips the flip and reports the raw -g minimization.
+        Before solving, ``cvxium.presolve`` moves implicit equalities (inequality rows
+        that pin a^T w, typically an equality written as two opposed rows) to the
+        equality constraint, since they leave the feasible set without a strict interior
+        and no interior-point method can start (issue #63). The multipliers are mapped
+        back (``PresolvedProblem.restore``), so the result reads as a solve of this
+        problem. A problem with no such rows is solved as given.
+
+        This is the sense-aware, presolving entry point: calling
+        ``solver.solve(problem)`` directly skips both the flip and the presolve.
 
         Parameters
         ----------
@@ -463,6 +471,10 @@ class Problem:
             ``"raise"`` raises as soon as the certificate appears; ``"continue"`` first
             drives the Phase I slack to its optimum and attaches that best-effort result
             to the raised exception.
+         presolve : bool
+            Whether to move implicit equalities to the equality constraint first
+            (default True). The scan costs O(nnz) per linear layer and is cached on
+            the layer.
 
         Returns
         -------
@@ -483,7 +495,16 @@ class Problem:
             Propagated from the solver when the problem is infeasible.
 
         """
-        result = solver.solve(self, x0, on_infeasible=on_infeasible)
+        if presolve:
+            # Imported lazily: ``presolve`` imports this module at top level.
+            from .presolve import presolve as presolve_problem
+
+            presolved = presolve_problem(self)
+            result = presolved.restore(
+                solver.solve(presolved.problem, x0, on_infeasible=on_infeasible)
+            )
+        else:
+            result = solver.solve(self, x0, on_infeasible=on_infeasible)
         if self.sense is Sense.MAXIMIZE and result.objective is not None:
             return replace(result, objective=result.objective.negated())
         return result

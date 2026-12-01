@@ -133,7 +133,7 @@ class Phase1BreakdownVerdictTest(unittest.TestCase):
         self, _name: str, solver: type[BarrierSolver] | type[PrimalDualSolver]
     ) -> None:
         with self.assertRaises(ProblemMarginallyFeasibleError) as ctx:
-            _empty_interior_problem().solve(solver=solver())
+            _empty_interior_problem().solve(solver=solver(), presolve=False)
         self.assertNotIsInstance(ctx.exception, ProblemCertifiablyInfeasibleError)
 
     def test_the_barrier_verdict_keeps_the_breakdown_and_the_last_iterate(
@@ -142,7 +142,7 @@ class Phase1BreakdownVerdictTest(unittest.TestCase):
         """Relies on #78's inaccurate solves to break down (see the problem's note)."""
         problem = _empty_interior_problem()
         with self.assertRaises(ProblemMarginallyFeasibleError) as ctx:
-            problem.solve(solver=BarrierSolver())
+            problem.solve(solver=BarrierSolver(), presolve=False)
         error = ctx.exception
         self.assertIsInstance(error.__cause__, InteriorPointMethodError)
         breakdown = _numerical_breakdown(error.__cause__)  # type: ignore[arg-type]
@@ -159,6 +159,6 @@ class Phase1BreakdownVerdictTest(unittest.TestCase):
         """
         with self.assertRaises(InteriorPointMethodError) as ctx:
             _empty_interior_problem().solve(
-                solver=BarrierSolver(), on_infeasible="continue"
+                solver=BarrierSolver(), on_infeasible="continue", presolve=False
             )
         self.assertIsNotNone(_numerical_breakdown(ctx.exception))

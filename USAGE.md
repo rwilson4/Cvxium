@@ -685,6 +685,39 @@ drive Phase I to its optimum before raising, so that `result` holds the
 least-infeasible point; the other solvers raise `NotImplementedError`
 for it.
 
+A marginal verdict on a problem you know is feasible usually means its
+feasible set has no strict interior: some inequality holds with equality
+at every feasible point, so no interior-point method can start. The
+usual cause is an equality written as two opposed rows, g'w ≤ h and
+-g'w ≤ -h, as MPS `L`/`G` pairs and split `cl = cu` ranges produce.
+`problem.solve` presolves these by default: rows of a
+`LinearInequalityConstraintLayer` (or a banded or arrow one) that agree
+up to scale and pin g'w to one value move to the equality constraint,
+and the multipliers are mapped back, so the result reads as a solve of
+the problem you wrote. Pass `presolve=False` to skip it; calling
+`solver.solve(problem)` directly skips it too. `cvxium.presolve(problem)`
+returns the reduced problem and the moved rows if you want to inspect
+them. An equality implied by a combination of rows (x ≤ y ≤ z ≤ x) is
+not a pair, and the marginal error then points at
+`find_implicit_equalities`, which names every tight inequality. On
+problems small enough for its dense normal equations it uses one
+`HsdSolver` solve, which needs no strictly feasible start and also
+returns multipliers certifying each tight row (`diagnosis.multipliers`);
+larger problems go to a short sequence of HiGHS linear programs:
+
+```python
+from cvxium import LinearInequalityConstraintLayer, find_implicit_equalities
+
+cycle = LinearInequalityConstraintLayer(
+    np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0], [-1.0, 0.0, 1.0]]),
+    cu=np.zeros(3),
+)
+box = BoundsConstraintLayer(lb=-np.ones(3), ub=np.ones(3))
+diagnosis = find_implicit_equalities(Problem.subject_to(ineq=[box, cycle]))
+assert not diagnosis.has_interior
+np.testing.assert_array_equal(diagnosis.rows[1], [0, 1, 2])
+```
+
 ### 5d. Unbounded problems and recession directions
 
 When `BarrierSolver` or `PrimalDualSolver` verifies a feasible direction

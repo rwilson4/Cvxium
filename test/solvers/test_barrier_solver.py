@@ -3937,9 +3937,13 @@ class FlatPhase1BoxTest(unittest.TestCase):
             patch.object(Problem, "make_phase1", recording),
             self.assertRaises(ProblemMarginallyFeasibleError) as ctx,
         ):
-            problem.solve(solver=BarrierSolver())
+            problem.solve(solver=BarrierSolver(), presolve=False)
         self.assertNotIsInstance(ctx.exception, ProblemCertifiablyInfeasibleError)
         self.assertEqual(len(radii), 2)
+        # The default presolve moves the twin rows to an equality (issue #63).
+        result = problem.solve(solver=BarrierSolver())
+        self.assertEqual(result.status, SolveStatus.OPTIMAL)
+        self.assertAlmostEqual(float(g @ result.solution[:n]), 1.0, places=8)
 
     def test_other_failures_are_not_retried(self) -> None:
         unboundedness = _flat_ray_failure()

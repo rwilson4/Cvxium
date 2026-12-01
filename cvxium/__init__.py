@@ -207,6 +207,13 @@ from .problems.objective import (
     ObjectivePoint,
     QuadraticObjective,
 )
+from .problems.presolve import (
+    ImplicitEquality,
+    ImplicitEqualityDiagnosis,
+    PresolvedProblem,
+    find_implicit_equalities,
+    presolve,
+)
 from .problems.problem import Problem, Sense
 from .problems.quadratic_constraints import (
     NormConstraintLayer,
@@ -351,6 +358,8 @@ __all__ = [
     "HsdDiagnostics",
     "HsdSolver",
     "ImbalanceConstraintLayer",
+    "ImplicitEquality",
+    "ImplicitEqualityDiagnosis",
     "IncompatibleStructureError",
     "InfeasibilityCertificate",
     "InnerSettings",
@@ -386,6 +395,7 @@ __all__ = [
     "Optimizer",
     "OuterSettings",
     "PermutedSystem",
+    "PresolvedProblem",
     "PrimalDualDiagnostics",
     "PrimalDualSettings",
     "PrimalDualSolver",
@@ -425,6 +435,7 @@ __all__ = [
     "WrongDiagnosticsError",
     "ZeroSystem",
     "enable_logging",
+    "find_implicit_equalities",
     "interpolate_frontier",
     "multiply_arrow_sparsity_pattern",
     "multiply_banded",
@@ -434,6 +445,7 @@ __all__ = [
     "multiply_diagonal",
     "multiply_rank_one_update",
     "multiply_rank_p_update",
+    "presolve",
     "solve_arrow_sparsity_pattern",
     "solve_banded",
     "solve_block_diagonal",
