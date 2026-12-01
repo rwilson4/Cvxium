@@ -501,8 +501,7 @@ def _tight_by_hsd(
     equations to ``_HSD_CHECK_RTOL``: ``HsdSolver`` tests convergence on the embedded
     iterate, so on an infeasible system whose τ collapses (with κ bounded away from
     zero) it can report OPTIMAL for a recovered point that violates them (issue #91).
-    And the
-    multipliers, zeroed off the tight rows, must certify them:
+    And the multipliers, zeroed off the tight rows, must certify them:
        G^T y + A^T ν ≈ 0,   h^T y + b^T ν ≈ 0,
     with ν the least-squares solution of the first, relative to ‖y‖_1.
 
