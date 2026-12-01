@@ -159,8 +159,12 @@ class SparseMatchesDenseTest(unittest.TestCase):
             for embedding in (_HsdEmbedding, _SparseNonnegHsdEmbedding)
         ]
         partitions = []
+        # The dense reference may stop ACCEPTABLE: on seed 2 its bordered LU turns
+        # singular one step short of the total-gap test (issue #66), while the
+        # sparse embedding, whose pivot is computed without cancellation, converges.
+        self.assertIn(results[0].status, (SolveStatus.OPTIMAL, SolveStatus.ACCEPTABLE))
+        self.assertEqual(results[1].status, SolveStatus.OPTIMAL)
         for result in results:
-            self.assertEqual(result.status, SolveStatus.OPTIMAL)
             s = result.solution[2 * M :]
             y = result.inequality_multipliers[2 * M :]
             partitions.append(np.flatnonzero(y > s))

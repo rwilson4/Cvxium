@@ -65,12 +65,18 @@ from ..problems.result import (
 )
 from ..solvers.optimization import (
     _duals_from,
+    _gap_scale,
     _legacy_solve_status,
 )
 from ..solvers.settings import (
     OptimizationSettings,
+    OuterSettings,
 )
 from ..solvers.solver import Solver
+
+STALL_ITERATIONS: int = 5
+"""Iterations without a new best max(gap, pres, dres) after which the loop stops and
+returns its best iterate, once that iterate meets ``outer.tolerance_soft``."""
 
 if TYPE_CHECKING:
     from ..diagnostics.trace import Trace
@@ -171,13 +177,21 @@ class HsdSolver(Solver):
 
         Builds the embedding, starts it at its canonical interior point, and iterates
         until the stopping test passes, a verified certificate appears, a Newton step
-        fails, or 100 iterations elapse. Convergence requires three measures of the
-        recovered point (x, y, s) / τ to fall below ``outer.tolerance``
-        (``_recovered_metrics``):
+        fails, the iterates stall, or 100 iterations elapse. Convergence requires
+        three measures of the recovered point (x, y, s) / τ to fall below
+        ``outer.tolerance`` (``_recovered_metrics``):
         - the relative primal residual ‖r_p‖ / (τ (1 + ‖b‖)),
         - the relative dual residual ‖r_d‖ / (τ (1 + ‖c‖)),
-        - the complementarity gap, relative to the recovered objectives' size,
-        with τ capped at 1 in the divisions.
+        - the total complementarity gap (x^T s + τ κ) / τ^2, against the scale
+          ``outer.objective_scale`` selects, as ``PrimalDualSolver`` tests its total
+          surrogate gap; by default (``None``) 1 + max(|p|, |d|) for the recovered
+          primal and dual objectives p and d, rather than ``PrimalDualSolver``'s
+          absolute gap,
+        with τ capped at 1 in the divisions. The loop keeps the iterate with the
+        smallest of max(gap, pres, dres). When it stops without converging, by a
+        stall (``STALL_ITERATIONS`` iterations without a new best), a failed step or
+        the iteration cap, and that best iterate meets ``outer.tolerance_soft`` and
+        is better than the final one, the best iterate is returned instead.
 
         Dividing by τ recovers the solution and the equality and inequality multipliers,
            x / τ,   y / τ,   s / τ,
@@ -263,6 +277,7 @@ class HsdSolver(Solver):
             outer_tol=settings.outer.tolerance,
             soft_tol=settings.outer.tolerance_soft,
             trace=trace,
+            outer=settings.outer,
         )
         trace.on_hsd_done(
             solver=solver_name,
@@ -288,6 +303,7 @@ class HsdSolver(Solver):
         outer_tol: float,
         soft_tol: float,
         trace: Trace,
+        outer: OuterSettings | None = None,
     ) -> tuple[
         float,
         Literal[0, 1, 2],
@@ -303,12 +319,17 @@ class HsdSolver(Solver):
         0 when all three are below ``outer_tol``. Otherwise, when κ dominates τ and the
         iterate carries a certificate that satisfies its equations to ``outer_tol``
         (``detect_infeasibility``), it stops with status 2, leaving the certificate for
-        ``_build_result`` to report. Otherwise it takes one Newton step
+        ``_build_result`` to report. Otherwise, when ``STALL_ITERATIONS`` iterations
+        have passed without a new best max(gap, pres, dres) and the best meets
+        ``soft_tol``, it stops. Otherwise it takes one Newton step
         (``_take_newton_step``). A ``ConeBoundaryError``
         or ``np.linalg.LinAlgError`` from the step ends the loop with status 1 when the
         pre-step iterate met ``soft_tol``, and with status 2 otherwise; the iterate is
         left at its pre-step value. ``_promote_terminal_status`` then settles the final
-        status.
+        status. Last, a run that did not converge falls back to its best iterate when
+        that iterate meets ``soft_tol`` and beats the final one: status 0 when it
+        meets ``outer_tol``, else 1. A best iterate that misses ``soft_tol`` is not
+        restored, so the final iterate stays available for the certificate check.
 
         Parameters
         ----------
@@ -322,6 +343,8 @@ class HsdSolver(Solver):
             Soft tolerance on the same measures.
          trace : Trace
             Receives one event per completed iteration.
+         outer : OuterSettings | None
+            Forwarded to ``_recovered_metrics`` for the gap's scale.
 
         Returns
         -------
@@ -368,13 +391,31 @@ class HsdSolver(Solver):
         # (no ``converged_hard`` break, no ``LinAlgError``). Gates the
         # post-loop recompute on the advanced iterate.
         exhausted_iters = True
+        best_merit = float("inf")
+        best_metrics = (float("inf"), float("inf"), float("inf"))
+        best_snapshot: tuple[Any, ...] | None = None
+        best_nit = 0
+        since_best = 0
 
         for nit in range(max_iters):
             iter_start = time.time()
             r_p, r_d, r_g, _r_xs, _r_tk = embedding.residuals()
             mu, rel_pres, rel_dres = self._recovered_metrics(
-                embedding, r_p, r_d, b_scale, c_scale
+                embedding, r_p, r_d, b_scale, c_scale, outer
             )
+            # Track the best iterate by its worst measure. Near the floor of the
+            # normal equations' accuracy the residuals can grow again while the gap
+            # keeps falling (RadOptLIB rt-qp-0062 as a QP, past iteration 22), so the
+            # loop keeps the best iterate to fall back on.
+            merit = max(mu, rel_pres, rel_dres)
+            if merit < best_merit:
+                best_merit = merit
+                best_metrics = (mu, rel_pres, rel_dres)
+                best_snapshot = embedding.snapshot()
+                best_nit = nit
+                since_best = 0
+            else:
+                since_best += 1
 
             converged_hard = (
                 mu < outer_tol and rel_pres < outer_tol and rel_dres < outer_tol
@@ -400,6 +441,18 @@ class HsdSolver(Solver):
                 status = 2
                 message = cert_message
                 converged_soft = False
+                exhausted_iters = False
+                break
+            # Stalled: no new best for ``STALL_ITERATIONS`` iterations, and the best
+            # already meets the soft tolerance. Requiring the latter keeps the loop
+            # going on an infeasible problem, whose recovered measures grow as τ
+            # collapses on the way to a certificate.
+            if since_best >= STALL_ITERATIONS and best_merit < soft_tol:
+                status = 2
+                message = (
+                    "HSD stalled: no improvement in max(gap, pres, dres) over "
+                    f"{STALL_ITERATIONS} iterations."
+                )
                 exhausted_iters = False
                 break
             try:
@@ -472,8 +525,26 @@ class HsdSolver(Solver):
                 soft_tol=soft_tol,
                 b_scale=b_scale,
                 c_scale=c_scale,
+                outer=outer,
             )
         )
+        # Fall back to the best iterate when the run did not converge and the best
+        # meets the soft tolerance but the final iterate is worse. A best iterate
+        # that misses the soft tolerance is not restored, so the final iterate stays
+        # available for ``_build_result``'s certificate check.
+        if (
+            status != 0
+            and best_snapshot is not None
+            and best_merit < soft_tol
+            and best_merit < max(mu, rel_pres, rel_dres)
+        ):
+            embedding.restore(best_snapshot)
+            mu, rel_pres, rel_dres = best_metrics
+            status = 0 if best_merit < outer_tol else 1
+            message = (
+                f"{message} Returning the best iterate, from iteration {best_nit} "
+                f"(mu={mu:.2e}, pres={rel_pres:.2e}, dres={rel_dres:.2e})."
+            )
         return mu, status, message, tau_history, kappa_history, gap_history
 
     @staticmethod
@@ -483,6 +554,7 @@ class HsdSolver(Solver):
         r_d: npt.NDArray[np.float64],
         b_scale: float,
         c_scale: float,
+        outer: OuterSettings | None = None,
     ) -> tuple[float, float, float]:
         """Return the convergence measures of the recovered point (x, y, s) / τ.
 
@@ -491,14 +563,18 @@ class HsdSolver(Solver):
         staying positive) they reach any tolerance while the recovered point x / τ
         misses A x = b by ‖r_p‖ / τ (issue #91). Dividing by τ measures the point the
         result reports:
-           μ / (τ_c^2 (1 + max(|c^T x|, |b^T y|) / τ)),
+           (x^T s + τ κ) / (τ_c^2 S),
            ‖r_p‖ / (τ_c (1 + ‖b‖)),   ‖r_d‖ / (τ_c (1 + ‖c‖)),
         with τ_c = min(τ, 1). The cap keeps the residual tests no looser than the
-        embedded ones when τ grows past 1. The gap is relative to the size of the
-        recovered objectives, as the residuals are relative to ‖b‖ and ‖c‖: μ is a
-        per-coordinate x^T s, which grows with the solution, so an absolute test
-        stalls on a program whose optimal value is large (it held only while τ
-        collapsed with it).
+        embedded ones when τ grows past 1. The gap is the embedding's total
+        complementarity, so that ``outer.tolerance`` bounds the same quantity as in
+        ``PrimalDualSolver`` (before issue #66 it was the average over the n + 1
+        coordinates, n + 1 times looser). Its scale S is ``_gap_scale``'s for an
+        explicit ``outer.objective_scale``, evaluated at the recovered point with
+        the recovered primal objective p = (c^T x + x^T P x / (2 τ)) / τ; by default
+        it is 1 + max(|p|, |d|), with d = (b^T y - x^T P x / (2 τ)) / τ the
+        recovered dual objective, relative like the residuals: an absolute test
+        stalls on a program whose optimal value is large.
 
         Parameters
         ----------
@@ -512,11 +588,14 @@ class HsdSolver(Solver):
             Primal residual scale 1 + ‖b‖.
          c_scale : float
             Dual residual scale 1 + ‖c‖.
+         outer : OuterSettings | None
+            The settings whose ``objective_scale`` sets the gap's scale; ``None``
+            for the default scale.
 
         Returns
         -------
          mu : float
-            Relative complementarity gap of the recovered point.
+            Relative total complementarity gap of the recovered point.
          rel_pres : float
             Relative primal residual of the recovered point.
          rel_dres : float
@@ -529,14 +608,22 @@ class HsdSolver(Solver):
         tau = embedding._tau or 0.0
         assert embedding._x is not None and embedding._y is not None
         half_quad = 0.5 * embedding.quadratic_form() / tau
-        objective_scale = 1.0 + (
-            max(
-                abs(float(embedding._c @ embedding._x) + half_quad),
-                abs(float(embedding._b @ embedding._y) - half_quad),
-            )
-            / tau
-        )
-        mu = embedding.complementarity_gap() / (tau_c**2 * objective_scale)
+        primal = (float(embedding._c @ embedding._x) + half_quad) / tau
+        dual = (float(embedding._b @ embedding._y) - half_quad) / tau
+        if outer is None or outer.objective_scale is None:
+            objective_scale = 1.0 + max(abs(primal), abs(dual))
+        else:
+            x_rec = embedding._x / tau
+            gradient = embedding._c.copy()
+            if embedding._P is not None:
+                gradient = gradient + np.asarray(embedding._P @ x_rec).ravel()
+            objective_scale = _gap_scale(outer, primal, gradient, x_rec)
+        # The total complementarity x^T s + τ κ of the embedding, not its average
+        # over the n + 1 coordinates: PrimalDualSolver tests its total surrogate gap,
+        # and before issue #66 an HSD tolerance allowed n + 1 times the gap a
+        # PrimalDualSolver tolerance did (4e4 times on rt-qp-0062).
+        total_gap = embedding.complementarity_gap() * (embedding._problem.dimension + 1)
+        mu = total_gap / (tau_c**2 * objective_scale)
         rel_pres = float(np.linalg.norm(r_p)) / (tau_c * b_scale)
         rel_dres = float(np.linalg.norm(r_d)) / (tau_c * c_scale)
         return mu, rel_pres, rel_dres
@@ -636,6 +723,7 @@ class HsdSolver(Solver):
         soft_tol: float,
         b_scale: float,
         c_scale: float,
+        outer: OuterSettings | None = None,
     ) -> tuple[Literal[0, 1, 2], str, float, float, float, bool]:
         """Recompute the final metrics after a full run and settle the status.
 
@@ -672,6 +760,8 @@ class HsdSolver(Solver):
             Primal residual scale 1 + ‖b‖.
          c_scale : float
             Dual residual scale 1 + ‖c‖.
+         outer : OuterSettings | None
+            Forwarded to ``_recovered_metrics`` for the gap's scale.
 
         Returns
         -------
@@ -692,7 +782,7 @@ class HsdSolver(Solver):
         if exhausted_iters:
             r_p_final, r_d_final, _, _, _ = embedding.residuals()
             mu, rel_pres, rel_dres = HsdSolver._recovered_metrics(
-                embedding, r_p_final, r_d_final, b_scale, c_scale
+                embedding, r_p_final, r_d_final, b_scale, c_scale, outer
             )
             converged_hard = (
                 mu < outer_tol and rel_pres < outer_tol and rel_dres < outer_tol
@@ -1743,6 +1833,40 @@ class _HsdEmbedding:
             + ("" if verify_tol is None else f", equations checked to {verify_tol:.1e}")
             + "). Problem likely marginally infeasible; no certificate populated.",
         )
+
+    def snapshot(self) -> tuple[Any, ...]:
+        """Return a copy of the embedded iterate, for ``restore``.
+
+        Returns
+        -------
+         state : tuple[Any, ...]
+            Copies of (x, y, τ, s, κ).
+
+        Raises
+        ------
+         RuntimeError
+            When ``initial_iterate`` has not been called.
+
+        """
+        if self._x is None or self._y is None or self._s is None:
+            raise RuntimeError(
+                "Embedded state not initialized; call initial_iterate() first."
+            )
+        return (self._x.copy(), self._y.copy(), self._tau, self._s.copy(), self._kappa)
+
+    def restore(self, state: tuple[Any, ...]) -> None:
+        """Set the embedded iterate to one returned by ``snapshot``.
+
+        Parameters
+        ----------
+         state : tuple[Any, ...]
+            A state from ``snapshot``.
+
+        """
+        x, y, tau, s, kappa = state
+        self._x, self._y, self._tau = x.copy(), y.copy(), tau
+        self._s, self._kappa = s.copy(), kappa
+        self._version += 1
 
     def advance_iterate(
         self,
