@@ -885,5 +885,123 @@ class TauCollapseTest(unittest.TestCase):
             )
 
 
+def _nonneg_embedding_at(
+    x: np.ndarray, s: np.ndarray, tau: float, kappa: float
+) -> _HsdEmbedding:
+    """An orthant embedding (one equality row) with its iterate set by hand."""
+    n = x.shape[0]
+    problem = Problem.minimize(LinearObjective(c=np.ones(n))).subject_to(
+        eq=EqualityConstraintLayer(np.ones((1, n)), np.array([1.0]))
+    )
+    embedding = _HsdEmbedding(problem=problem, cones=[Nonneg(n)])
+    embedding.initial_iterate()
+    embedding._x = x.copy()
+    embedding._s = s.copy()
+    embedding._tau = tau
+    embedding._kappa = kappa
+    return embedding
+
+
+class MehrotraStepTest(unittest.TestCase):
+    """Issue #94: the centering right-hand sides and the predictor-corrector step."""
+
+    def test_centering_rhs_is_the_newton_linearization(self) -> None:
+        """On an orthant, x ∘ rhs_xs = σμ - x ∘ s: equation (IV) times x reads
+        s ∘ Δx + x ∘ Δs = σμ - x ∘ s, with no factor 2."""
+        rng = np.random.default_rng(0)
+        x = rng.uniform(0.5, 2.0, 5)
+        s = rng.uniform(0.5, 2.0, 5)
+        embedding = _nonneg_embedding_at(x, s, tau=0.7, kappa=0.3)
+        rhs_xs, rhs_tk = embedding.compute_centering_rhs(sigma=0.4, mu=0.8)
+        np.testing.assert_allclose(x * rhs_xs, 0.4 * 0.8 - x * s, rtol=1e-12)
+        self.assertAlmostEqual(rhs_tk, 0.4 * 0.8 - 0.7 * 0.3)
+
+    def test_corrector_subtracts_the_affine_product(self) -> None:
+        """With affine deltas the target loses Δx_aff ∘ Δs_aff (not the square of
+        their average) and rhs_tk loses Δτ_aff Δκ_aff."""
+        rng = np.random.default_rng(1)
+        x = rng.uniform(0.5, 2.0, 5)
+        s = rng.uniform(0.5, 2.0, 5)
+        dx = rng.standard_normal(5)
+        ds = rng.standard_normal(5)
+        embedding = _nonneg_embedding_at(x, s, tau=0.7, kappa=0.3)
+        rhs_xs, rhs_tk = embedding.compute_centering_rhs(
+            sigma=0.2,
+            mu=0.5,
+            delta_x_aff=dx,
+            delta_s_aff=ds,
+            delta_tau_aff=0.1,
+            delta_kappa_aff=-0.2,
+        )
+        np.testing.assert_allclose(
+            x * rhs_xs, 0.2 * 0.5 - x * s - dx * ds, rtol=1e-12, atol=1e-14
+        )
+        self.assertAlmostEqual(rhs_tk, 0.2 * 0.5 - 0.7 * 0.3 + 0.02)
+
+    def test_second_order_cone_rhs_linearizes_the_scaled_product(self) -> None:
+        """For any Δx, Δs satisfying equation (IV) on a second-order cone, the
+        linearized scaled complementarity v ∘ (W^{-1} Δx + W Δs) equals σμe - v ∘ v."""
+        cone = SecondOrderCone(dim=3)
+        x = np.array([2.0, 0.5, -0.3])
+        s = np.array([1.5, -0.2, 0.4])
+        embedding = _embedding_with_state(
+            A=np.array([[1.0, 0.0, 0.0]]),
+            b=np.array([1.0]),
+            c=np.array([1.0, 0.0, 0.0]),
+            x=x,
+            y=np.array([0.0]),
+            tau=1.0,
+            s=s,
+            kappa=1.0,
+        )
+        sigma, mu = 0.3, 0.9
+        rhs_xs, _ = embedding.compute_centering_rhs(sigma=sigma, mu=mu)
+        W = cone.nt_scaling(x, s)
+        dx = np.array([0.1, -0.2, 0.05])
+        ds = rhs_xs - W.apply_W_inv(W.apply_W_inv(dx))  # W^{-2} Δx + Δs = rhs_xs
+        v = W.apply_W(s)
+        linearized = cone.jordan_product(v, W.apply_W_inv(dx) + W.apply_W(ds))
+        target = sigma * mu * cone.interior_point() - cone.jordan_product(v, v)
+        np.testing.assert_allclose(linearized, target, atol=1e-12)
+
+    def test_one_factorization_per_iteration(self) -> None:
+        """The predictor and corrector share the iterate's factorization."""
+        rng = np.random.default_rng(2)
+        A = rng.uniform(0.1, 1.0, (4, 12))
+        b = A @ rng.uniform(0.5, 1.0, 12)
+        problem = Problem.minimize(
+            LinearObjective(c=rng.uniform(0.1, 1, 12))
+        ).subject_to(eq=EqualityConstraintLayer(A, b))
+        original = _HsdEmbedding._factor_reduced
+        with unittest.mock.patch.object(
+            _HsdEmbedding, "_factor_reduced", autospec=True, side_effect=original
+        ) as factor:
+            result = HsdSolver(cones=[Nonneg(12)]).solve(problem)
+        self.assertEqual(result.status, SolveStatus.OPTIMAL)
+        self.assertEqual(factor.call_count, result.n_iterations)
+
+    def test_centering_targets_the_embedded_gap(self) -> None:
+        """Each step centers on the embedding's own gap μ, not the relative,
+        recovered-point gap the convergence test measures (which differ once τ or
+        the objective's magnitude is far from 1)."""
+        A = np.array([[1.0, -1.0]])
+        problem = Problem.minimize(LinearObjective(c=np.array([1.0, 0.0]))).subject_to(
+            eq=EqualityConstraintLayer(A, np.array([1e3]))
+        )
+        seen: list[tuple[float, float]] = []
+        original = _HsdEmbedding.compute_centering_rhs
+
+        def spy(self: _HsdEmbedding, *args: object, **kwargs: object) -> object:
+            seen.append((float(kwargs["mu"]), self.complementarity_gap()))  # type: ignore[arg-type]
+            return original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        with unittest.mock.patch.object(_HsdEmbedding, "compute_centering_rhs", spy):
+            result = HsdSolver(cones=[Nonneg(2)]).solve(problem)
+        self.assertEqual(result.status, SolveStatus.OPTIMAL)
+        self.assertTrue(seen)
+        for passed, embedded in seen:
+            self.assertEqual(passed, embedded)
+
+
 if __name__ == "__main__":
     unittest.main()

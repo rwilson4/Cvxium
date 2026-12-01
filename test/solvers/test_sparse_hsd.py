@@ -186,6 +186,25 @@ class SparseMatchesDenseTest(unittest.TestCase):
         np.testing.assert_allclose(A @ result.solution, b, atol=1e-5)
 
 
+class FactorReuseTest(unittest.TestCase):
+    """The Mehrotra predictor and corrector share one factorization (#94)."""
+
+    def test_one_normal_equations_build_per_iteration(self) -> None:
+        """_NormalEquations is built once per iteration, not once per solve."""
+        rng = np.random.default_rng(6)
+        G = rng.standard_normal((30, 8))
+        h = G @ rng.standard_normal(8) + rng.uniform(0.1, 1.0, 30)
+        A = _diagnosis_form(G)
+        problem = _lp(np.zeros(A.shape[1]), A.toarray(), h)
+        original = _NormalEquations.__init__
+        with patch.object(
+            _NormalEquations, "__init__", autospec=True, side_effect=original
+        ) as build:
+            result = HsdSolver(cones=[Nonneg(A.shape[1])]).solve(problem)
+        self.assertEqual(result.status, SolveStatus.OPTIMAL)
+        self.assertEqual(build.call_count, result.n_iterations)
+
+
 class DispatchTest(unittest.TestCase):
     """HsdSolver picks the embedding from the cones and A."""
 

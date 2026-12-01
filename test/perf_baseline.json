@@ -1,4 +1,7 @@
 {
+  "test.diagnostics.test_logging.VerboseLoggingTest.test_a_verbose_solve_prints_each_line_once_under_basic_config": [
+    42
+  ],
   "test.diagnostics.test_trace.DataFrameTraceTest.test_dataframe_has_sparse_columns": [
     23
   ],
@@ -24,19 +27,19 @@
     23
   ],
   "test.diagnostics.test_trace.HsdEventsTest.test_brackets_run_exactly_once": [
-    7
+    4
   ],
   "test.diagnostics.test_trace.HsdEventsTest.test_done_carries_solver_status_nits_elapsed": [
-    7
+    4
   ],
   "test.diagnostics.test_trace.HsdEventsTest.test_emits_at_least_one_iteration": [
-    7
+    4
   ],
   "test.diagnostics.test_trace.HsdEventsTest.test_iteration_schema": [
-    7
+    4
   ],
   "test.diagnostics.test_trace.HsdEventsTest.test_start_carries_solver_class": [
-    7
+    4
   ],
   "test.diagnostics.test_trace.ListTraceTest.test_btls_schema": [
     23
@@ -105,7 +108,7 @@
     5
   ],
   "test.diagnostics.test_trace.SolverLabelTest.test_label_overrides_hsd_solver_name": [
-    7
+    4
   ],
   "test.diagnostics.test_trace.SolverLabelTest.test_label_overrides_pd_solver_name": [
     6
@@ -115,6 +118,41 @@
   ],
   "test.problems.test_objective.LiftedObjectiveTest.test_epigraph_solve": [
     53
+  ],
+  "test.problems.test_presolve.FindImplicitEqualitiesTest.test_auto_dispatches_on_size": [
+    6
+  ],
+  "test.problems.test_presolve.FindImplicitEqualitiesTest.test_bound_pinned_by_row_and_equality_0_hsd": [
+    5
+  ],
+  "test.problems.test_presolve.FindImplicitEqualitiesTest.test_curved_layer_is_skipped_0_hsd": [
+    5
+  ],
+  "test.problems.test_presolve.FindImplicitEqualitiesTest.test_cycle_0_hsd": [
+    6
+  ],
+  "test.problems.test_presolve.FindImplicitEqualitiesTest.test_hsd_certificate_0_cycle": [
+    6
+  ],
+  "test.problems.test_presolve.FindImplicitEqualitiesTest.test_hsd_certificate_1_pinned_bound": [
+    5
+  ],
+  "test.problems.test_presolve.FindImplicitEqualitiesTest.test_infeasible_0_hsd": [
+    5
+  ],
+  "test.problems.test_presolve.FindImplicitEqualitiesTest.test_strict_interior_0_hsd": [
+    6
+  ],
+  "test.problems.test_presolve.PresolvedSolveTest.test_maximize_keeps_sense": [
+    5
+  ],
+  "test.problems.test_presolve.PresolvedSolveTest.test_solve_matches_explicit_equality_0_barrier": [
+    66,
+    66
+  ],
+  "test.problems.test_presolve.PresolvedSolveTest.test_solve_matches_explicit_equality_1_pd": [
+    10,
+    10
   ],
   "test.problems.test_problem.ProblemMaximizeTest.test_solve_maximization_leaves_the_solution_point_untouched": [
     1
@@ -263,6 +301,14 @@
   "test.solvers.test_barrier_solver.BarrierSolverWithEqualityTest.test_solves_bound_constrained_quadratic_with_equality_1": [
     18
   ],
+  "test.solvers.test_barrier_solver.CenteringStepQuadraticPhaseUnitStepTest.test_a_floor_stall_ends_the_schedule_with_the_best_bounds_0_from_the_last_step": [
+    66,
+    70
+  ],
+  "test.solvers.test_barrier_solver.CenteringStepQuadraticPhaseUnitStepTest.test_a_floor_stall_ends_the_schedule_with_the_best_bounds_1_three_steps_early": [
+    66,
+    56
+  ],
   "test.solvers.test_barrier_solver.DominantLowRankUpdateTest.test_the_lp_converges_rather_than_stopping_on_an_uphill_step": [
     55
   ],
@@ -275,6 +321,9 @@
   "test.solvers.test_barrier_solver.FeasibilityThresholdEarlyStopTest.test_stops_at_threshold_above_the_optimum": [
     57,
     2
+  ],
+  "test.solvers.test_barrier_solver.FlatPhase1BoxTest.test_empty_interior_beside_a_flat_ray_is_one_boxed_solve": [
+    58
   ],
   "test.solvers.test_barrier_solver.FlatPhase1BoxTest.test_issue_28_lp_is_solved_without_primal_dual_0_seed_0": [
     93
@@ -395,34 +444,110 @@
     8
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_apex_pinned_socp_recovers_optimum": [
-    7
+    4
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_feasible_problem_no_cert_through_solve": [
-    7
+    4
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_pin_apex_socp": [
-    7
+    4
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_primal_value_matches_at_optimum": [
-    7
+    4
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_product_cone_returns_without_raising": [
-    7
+    5
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_radial_boundary_terminates_gracefully_or_converges": [
-    14
+    5
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_result_fields_populated": [
-    7
+    4
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_solve_returns_hsd_result": [
-    7
+    4
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_status_one_on_soft_tolerance": [
-    15
+    7
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_status_zero_on_hard_tolerance": [
+    4
+  ],
+  "test.solvers.test_hsd_solver.MehrotraStepTest.test_centering_targets_the_embedded_gap": [
     7
+  ],
+  "test.solvers.test_hsd_solver.MehrotraStepTest.test_one_factorization_per_iteration": [
+    6
+  ],
+  "test.solvers.test_hsd_solver.TauCollapseTest.test_feasible_lp_with_large_solution_converges_accurately": [
+    7,
+    8
+  ],
+  "test.solvers.test_hsd_solver.TauCollapseTest.test_infeasible_lp_is_certified_not_optimal": [
+    5
+  ],
+  "test.solvers.test_hsd_solver.TauCollapseTest.test_unbounded_lp_is_certified_not_optimal": [
+    2
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_bounded_lp_matches_highs_0_barrier_3x2": [
+    63
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_bounded_lp_matches_highs_1_barrier_20x10": [
+    78
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_bounded_lp_matches_highs_2_barrier_200x100": [
+    85
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_bounded_lp_matches_highs_3_primal_dual_3x2": [
+    8
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_bounded_lp_matches_highs_4_primal_dual_20x10": [
+    8
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_bounded_lp_matches_highs_5_primal_dual_200x100": [
+    8
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_feasibility_problem_finds_a_point_0_barrier_3x2": [
+    2
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_feasibility_problem_finds_a_point_1_barrier_20x10": [
+    2
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_feasibility_problem_finds_a_point_2_barrier_200x100": [
+    2
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_feasibility_problem_finds_a_point_3_primal_dual_3x2": [
+    2
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_feasibility_problem_finds_a_point_4_primal_dual_20x10": [
+    2
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_feasibility_problem_finds_a_point_5_primal_dual_200x100": [
+    2
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_qp_reaches_phase_ii_0_barrier_3x2": [
+    73
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_qp_reaches_phase_ii_1_barrier_20x10": [
+    72
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_qp_reaches_phase_ii_2_barrier_200x100": [
+    84
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_qp_reaches_phase_ii_3_primal_dual_3x2": [
+    13
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_qp_reaches_phase_ii_4_primal_dual_20x10": [
+    12
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_qp_reaches_phase_ii_5_primal_dual_200x100": [
+    15
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_an_unbounded_lp_is_certified_0_barrier": [
+    3
+  ],
+  "test.solvers.test_lineality_space.LinealitySpaceTest.test_an_unbounded_lp_is_certified_1_primal_dual": [
+    3
   ],
   "test.solvers.test_linear_programs.FreeVariableLinearProgramTest.test_matches_highs_0_barrier_noeq_warm": [
     62
@@ -793,6 +918,20 @@
   "test.solvers.test_scale_invariance.ObjectiveScaleTest.test_relative_solves_a_large_objective_11_primal_dual_1e_06_seed_2": [
     8
   ],
+  "test.solvers.test_singular_quadratic.BadlyScaledTest.test_primal_dual_certifies_a_valid_bound": [
+    50,
+    100
+  ],
+  "test.solvers.test_singular_quadratic.BadlyScaledTest.test_without_the_retry_the_bound_is_lost": [
+    50
+  ],
+  "test.solvers.test_singular_quadratic.FreeVariablesTest.test_both_solvers_agree_with_certified_duals": [
+    71,
+    11
+  ],
+  "test.solvers.test_singular_quadratic.FreeVariablesTest.test_the_barrier_needs_no_damped_retry": [
+    71
+  ],
   "test.solvers.test_singular_quadratic.SingularQuadraticTest.test_certified_optimal_with_stationary_duals_0_BarrierSolver_ineq": [
     73
   ],
@@ -814,27 +953,27 @@
     14
   ],
   "test.solvers.test_solve_second_order_cone_program.SolveSecondOrderConeProgramTest.test_a_soc_diag_hint_agrees_with_runtime_detection": [
-    15,
-    15
+    7,
+    7
   ],
   "test.solvers.test_solve_second_order_cone_program.SolveSecondOrderConeProgramTest.test_converges_and_satisfies_constraints_0": [
-    15
+    7
   ],
   "test.solvers.test_solve_second_order_cone_program.SolveSecondOrderConeProgramTest.test_converges_and_satisfies_constraints_1": [
-    15
+    7
   ],
   "test.solvers.test_solve_second_order_cone_program.SolveSecondOrderConeProgramTest.test_converges_and_satisfies_constraints_2": [
-    17
+    9
   ],
   "test.solvers.test_solve_second_order_cone_program.SolveSecondOrderConeProgramTest.test_hsd_embedding_returns_feasible_solution_0": [
-    15
+    8
   ],
   "test.solvers.test_solve_second_order_cone_program.SolveSecondOrderConeProgramTest.test_hsd_embedding_returns_feasible_solution_1": [
-    15
+    7
   ],
   "test.solvers.test_solve_second_order_cone_program.SolveSecondOrderConeProgramTest.test_settings_are_forwarded": [
-    16,
-    7
+    8,
+    4
   ],
   "test.solvers.test_solver.SolveFeasibilityTest.test_ellipsoid_with_background_does_not_short_circuit": [
     2
@@ -853,6 +992,88 @@
   ],
   "test.solvers.test_solver.SolveObjNoneRoutesToFeasibilityTest.test_primal_dual_routes_obj_none": [
     0
+  ],
+  "test.solvers.test_sparse_hsd.DispatchTest.test_sparse_a_and_nonneg_cones_choose_the_sparse_embedding": [
+    5
+  ],
+  "test.solvers.test_sparse_hsd.DispatchTest.test_sparse_a_with_a_cone_densifies": [
+    4
+  ],
+  "test.solvers.test_sparse_hsd.FactorReuseTest.test_one_normal_equations_build_per_iteration": [
+    6
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_empty_interior_partition_0": [
+    7,
+    7
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_empty_interior_partition_1": [
+    6,
+    6
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_empty_interior_partition_2": [
+    6,
+    6
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_empty_interior_partition_3": [
+    7,
+    7
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_empty_interior_partition_4": [
+    7,
+    7
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_empty_interior_partition_5": [
+    7,
+    7
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_feasible_equality_lp_0": [
+    9,
+    9
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_feasible_equality_lp_1": [
+    8,
+    8
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_feasible_equality_lp_2": [
+    9,
+    9
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_feasible_equality_lp_3": [
+    8,
+    8
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_inequality_lp_with_slacks_0": [
+    10,
+    10
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_inequality_lp_with_slacks_1": [
+    9,
+    9
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_inequality_lp_with_slacks_2": [
+    12,
+    12
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_inequality_lp_with_slacks_3": [
+    9,
+    9
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_infeasible_and_unbounded": [
+    5,
+    2
+  ],
+  "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_rank_deficient_rows": [
+    7
+  ],
+  "test.solvers.test_wide_linear_layer.WideLinearLayerTest.test_the_solve_finishes_0_barrier": [
+    135
+  ],
+  "test.solvers.test_wide_linear_layer.WideLinearLayerTest.test_the_solve_finishes_1_primal_dual": [
+    26
+  ],
+  "test.solvers.test_wide_linear_layer.WideLinearLayerTest.test_the_solvers_agree": [
+    135,
+    26
   ],
   "test.test_documentation.DocumentationExamplesTest.test_banded_quadratic_programs_guide_examples_run": [
     13,
@@ -881,8 +1102,8 @@
     1
   ],
   "test.test_documentation.DocumentationExamplesTest.test_usage_guide_examples_run": {
-    "solves": 43,
-    "total": 2078,
+    "solves": 44,
+    "total": 2077,
     "max": 79
   }
 }
