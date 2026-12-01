@@ -214,6 +214,73 @@ class PresolveTest(unittest.TestCase):
         self.assertIs(presolved.problem, problem)
 
 
+class _CustomLayer(LinearInequalityConstraintLayer):
+    """A user subclass, as with a custom hessian_contribution, that does not
+    implement restricted_to_rows."""
+
+
+class _RestrictableCustomLayer(_CustomLayer):
+    """The same subclass with restricted_to_rows, as the guide recommends."""
+
+    def restricted_to_rows(
+        self, keep: npt.NDArray[np.intp]
+    ) -> LinearInequalityConstraintLayer | None:
+        cl, cu = self.row_bounds()
+        if keep.size == 0:
+            return None
+        return _RestrictableCustomLayer(self.rows_of_A(keep), cl=cl[keep], cu=cu[keep])
+
+
+class CustomSubclassTest(unittest.TestCase):
+    """Presolve and its hints for user subclasses of the linear layer."""
+
+    @staticmethod
+    def _problem(layer_cls: type[LinearInequalityConstraintLayer]) -> Problem:
+        obj, A, cu, g, h = _qp_with_pair()
+        layer = layer_cls(np.vstack([A, g, -g]), cu=np.concatenate([cu, [h, -h]]))
+        return Problem.minimize(obj).subject_to(ineq=[layer])
+
+    def test_can_restrict_rows(self) -> None:
+        """The base class and the library's subclasses can; a subclass that does not
+        override restricted_to_rows cannot."""
+        A = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]])
+        cu = np.ones(2)
+        self.assertTrue(LinearInequalityConstraintLayer(A, cu=cu).can_restrict_rows())
+        self.assertTrue(BandedLinearInequalityLayer(A, cu).can_restrict_rows())
+        self.assertFalse(_CustomLayer(A, cu=cu).can_restrict_rows())
+        self.assertTrue(_RestrictableCustomLayer(A, cu=cu).can_restrict_rows())
+
+    def test_unrestrictable_subclass_warns_with_the_remedy(self) -> None:
+        """The presolve leaves the layer whole and says how to fix it."""
+        problem = self._problem(_CustomLayer)
+        with self.assertLogs("cvxium.presolve", logging.WARNING) as logs:
+            presolved = presolve(problem)
+        self.assertIs(presolved.problem, problem)
+        message = "\n".join(logs.output)
+        self.assertIn("rows [12, 13]", message)
+        self.assertIn("_CustomLayer.restricted_to_rows(keep)", message)
+
+    def test_unrestrictable_subclass_hint_names_the_layer(self) -> None:
+        """Problem.solve fails as before, and the hint does not claim that
+        Problem.solve would have moved the rows."""
+        with self.assertRaises(ProblemMarginallyFeasibleError) as ctx:
+            self._problem(_CustomLayer).solve(PrimalDualSolver())
+        message = str(ctx.exception)
+        self.assertIn("layer 0 rows [12, 13]", message)
+        self.assertIn("layer 0 (_CustomLayer)", message)
+        self.assertIn("restricted_to_rows", message)
+        self.assertNotIn("calling solver.solve directly does not", message)
+
+    def test_restrictable_subclass_is_presolved(self) -> None:
+        """With restricted_to_rows, the subclass is rebuilt and the problem solves."""
+        problem = self._problem(_RestrictableCustomLayer)
+        presolved = presolve(problem)
+        self.assertTrue(presolved.changed)
+        self.assertIsInstance(presolved.problem.ineq[0], _RestrictableCustomLayer)
+        result = problem.solve(PrimalDualSolver())
+        self.assertEqual(result.status, SolveStatus.OPTIMAL)
+
+
 class PresolvedSolveTest(unittest.TestCase):
     """Problem.solve presolves an empty-interior problem and restores the duals."""
 

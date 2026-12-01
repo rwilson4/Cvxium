@@ -146,10 +146,16 @@ n = data["G"].shape[1]
 An interior-point method needs a point that satisfies every inequality
 strictly, and this problem has none: no x satisfies w^T x < c and
 -w^T x < -c at once. Given the pair as written, Phase I can only
-discover that the best achievable margin is zero, at great expense
-(tens of minutes on the full instance). The remedy is a small presolve
-step: find each pair of rows that are exact negatives of each other,
-and state the pair as one equality.
+discover that the best achievable margin is zero, and stops with a
+`ProblemMarginallyFeasibleError` that names the two rows. The remedy is
+a presolve step: find each pair of rows that are exact negatives of each
+other, and state the pair as one equality.
+
+`Problem.solve` does this for you (`cvxium.presolve`), for the library's
+linear layers and for any subclass that can rebuild itself on a subset
+of its rows; the arrow layer below shows how. Here we split the pair by
+hand, to see what the presolve does, and use the split rows for the
+first formulations:
 
 ```python
 def split_equalities(G, h):
@@ -498,7 +504,11 @@ assembles
 - the corner G_b^T D G_b, formed densely.
 
 All three products keep their sparsity patterns from step to step, so
-the splitting happens once, in the constructor.
+the splitting happens once, in the constructor. The layer also
+implements `restricted_to_rows`, which rebuilds it on a subset of its
+rows: that is what lets `Problem.solve` move the fixed pair to an
+equality, so this formulation can take G and h exactly as RadOptLIB
+stores them, with no hand-made split.
 
 ```python
 class SparseArrowInequalityLayer(LinearInequalityConstraintLayer):
@@ -506,6 +516,7 @@ class SparseArrowInequalityLayer(LinearInequalityConstraintLayer):
 
     def __init__(self, G, cu, core_dimension):
         super().__init__(G, cu=cu)
+        self._core_dimension = core_dimension
         G = sp.csr_array(G)
         G_core = G[:, :core_dimension].tocsr()
         self._G_border = G[:, core_dimension:].tocsc()
@@ -526,6 +537,13 @@ class SparseArrowInequalityLayer(LinearInequalityConstraintLayer):
         border = self._G_core.T @ D_border
         corner = (self._G_border.T @ D_border).toarray()
         return SparseArrowSystem(core, border, corner)
+
+    def restricted_to_rows(self, keep):
+        """The same layer on a subset of the rows, for Problem.solve's presolve."""
+        _, cu = self.row_bounds()
+        if keep.size == 0:
+            return None
+        return SparseArrowInequalityLayer(self.rows_of_A(keep), cu[keep], self._core_dimension)
 ```
 
 The objective must report its Hessian in the same shape, so that the
@@ -537,7 +555,8 @@ variables first, so we reorder the variables before building the
 problem, and undo the permutation on the solution.
 
 ```python
-def arrow_problem(data, G, h, A, b):
+def arrow_problem(data):
+    G, h = data["G"], data["h"]  # as stored, fixed pair included
     n = G.shape[1]
     n_beam = int(np.flatnonzero(np.diff(sp.csr_array(data["Q"]).indptr)).max()) + 1
     n_core = n - n_beam
@@ -549,17 +568,16 @@ def arrow_problem(data, G, h, A, b):
     problem = Problem.minimize(
         QuadraticObjective(c=data["q"][order], hessian_contribution=objective_hessian)
     ).subject_to(
-        eq=EqualityConstraintLayer(A=A[:, order], b=b),
         ineq=[
             BoundsConstraintLayer(lb=data["l"][order], ub=data["u"][order]),
-            SparseArrowInequalityLayer(G[:, order], cu=h, core_dimension=n_core),
+            SparseArrowInequalityLayer(sp.csr_array(G)[:, order], cu=h, core_dimension=n_core),
         ],
     )
     return problem, order
 
 
-problem, order = arrow_problem(data, G, h, A, b)
-arrow = problem.solve(solver=PrimalDualSolver(settings))
+problem, order = arrow_problem(data)
+arrow = problem.solve(solver=PrimalDualSolver(settings))  # presolves the fixed pair
 x_arrow = np.empty(n)
 x_arrow[order] = arrow.solution
 np.testing.assert_allclose(x_arrow, stock.solution, atol=1e-5)

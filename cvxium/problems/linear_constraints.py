@@ -1906,6 +1906,25 @@ class LinearInequalityConstraintLayer(SlackConstraintLayer):
         equalities.sort(key=lambda e: e.representative)
         return tuple(equalities)
 
+    def can_restrict_rows(self) -> bool:
+        """Report whether ``restricted_to_rows`` can rebuild this layer.
+
+        True for this class and for any subclass that overrides
+        ``restricted_to_rows``. ``cvxium.presolve`` moves a layer's implicit
+        equalities only when this holds, so a subclass with a custom
+        ``hessian_contribution`` (and so its own constructor) should override
+        ``restricted_to_rows`` to take part.
+
+        Returns
+        -------
+         can_restrict : bool
+            Whether the layer can be rebuilt on a subset of its rows.
+
+        """
+        method = type(self).restricted_to_rows
+        base = LinearInequalityConstraintLayer.restricted_to_rows
+        return type(self) is LinearInequalityConstraintLayer or method is not base
+
     def restricted_to_rows(
         self, keep: npt.NDArray[np.intp]
     ) -> "LinearInequalityConstraintLayer | None":
@@ -1913,9 +1932,12 @@ class LinearInequalityConstraintLayer(SlackConstraintLayer):
 
         The rows keep their order, so the new layer's constraints are the old layer's
         constraints on ``keep``, in the same relative order. Subclasses that take more
-        than A and the bounds at construction override this; a subclass that does not
-        is reported by raising ``NotImplementedError``, so a caller such as the
-        presolve can leave it whole rather than rebuild it as the wrong type.
+        than A and the bounds at construction override this, usually in three
+        lines: read the bounds with ``row_bounds``, select the rows of A with
+        ``rows_of_A``, and call their own constructor (``None`` for an empty
+        ``keep``). A subclass that does not is reported by raising
+        ``NotImplementedError`` (see ``can_restrict_rows``), so a caller such as the
+        presolve leaves it whole rather than rebuild it as the wrong type.
 
         Parameters
         ----------

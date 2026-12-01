@@ -697,7 +697,11 @@ and the multipliers are mapped back, so the result reads as a solve of
 the problem you wrote. Pass `presolve=False` to skip it; calling
 `solver.solve(problem)` directly skips it too. `cvxium.presolve(problem)`
 returns the reduced problem and the moved rows if you want to inspect
-them. An equality implied by a combination of rows (x ≤ y ≤ z ≤ x) is
+them. A subclass of `LinearInequalityConstraintLayer` that you wrote
+(to supply your own `hessian_contribution`, say) takes part only if it
+implements `restricted_to_rows(keep)`, which rebuilds the layer on the
+rows it is given; otherwise the presolve leaves it whole and warns. The
+radiotherapy guide's arrow layer shows the three lines it takes. An equality implied by a combination of rows (x ≤ y ≤ z ≤ x) is
 not a pair, and the marginal error then points at
 `find_implicit_equalities`, which names every tight inequality. When at
 most 10,000 variables appear in more than a few rows each (variables in

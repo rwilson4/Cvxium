@@ -222,7 +222,8 @@ def presolve(problem: Problem, rtol: float = EQUALITY_RTOL) -> PresolvedProblem:
     ``SparseSaddleFactory``. Any other factory (banded, arrow) exploits an ordering of
     A that appended rows would break, so the presolve then logs a warning and leaves the
     problem unchanged. A layer subclass that does not implement
-    ``restricted_to_rows`` is likewise left whole. An appended row that duplicates an
+    ``restricted_to_rows`` (``can_restrict_rows`` is False) is likewise left whole,
+    with a warning that names the rows and the remedy. An appended row that duplicates an
     existing equality is harmless: the equality projection and the saddle solves work
     through rank-deficient A.
 
@@ -267,21 +268,23 @@ def presolve(problem: Problem, rtol: float = EQUALITY_RTOL) -> PresolvedProblem:
         keep = np.setdiff1d(np.arange(layer.num_rows, dtype=np.intp), moved).astype(
             np.intp
         )
-        try:
-            restricted = layer.restricted_to_rows(keep)
-        except NotImplementedError:
+        if not layer.can_restrict_rows():
             logger.warning(
-                "Layer %d (%s) has %d implicit equalities but cannot be rebuilt on a "
-                "subset of its rows; leaving it whole, so its strict interior stays "
-                "empty.",
+                "Layer %d (%s) has %d implicit equalities (rows %s) but cannot be "
+                "rebuilt on a subset of its rows, so they stay and its strict interior "
+                "stays empty. Implement %s.restricted_to_rows(keep) so the presolve "
+                "can move them, or move them to the EqualityConstraintLayer yourself.",
                 index,
                 type(layer).__name__,
                 len(equalities),
+                "; ".join(str(e.rows.tolist()) for e in equalities[:5]),
+                type(layer).__name__,
             )
             new_ineq.append(layer)
             ineq_map.append(positions)
             offset += n_c
             continue
+        restricted = layer.restricted_to_rows(keep)
         if restricted is not None:
             new_ineq.append(restricted)
             kept_rows = np.isin(layer.constraint_rows(), keep)
