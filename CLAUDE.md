@@ -107,7 +107,8 @@ Cvxium separates the *statement* of a problem from the *algorithm* that solves i
   rows, found by `LinearInequalityConstraintLayer.implicit_equalities`) to the equality
   layer before `Problem.solve` runs a solver, and maps the multipliers back;
   `find_implicit_equalities` diagnoses the general case with one sparse `HsdSolver`
-  solve (which also certifies the tight rows) or, past 10,000 variables, HiGHS LPs.
+  solve (which also certifies the tight rows) or, past a dense core of 10,000
+  variables, HiGHS LPs.
   `result.py` defines `SolveResult`, a frozen composition of parts
   (spine, `objective`, `duals`, solver-specific `diagnostics`, optional `certificate`
   and `phase1`) rather than an inheritance chain; it imports no other Cvxium module, to
@@ -123,7 +124,8 @@ Cvxium separates the *statement* of a problem from the *algorithm* that solves i
   `_BarrierAdapter`. `hsd_solver.py` holds `HsdSolver` and its dense embedding;
   `sparse_hsd.py` the sparse nonnegative-orthant embedding it picks for a sparse A
   (merged parallel columns, slacks folded into a diagonal, tight rows kept explicit
-  in a small Schur complement, refinement of each bordered Newton system). `phase1.py` holds the lifting layers for slack-form Phase I.
+  in a small Schur complement, low-degree columns eliminated before the dense core is
+  factored, refinement of each bordered Newton system). `phase1.py` holds the lifting layers for slack-form Phase I.
   `settings.py` groups all knobs into `OptimizationSettings` (outer, inner, Armijo,
   line search, primal-dual, observability, `trace`); it depends only on
   `diagnostics.trace`, so layers can import it without pulling in the solver engine.

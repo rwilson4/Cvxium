@@ -57,19 +57,20 @@ _HSD_CHECK_RTOL: float = 1e-5
 ``HsdSolver``'s default convergence tolerance."""
 
 HSD_MAX_ORDER: int = 10000
-"""Largest order of the matrix HSD factors per iteration for which
+"""Largest order of the dense matrix HSD factors per iteration for which
 ``find_implicit_equalities(method="auto")`` uses ``HsdSolver``. On the sparse standard
-form the inequality rows fold into a diagonal and the split halves of each variable
-merge (``sparse_hsd``), so the factored matrix has order M plus the equality rows,
-which have no slack. Measured on random sparse problems with signed entries, whose
-factored matrix fills in completely: M = 2000 with 10,000 rows takes 5 s, where HiGHS
-does not finish its first linear program in 300 s, and M = 5000 with 27,000 rows takes
-19 s. (On nonnegative random data HiGHS's presolve removes every row through forcing
-columns and finishes in 0.5 s, so data with sign structure can favor it.) On
-RadOptLIB's rt-qp-0062 (8,665 variables, 27,313 rows, 1.3 million nonzeros plus
-bounds) HSD finds and certifies the opposed pair in 264 s, 28 steps each dominated
-by an 11 s dense Cholesky of order 8,665, and HiGHS finds it in 368 s. The dense
-factorization's cubic cost makes HiGHS the better default past this order."""
+form the inequality rows fold into a diagonal, the split halves of each variable merge,
+and variables that appear in only a few rows (epigraph slacks, say) are eliminated
+first (``sparse_hsd``), so the dense matrix has the order of the remaining variables
+(``_hsd_dense_order``) plus the equality rows. Measured: on random sparse problems
+with signed entries, which have no low-degree variables, M = 2000 with 10,000 rows
+takes 5 s, where HiGHS does not finish its first linear program in 300 s; on
+RadOptLIB's rt-qp-0062 (8,665 variables, of which 7,250 appear in at most four rows,
+so a dense core of 1,415; 27,313 rows) HSD finds and certifies the opposed pair in
+17 s and HiGHS in 368 s. (On nonnegative random data HiGHS's presolve removes every
+row through forcing columns and finishes in 0.5 s, so data with sign structure can
+favor it.) A dense factorization of order 10,000 costs about 10 s per iteration;
+past that, HiGHS."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -462,6 +463,38 @@ def _affine_form(
     return G, h
 
 
+def _hsd_dense_order(
+    G: scipy.sparse.csr_matrix, A: scipy.sparse.csr_matrix | None
+) -> int:
+    """Estimate the order of the dense matrix HSD factors for the diagnosis.
+
+    The sparse embedding eliminates low-degree columns (variables in only a few
+    rows, such as epigraph slacks) before its dense factorization
+    (``sparse_hsd._low_degree_split``), so the dense core is the variables that
+    remain. The same split, applied to the variables' columns over the inequality
+    and equality rows, gives that count.
+
+    Parameters
+    ----------
+     G : scipy.sparse.csr_matrix
+        The stacked affine inequality rows, of shape (m, M).
+     A : scipy.sparse.csr_matrix | None
+        The equality rows, or ``None``.
+
+    Returns
+    -------
+     order : int
+        M less the low-degree variables the split would eliminate.
+
+    """
+    # Imported lazily: the solvers import this package at top level.
+    from ..solvers.sparse_hsd import _low_degree_split
+
+    rows = G if A is None else scipy.sparse.vstack([G, A], format="csr")
+    low, _ = _low_degree_split(scipy.sparse.csc_matrix(rows))
+    return int(G.shape[1]) - int(low.size)
+
+
 @dataclass(frozen=True, eq=False)
 class _HsdSplit:
     """The result of ``_tight_by_hsd``.
@@ -699,8 +732,9 @@ def find_implicit_equalities(
       self-dual embedding starts anywhere and converges to the strictly complementary
       partition, which separates the tight constraints from the rest in one solve and
       returns multipliers that certify each tight constraint (``multipliers``). The
-      standard form is sparse, and ``HsdSolver``'s sparse embedding factors a matrix
-      of order M plus the equality rows per iteration.
+      standard form is sparse, and ``HsdSolver``'s sparse embedding factors a dense
+      matrix whose order is the number of variables that appear in more than a few
+      rows, plus the equality rows.
     - ``"highs"``: a sequence of linear programs by HiGHS's sparse simplex
       (``scipy.optimize.linprog``; see ``_tight_by_highs``), usually one or two. It
       scales to large sparse problems but gives no certificate.
@@ -770,8 +804,11 @@ def find_implicit_equalities(
     p = m + (0 if eq is None else eq.num_eq_constraints)
     b_eq = None if eq is None else np.asarray(eq.b, dtype=np.float64)
 
-    use_hsd = method == "hsd" or (method == "auto" and M + (p - m) <= HSD_MAX_ORDER)
     A_sparse_eq = None if eq is None else scipy.sparse.csr_matrix(eq.A)
+    use_hsd = method == "hsd" or (
+        method == "auto"
+        and _hsd_dense_order(G_all, A_sparse_eq) + (p - m) <= HSD_MAX_ORDER
+    )
     split = None
     if use_hsd:
         split = _tight_by_hsd(G_all, h_all, A_sparse_eq, b_eq)
