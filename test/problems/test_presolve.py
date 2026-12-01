@@ -408,6 +408,8 @@ class FindImplicitEqualitiesTest(unittest.TestCase):
         )
         self.assertFalse(diagnosis.feasible)
         self.assertFalse(diagnosis.has_interior)
+        # HSD certifies the infeasibility itself, with no HiGHS fallback (#91).
+        self.assertEqual(diagnosis.method, method)
 
     @parameterized.expand(
         [

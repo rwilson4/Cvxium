@@ -758,3 +758,132 @@ class HsdSolverTest(unittest.TestCase):
                 rhs_xs=np.zeros(3),
                 rhs_tk=0.0,
             )
+
+
+def _split_feasibility_lp(
+    G: np.ndarray, h: np.ndarray
+) -> tuple[Problem, np.ndarray, np.ndarray]:
+    """The zero-objective standard form of G w <= h: w = u - v, slack s."""
+    m = G.shape[0]
+    A = np.hstack([G, -G, np.eye(m)])
+    n = A.shape[1]
+    problem = Problem.minimize(LinearObjective(c=np.zeros(n))).subject_to(
+        eq=EqualityConstraintLayer(A, h)
+    )
+    return problem, A, h
+
+
+class TauCollapseTest(unittest.TestCase):
+    """Issue #91: a collapsing tau must not be reported as optimal."""
+
+    def test_infeasible_lp_is_certified_not_optimal(self) -> None:
+        """g'w <= 0 and g'w >= 1: tau collapses against kappa, and the result is an
+        infeasibility certificate y with A^T y <= 0 and b^T y > 0."""
+        g = np.array([1.0, 1.0])
+        problem, A, b = _split_feasibility_lp(np.vstack([g, -g]), np.array([0.0, -1.0]))
+        n = A.shape[1]
+        result = HsdSolver(cones=[Nonneg(n)]).solve(problem)
+        self.assertEqual(result.status, SolveStatus.INFEASIBLE)
+        assert result.certificate is not None
+        self.assertEqual(result.certificate.kind, "infeasible")
+        y = result.certificate.dual_witness
+        assert y is not None
+        b_dot_y = float(b @ y)
+        self.assertGreater(b_dot_y, 0.0)
+        # Farkas: A^T y = -s with s >= 0, so no x >= 0 has A x = b.
+        self.assertLessEqual(float(np.max(A.T @ y)), 1e-6 * b_dot_y)
+
+    def test_unbounded_lp_is_certified_not_optimal(self) -> None:
+        """minimize -x1 subject to x1 - x2 = 0, x >= 0 is unbounded."""
+        A = np.array([[1.0, -1.0]])
+        c = np.array([-1.0, 0.0])
+        problem = Problem.minimize(LinearObjective(c=c)).subject_to(
+            eq=EqualityConstraintLayer(A, np.array([0.0]))
+        )
+        result = HsdSolver(cones=[Nonneg(2)]).solve(problem)
+        self.assertEqual(result.status, SolveStatus.UNBOUNDED)
+        assert result.certificate is not None
+        x = result.certificate.primal_witness
+        assert x is not None
+        c_dot_x = float(c @ x)
+        self.assertLess(c_dot_x, 0.0)
+        self.assertTrue(np.all(x >= 0.0))
+        self.assertLessEqual(float(np.linalg.norm(A @ x)), 1e-6 * -c_dot_x)
+
+    def test_feasible_lp_with_large_solution_converges_accurately(self) -> None:
+        """minimize x1 subject to x1 - x2 = b, x >= 0 has x* = (b, 0). Before #91
+        the run stopped once tau collapsed and reported OPTIMAL 5% away from x* at
+        b = 1e5; the recovered-point test with a relative gap reaches x* instead."""
+        A = np.array([[1.0, -1.0]])
+        for b in (1e3, 1e5):
+            with self.subTest(b=b):
+                problem = Problem.minimize(
+                    LinearObjective(c=np.array([1.0, 0.0]))
+                ).subject_to(eq=EqualityConstraintLayer(A, np.array([b])))
+                result = HsdSolver(cones=[Nonneg(2)]).solve(problem)
+                self.assertEqual(result.status, SolveStatus.OPTIMAL)
+                self.assertAlmostEqual(result.objective_value / b, 1.0, delta=1e-5)
+                self.assertLess(result.solution[1], 1e-6 * b)
+
+    def test_verify_rejects_a_certificate_whose_equations_fail(self) -> None:
+        """With verify_tol, b^T y > 0 alone does not make y a certificate."""
+        embedding = _embedding_with_state(
+            A=np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]),
+            b=np.array([1.0, 1.0]),
+            c=np.zeros(3),
+            x=np.array([0.5, 0.0, 0.0]),
+            y=np.array([0.8, 0.0]),  # b^T y = 0.8 but A^T y + s = (0.8, 0, 0)
+            tau=1e-8,
+            s=np.array([1e-8, 0.0, 0.0]),
+            kappa=1.0,
+        )
+        primal_cert, _, _ = embedding.detect_infeasibility()
+        self.assertIsNotNone(primal_cert)
+        primal_cert, dual_cert, msg = embedding.detect_infeasibility(verify_tol=1e-6)
+        self.assertIsNone(primal_cert)
+        self.assertIsNone(dual_cert)
+        self.assertIn("equations checked", msg)
+
+    def test_verify_accepts_a_balanced_certificate(self) -> None:
+        """A^T y + s = 0 exactly passes the check."""
+        embedding = _embedding_with_state(
+            A=np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]),
+            b=np.array([1.0, 1.0]),
+            c=np.zeros(3),
+            x=np.array([0.5, 0.0, 0.0]),
+            y=np.array([0.4, 0.4]),  # A^T y = 0
+            tau=1e-8,
+            s=np.zeros(3),
+            kappa=1.0,
+        )
+        primal_cert, _, _ = embedding.detect_infeasibility(verify_tol=1e-6)
+        self.assertIsNotNone(primal_cert)
+
+    def test_recovered_metrics_divide_by_a_small_tau_only(self) -> None:
+        """The residuals divide by min(tau, 1); the gap also by the recovered
+        objective's magnitude."""
+        for tau, factor in ((0.01, 100.0), (1.0, 1.0), (4.0, 1.0)):
+            embedding = _embedding_with_state(
+                A=np.array([[1.0, 0.0, 0.0]]),
+                b=np.array([1.0]),
+                c=np.array([1.0, 0.0, 0.0]),
+                x=np.array([2.0, 0.5, 0.5]),
+                y=np.array([0.3]),
+                tau=tau,
+                s=np.array([1.0, 0.1, 0.1]),
+                kappa=0.5,
+            )
+            r_p, r_d, _, _, _ = embedding.residuals()
+            mu, rel_pres, rel_dres = HsdSolver._recovered_metrics(
+                embedding, r_p, r_d, 2.0, 2.0
+            )
+            self.assertAlmostEqual(rel_pres, float(np.linalg.norm(r_p)) / 2.0 * factor)
+            self.assertAlmostEqual(rel_dres, float(np.linalg.norm(r_d)) / 2.0 * factor)
+            objective_scale = 1.0 + max(abs(2.0), abs(0.3)) / tau  # c'x, b'y
+            self.assertAlmostEqual(
+                mu, embedding.complementarity_gap() * factor**2 / objective_scale
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
