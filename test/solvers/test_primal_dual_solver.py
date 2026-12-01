@@ -2009,7 +2009,7 @@ class EmptyInteriorPhase1Test(unittest.TestCase):
         self, _name: str, solver: type[BarrierSolver] | type[PrimalDualSolver]
     ) -> None:
         with self.assertRaises(ProblemMarginallyFeasibleError) as ctx:
-            self._problem(gap=0.0).solve(solver=solver())
+            self._problem(gap=0.0).solve(solver=solver(), presolve=False)
         self.assertNotIsInstance(ctx.exception, ProblemCertifiablyInfeasibleError)
 
     @parameterized.expand(
@@ -2051,7 +2051,7 @@ class EmptyInteriorPhase1Test(unittest.TestCase):
             self._rounded_up_dual(),
             self.assertRaises(ProblemMarginallyFeasibleError) as ctx,
         ):
-            self._problem(gap=0.0).solve(solver=solver())
+            self._problem(gap=0.0).solve(solver=solver(), presolve=False)
         self.assertNotIsInstance(ctx.exception, ProblemCertifiablyInfeasibleError)
 
     @parameterized.expand(
