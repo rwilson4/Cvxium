@@ -20,7 +20,9 @@ active layer, ``Problem.make_phase1`` builds a slack-form Phase I problem for it
 
 """
 
+import hashlib
 import logging
+from dataclasses import dataclass
 from functools import cache
 from typing import Any
 
@@ -53,6 +55,49 @@ logger: logging.Logger = logging.getLogger("cvxium.linear_constraints")
 
 EQUALITY_RTOL: float = 1e-10
 """Relative tolerance of ``EqualityConstraintLayer.is_satisfied``."""
+
+
+@dataclass(frozen=True, eq=False)
+class RowEquality:
+    """An equality a^T w = v implied by rows of a ``LinearInequalityConstraintLayer``.
+
+    Produced by ``LinearInequalityConstraintLayer.implicit_equalities``. Every row in
+    ``rows`` has coefficients that are a nonzero multiple of a = A[``representative``],
+    and their bounds, intersected, pin a^T w to ``value``: the rows leave the layer
+    with no strict interior. Each constraint of the group (one per finite side of each
+    row, in the layer's constraint order) has gradient κ a for a scalar κ, so a
+    multiplier ν of the equality a^T w = v maps back to the group as ν / κ on one
+    constraint with κ of the sign of ν. ``upper_*`` names the tightest constraint
+    with κ > 0 (a bound a^T w ≤ ·), ``lower_*`` the tightest with κ < 0 (a bound
+    a^T w ≥ ·).
+
+    Fields
+    ------
+     rows : npt.NDArray[np.intp]
+        Rows of A in the group, in increasing order.
+     representative : int
+        The row whose coefficients carry the equality: the first of ``rows``.
+     value : float
+        The right-hand side v, the midpoint of the intersected bounds in the units of
+        the representative row.
+     upper_constraint : int
+        Index, in the layer's constraint order, of the tightest constraint with κ > 0.
+     upper_scale : float
+        Its κ, positive.
+     lower_constraint : int
+        Index, in the layer's constraint order, of the tightest constraint with κ < 0.
+     lower_scale : float
+        Its κ, negative.
+
+    """
+
+    rows: npt.NDArray[np.intp]
+    representative: int
+    value: float
+    upper_constraint: int
+    upper_scale: float
+    lower_constraint: int
+    lower_scale: float
 
 
 class EqualityConstraintLayer:
@@ -1342,7 +1387,8 @@ class LinearInequalityConstraintLayer(SlackConstraintLayer):
             idx = int(np.argmax(bad))
             raise ValueError(
                 f"Row {idx} has cl = {cl_arr[idx]} >= cu = {cu_arr[idx]}; "
-                "the strict-feasibility interior is empty."
+                "the strict-feasibility interior is empty. Pass a row with "
+                "cl = cu to EqualityConstraintLayer instead."
             )
 
         self._A: Any = A_any
@@ -1366,6 +1412,18 @@ class LinearInequalityConstraintLayer(SlackConstraintLayer):
 
         """
         return self._dimension
+
+    @property
+    def num_rows(self) -> int:
+        """Return the number m of rows of A.
+
+        Returns
+        -------
+         m : int
+            Row count of A.
+
+        """
+        return int(self._A.shape[0])
 
     @property
     def num_cu(self) -> int:
@@ -1689,6 +1747,222 @@ class LinearInequalityConstraintLayer(SlackConstraintLayer):
             return False
         return self.num_cl == 0 or bool(np.all(Ax[self._cl_idx] > self._cl_finite))
 
+    def row_bounds(self) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Return the full bound vectors cl and cu, with ∓inf on the inactive sides.
+
+        Returns
+        -------
+         cl : npt.NDArray[np.float64]
+            Lower bound of each row, of length m; -inf where the row has none.
+         cu : npt.NDArray[np.float64]
+            Upper bound of each row, of length m; +inf where the row has none.
+
+        """
+        m = self.num_rows
+        cl = np.full(m, -np.inf, dtype=np.float64)
+        cu = np.full(m, np.inf, dtype=np.float64)
+        cl[self._cl_idx] = self._cl_finite
+        cu[self._cu_idx] = self._cu_finite
+        return cl, cu
+
+    def constraint_rows(self) -> npt.NDArray[np.intp]:
+        """Return the row of A behind each constraint, in the layer's constraint order.
+
+        The layer stacks the upper sides first, then the lower sides, so a two-sided row
+        appears twice.
+
+        Returns
+        -------
+         rows : npt.NDArray[np.intp]
+            Row index of each constraint, of length ``num_cu`` + ``num_cl``.
+
+        """
+        return np.concatenate([self._cu_idx, self._cl_idx]).astype(np.intp)
+
+    @cache  # noqa: B019
+    def implicit_equalities(
+        self, rtol: float = EQUALITY_RTOL
+    ) -> tuple[RowEquality, ...]:
+        """Find groups of rows that together pin a^T w to a single value.
+
+        Exporters and modelling layers often encode an equality g^T w = h as two
+        opposed rows, g^T w ≤ h and -g^T w ≤ -h (MPS ``L``/``G`` pairs, ``cl = cu``
+        ranges split in two). The layer then has no strict interior, and every solver
+        that needs a strictly feasible start fails on it (issue #63).
+        ``Problem.solve`` moves such groups to the equality constraint (see
+        ``cvxium.presolve``).
+
+        Rows are grouped by their coefficients up to a nonzero scale: each row is
+        divided by its first stored nonzero (in column order), and rows whose scaled
+        coefficients agree exactly fall in one group. Each side of each row then bounds
+        a^T w, a = A[r] for the group's first row r, from above or below. A group whose
+        tightest upper and lower bounds U and L satisfy
+           |U - L| ≤ rtol max(1, |U|, |L|)
+        (in units where a has unit max-norm) is an implicit equality, with value
+        (U + L) / 2. A group whose bounds cross by more than that is infeasible, which
+        Phase I certifies, and is left alone. Coefficients that agree only to rounding
+        are not matched, and an equality implied by a combination of rows, rather than
+        a pair, is not found here: ``find_implicit_equalities`` finds those with linear
+        programs.
+
+        The scan converts A to CSR once and hashes each row in a Python loop over the
+        rows, so it costs O(nnz(A)) arithmetic plus O(m) interpreter overhead (a few
+        tens of milliseconds for 10^4 rows). The result is cached on the layer, which
+        is immutable after construction.
+
+        Parameters
+        ----------
+         rtol : float
+            Relative tolerance on the gap between the intersected bounds;
+            ``EQUALITY_RTOL`` (1e-10) by default, the tolerance at which
+            ``EqualityConstraintLayer.is_satisfied`` accepts a residual.
+
+        Returns
+        -------
+         equalities : tuple[RowEquality, ...]
+            The implicit equalities, ordered by their representative row; empty when
+            the layer has a strict interior along every row direction.
+
+        """
+        A_csr = scipy.sparse.csr_matrix(self._A, dtype=np.float64, copy=True)
+        A_csr.eliminate_zeros()
+        A_csr.sort_indices()
+        cl, cu = self.row_bounds()
+        num_cu = self.num_cu
+        # Position of each row's upper and lower side in the constraint order.
+        upper_pos = np.full(cl.size, -1, dtype=np.intp)
+        lower_pos = np.full(cl.size, -1, dtype=np.intp)
+        upper_pos[self._cu_idx] = np.arange(num_cu)
+        lower_pos[self._cl_idx] = num_cu + np.arange(self.num_cl)
+
+        indptr, indices, data = A_csr.indptr, A_csr.indices, A_csr.data
+        lead = np.zeros(cl.size, dtype=np.float64)
+        # Rows are keyed by a digest of their pattern and scaled values, so a key
+        # costs 16 bytes rather than a copy of the row; a member joins a group only
+        # after an exact comparison with the group's first row, so a digest
+        # collision cannot merge different rows.
+        groups: dict[tuple[bytes, int], list[int]] = {}
+        for r in range(cl.size):
+            start, end = int(indptr[r]), int(indptr[r + 1])
+            if start == end:
+                continue  # An empty row bounds no direction.
+            lead[r] = data[start]
+            cols = indices[start:end]
+            scaled = data[start:end] / lead[r]
+            digest = hashlib.blake2b(cols.tobytes(), digest_size=16)
+            digest.update(scaled.tobytes())
+            key = (digest.digest(), 0)
+            while key in groups:
+                first = groups[key][0]
+                f0, f1 = int(indptr[first]), int(indptr[first + 1])
+                if np.array_equal(indices[f0:f1], cols) and np.array_equal(
+                    data[f0:f1] / lead[first], scaled
+                ):
+                    break
+                key = (key[0], key[1] + 1)
+            groups.setdefault(key, []).append(r)
+
+        equalities: list[RowEquality] = []
+        for members in groups.values():
+            rep = members[0]
+            # Each row r is a multiple k = lead_r / lead_rep of a = A[rep]. Its upper
+            # side k a^T w ≤ cu_r bounds a^T w above when k > 0 (gradient κ = k) and
+            # below when k < 0; its lower side -k a^T w ≤ -cl_r has κ = -k.
+            best_up = (np.inf, -1, 0.0)  # (bound on a^T w, constraint, κ)
+            best_lo = (-np.inf, -1, 0.0)
+            for r in members:
+                k = lead[r] / lead[rep]
+                for pos, bound, kappa in (
+                    (upper_pos[r], cu[r], k),
+                    (lower_pos[r], cl[r], -k),
+                ):
+                    if pos < 0:
+                        continue
+                    level = bound / k
+                    if kappa > 0 and level < best_up[0]:
+                        best_up = (level, int(pos), kappa)
+                    elif kappa < 0 and level > best_lo[0]:
+                        best_lo = (level, int(pos), kappa)
+            if best_up[1] < 0 or best_lo[1] < 0:
+                continue
+            upper, lower = best_up[0], best_lo[0]
+            norm = float(
+                np.max(np.abs(data[indptr[rep] : indptr[rep + 1]]))
+            )  # Measure the gap with a scaled to unit max-norm.
+            scale = max(1.0, norm * abs(upper), norm * abs(lower))
+            if norm * abs(upper - lower) > rtol * scale:
+                continue
+            equalities.append(
+                RowEquality(
+                    rows=np.asarray(members, dtype=np.intp),
+                    representative=rep,
+                    value=0.5 * (upper + lower),
+                    upper_constraint=best_up[1],
+                    upper_scale=float(best_up[2]),
+                    lower_constraint=best_lo[1],
+                    lower_scale=float(best_lo[2]),
+                )
+            )
+        equalities.sort(key=lambda e: e.representative)
+        return tuple(equalities)
+
+    def restricted_to_rows(
+        self, keep: npt.NDArray[np.intp]
+    ) -> "LinearInequalityConstraintLayer | None":
+        """Build the same kind of layer over a subset of the rows.
+
+        The rows keep their order, so the new layer's constraints are the old layer's
+        constraints on ``keep``, in the same relative order. Subclasses that take more
+        than A and the bounds at construction override this; a subclass that does not
+        is reported by raising ``NotImplementedError``, so a caller such as the
+        presolve can leave it whole rather than rebuild it as the wrong type.
+
+        Parameters
+        ----------
+         keep : npt.NDArray[np.intp]
+            Rows to keep, in increasing order.
+
+        Returns
+        -------
+         layer : LinearInequalityConstraintLayer | None
+            The restricted layer, or ``None`` when ``keep`` is empty.
+
+        Raises
+        ------
+         NotImplementedError
+            When called on a subclass that does not override this method.
+
+        """
+        if type(self) is not LinearInequalityConstraintLayer:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement restricted_to_rows."
+            )
+        if keep.size == 0:
+            return None
+        cl, cu = self.row_bounds()
+        return LinearInequalityConstraintLayer(
+            self.rows_of_A(keep), cl=cl[keep], cu=cu[keep]
+        )
+
+    def rows_of_A(self, keep: npt.NDArray[np.intp]) -> Any:
+        """Return the rows ``keep`` of A, as CSR when A is sparse.
+
+        Parameters
+        ----------
+         keep : npt.NDArray[np.intp]
+            Rows to select.
+
+        Returns
+        -------
+         A_keep : Any
+            The selected rows, of shape (len(keep), M): a dense array when A is dense,
+            a CSR matrix when it is sparse.
+
+        """
+        if self._is_sparse:
+            return scipy.sparse.csr_matrix(self._A)[keep]
+        return np.asarray(self._A)[keep]
+
 
 def _row_pairs(
     A: npt.NDArray[np.float64] | scipy.sparse.spmatrix | scipy.sparse.sparray,
@@ -1834,6 +2108,35 @@ class BandedLinearInequalityLayer(LinearInequalityConstraintLayer):
         self._band_flat: npt.NDArray[np.int64] = (
             self._pair_offset * self._dimension + self._pair_lo
         ).astype(np.int64)
+
+    def restricted_to_rows(
+        self, keep: npt.NDArray[np.intp]
+    ) -> "LinearInequalityConstraintLayer | None":
+        """Build a banded layer over a subset of the rows, with the same ridge.
+
+        Dropping rows cannot widen the band, so the restricted layer stays banded.
+
+        Parameters
+        ----------
+         keep : npt.NDArray[np.intp]
+            Rows to keep, in increasing order.
+
+        Returns
+        -------
+         layer : LinearInequalityConstraintLayer | None
+            The restricted ``BandedLinearInequalityLayer``, or ``None`` when ``keep``
+            is empty.
+
+        """
+        if keep.size == 0:
+            return None
+        _, cu = self.row_bounds()
+        return BandedLinearInequalityLayer(
+            self.rows_of_A(keep),
+            cu[keep],
+            ridge_scale=self._ridge_scale,
+            ridge_floor=self._ridge_floor,
+        )
 
     def _row_weights(
         self,
@@ -2019,6 +2322,34 @@ class ArrowLinearInequalityLayer(LinearInequalityConstraintLayer):
         self._corner_flat: npt.NDArray[np.int64] = (
             self._corner_k1 * K + self._corner_k2
         ).astype(np.int64)
+
+    def restricted_to_rows(
+        self, keep: npt.NDArray[np.intp]
+    ) -> "LinearInequalityConstraintLayer | None":
+        """Build an arrow layer over a subset of the rows, with the same core and ridge.
+
+        Parameters
+        ----------
+         keep : npt.NDArray[np.intp]
+            Rows to keep, in increasing order.
+
+        Returns
+        -------
+         layer : LinearInequalityConstraintLayer | None
+            The restricted ``ArrowLinearInequalityLayer``, or ``None`` when ``keep`` is
+            empty.
+
+        """
+        if keep.size == 0:
+            return None
+        _, cu = self.row_bounds()
+        return ArrowLinearInequalityLayer(
+            self.rows_of_A(keep),
+            cu[keep],
+            core_dimension=self._M,
+            ridge_scale=self._ridge_scale,
+            ridge_floor=self._ridge_floor,
+        )
 
     def _row_weights(
         self,

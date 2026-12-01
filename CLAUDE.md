@@ -103,7 +103,11 @@ Cvxium separates the *statement* of a problem from the *algorithm* that solves i
   `linear_constraints.py` and `quadratic_constraints.py`; every layer subclasses either
   `SlackConstraintLayer` or `DirectConstraintLayer`, and that choice determines how
   `make_phase1` handles it. `cone.py` holds symmetric cones and Nesterov-Todd scalings
-  for the HSD solver. `result.py` defines `SolveResult`, a frozen composition of parts
+  for the HSD solver. `presolve.py` moves implicit equalities (opposed inequality
+  rows, found by `LinearInequalityConstraintLayer.implicit_equalities`) to the equality
+  layer before `Problem.solve` runs a solver, and maps the multipliers back;
+  `find_implicit_equalities` diagnoses the general case with linear programs.
+  `result.py` defines `SolveResult`, a frozen composition of parts
   (spine, `objective`, `duals`, solver-specific `diagnostics`, optional `certificate`
   and `phase1`) rather than an inheritance chain; it imports no other Cvxium module, to
   avoid import cycles.

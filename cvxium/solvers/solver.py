@@ -42,6 +42,7 @@ from ..problems.constraint_layers import (
 )
 from ..problems.linear_constraints import (
     EqualityConstraintLayer,
+    LinearInequalityConstraintLayer,
 )
 from ..problems.problem import (
     OnInfeasible,
@@ -408,7 +409,7 @@ class Solver(ABC):
             # Direct form: ``make_phase1`` hoists the active layer to the objective;
             # ``self.solve`` then cascades the backgrounds via its own feasibility
             # seeding (a recursion on one fewer layer).
-            return self._solve_phase1_from(
+            return self._solve_active_phase1(
                 problem,
                 x0 if x0 is not None else np.zeros(problem.dimension),
                 on_infeasible=on_infeasible,
@@ -452,10 +453,49 @@ class Solver(ABC):
                     n_iterations=0,
                     phase1=background_phase1,
                 )
-        result = self._solve_phase1_from(problem, seed, on_infeasible=on_infeasible)
+        result = self._solve_active_phase1(problem, seed, on_infeasible=on_infeasible)
         if result.phase1 is None and background_phase1 is not None:
             result = replace(result, phase1=background_phase1)
         return result
+
+    def _solve_active_phase1(
+        self,
+        problem: Problem,
+        seed: npt.NDArray[np.float64],
+        on_infeasible: OnInfeasible,
+    ) -> SolveResult:
+        """Run the active layer's Phase I, explaining a marginal verdict.
+
+        Delegates to ``_solve_phase1_from``. A ``ProblemMarginallyFeasibleError`` is
+        re-raised with a hint about an empty interior appended to its message
+        (``_add_empty_interior_hint``), naming any opposed rows of the problem's linear
+        layers.
+
+        Parameters
+        ----------
+         problem : Problem
+            The feasibility problem whose active layer Phase I targets.
+         seed : npt.NDArray[np.float64]
+            The Phase I seed, of length M.
+         on_infeasible : OnInfeasible
+            Forwarded to ``_solve_phase1_from``.
+
+        Returns
+        -------
+         result : SolveResult
+            The Phase I result.
+
+        Raises
+        ------
+         ProblemMarginallyFeasibleError
+            Propagated from ``_solve_phase1_from``, with the hint added.
+
+        """
+        try:
+            return self._solve_phase1_from(problem, seed, on_infeasible=on_infeasible)
+        except ProblemMarginallyFeasibleError as e:
+            _add_empty_interior_hint(e, problem)
+            raise
 
     @staticmethod
     def _phase1_part(result: SolveResult) -> SolveResult | None:
@@ -1364,3 +1404,58 @@ class EqualitySolver(FeasibilitySolver):
         if not np.isfinite(t_candidate):
             t_candidate = super_init
         return min(num_ineq / outer_tol, max(super_init, t_candidate))
+
+
+_EMPTY_INTERIOR_HINT: str = (
+    "If the problem is feasible, its feasible set may have no strict interior: "
+    "cvxium.find_implicit_equalities(problem) names the inequalities that hold with "
+    "equality at every feasible point; move them to the EqualityConstraintLayer."
+)
+
+_SPECIFIC_HINT_MARKER: str = "implicit equalities (groups of rows whose bounds"
+
+
+def _add_empty_interior_hint(
+    error: ProblemMarginallyFeasibleError, problem: Problem
+) -> None:
+    """Append a diagnosis of a possibly empty interior to a marginal verdict.
+
+    A marginal Phase I verdict (slack driven to about zero, no certificate) is what a
+    feasible set without a strict interior produces (issue #63). When the problem's
+    linear layers contain rows that pin a^T w (an equality written as opposed
+    inequalities, found by ``LinearInequalityConstraintLayer.implicit_equalities``),
+    the hint names them and points at ``Problem.solve``, which presolves them;
+    otherwise it points at ``cvxium.find_implicit_equalities``. Phase I nests, so the
+    same error can pass through several levels: a level with a specific diagnosis
+    replaces the generic hint, and a specific hint is never replaced.
+
+    Parameters
+    ----------
+     error : ProblemMarginallyFeasibleError
+        The verdict to annotate, in place.
+     problem : Problem
+        The feasibility problem at this level of the cascade.
+
+    """
+    if _SPECIFIC_HINT_MARKER in error.message:
+        return  # Already carries a specific diagnosis.
+    found: list[str] = []
+    for index, layer in enumerate(problem.ineq):
+        if isinstance(layer, LinearInequalityConstraintLayer):
+            found.extend(
+                f"layer {index} rows {e.rows.tolist()}"
+                for e in layer.implicit_equalities()
+            )
+    if not found:
+        if _EMPTY_INTERIOR_HINT not in error.message:
+            error.message = f"{error.message} {_EMPTY_INTERIOR_HINT}"
+        return
+    shown = "; ".join(found[:5]) + ("; ..." if len(found) > 5 else "")
+    specific = (
+        f"The inequality layers contain {_SPECIFIC_HINT_MARKER} "
+        f"pin a^T w, such as opposed pairs g^T w <= h, -g^T w <= -h): {shown}. "
+        "They leave the feasible set with no strict interior. Problem.solve moves them "
+        "to the equality constraint (cvxium.presolve); solver.solve does not."
+    )
+    base = error.message.replace(f" {_EMPTY_INTERIOR_HINT}", "")
+    error.message = f"{base} {specific}"
