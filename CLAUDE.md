@@ -106,7 +106,8 @@ Cvxium separates the *statement* of a problem from the *algorithm* that solves i
   for the HSD solver. `presolve.py` moves implicit equalities (opposed inequality
   rows, found by `LinearInequalityConstraintLayer.implicit_equalities`) to the equality
   layer before `Problem.solve` runs a solver, and maps the multipliers back;
-  `find_implicit_equalities` diagnoses the general case with linear programs.
+  `find_implicit_equalities` diagnoses the general case with one `HsdSolver` solve
+  (dense, so small problems; it also certifies the tight rows) or HiGHS LPs.
   `result.py` defines `SolveResult`, a frozen composition of parts
   (spine, `objective`, `duals`, solver-specific `diagnostics`, optional `certificate`
   and `phase1`) rather than an inheritance chain; it imports no other Cvxium module, to

@@ -12,8 +12,9 @@ This module handles both halves of the problem (issue #63):
   ``PresolvedProblem`` maps a solve of the reduced problem back to the original:
   ``Problem.solve`` does this by default.
 - ``find_implicit_equalities`` diagnoses the general case, an equality implied by a
-  combination of rows, with a sequence of linear programs over the problem's affine
-  layers.
+  combination of rows, over the problem's affine layers: with one ``HsdSolver`` solve,
+  which also certifies each tight row, or, for problems too large for its dense normal
+  equations, with a sequence of HiGHS linear programs.
 
 """
 
@@ -21,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -36,7 +37,7 @@ from .linear_constraints import (
     ImbalanceConstraintLayer,
     LinearInequalityConstraintLayer,
 )
-from .result import Duals
+from .result import Duals, SolveStatus
 
 if TYPE_CHECKING:
     from .constraint_layers import ConstraintLayer
@@ -47,8 +48,20 @@ logger: logging.Logger = logging.getLogger("cvxium.presolve")
 
 
 IMPLICIT_EQUALITY_TOL: float = 1e-7
-"""Slack, on rows scaled to unit max-norm, above which ``find_implicit_equalities``
-counts a constraint as strictly satisfiable; HiGHS's default feasibility tolerance."""
+"""Slack, on rows scaled to unit max-norm, above which the HiGHS path of
+``find_implicit_equalities`` counts a constraint as strictly satisfiable; HiGHS's
+default feasibility tolerance."""
+
+_HSD_CHECK_RTOL: float = 1e-5
+"""Relative tolerance of the checks ``_tight_by_hsd`` makes on HSD's answer: ten times
+``HsdSolver``'s default convergence tolerance."""
+
+HSD_MAX_WORK: float = 1e10
+"""Largest estimated cost p^2 n of the dense HSD normal equations for which
+``find_implicit_equalities(method="auto")`` uses ``HsdSolver`` (about 3 s); larger
+problems go to HiGHS, whose sparse simplex scales to them. Here p is the number of
+inequality and equality rows and n = 2 M + m the standard-form dimension. A sparse
+HSD kernel (issue #90) would lift this limit."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -361,6 +374,19 @@ class ImplicitEqualityDiagnosis:
         diagnosis is then over a relaxation: a constraint reported tight is tight in the
         original problem too (if it is feasible), but the skipped layers may make more
         constraints tight, or leave none strictly satisfiable.
+     method : str
+        ``"hsd"`` or ``"highs"``: which method produced the diagnosis.
+     multipliers : dict[int, npt.NDArray[np.float64]] | None
+        A certificate of tightness, from the HSD method (``None`` from HiGHS): for each
+        layer with tight constraints, multipliers y_k ≥ 0 over all its constraints,
+        positive exactly on the tight ones, with
+           ∑_k G_k^T y_k + A^T ν ≈ 0,   ∑_k h_k^T y_k + b^T ν ≈ 0,
+        where layer k reads G_k w ≤ h_k. At any feasible w the sum of
+        y_k^T (h_k - G_k w) is then zero with every term nonnegative, so each
+        constraint with a positive multiplier is tight.
+     equality_multipliers : npt.NDArray[np.float64] | None
+        The ν of the certificate, when the problem has equality constraints and a
+        certificate was produced.
 
     """
 
@@ -368,6 +394,9 @@ class ImplicitEqualityDiagnosis:
     constraints: dict[int, npt.NDArray[np.intp]]
     rows: dict[int, npt.NDArray[np.intp]]
     skipped_layers: tuple[int, ...]
+    method: str = "highs"
+    multipliers: dict[int, npt.NDArray[np.float64]] | None = None
+    equality_multipliers: npt.NDArray[np.float64] | None = None
 
     @property
     def has_interior(self) -> bool:
@@ -425,39 +454,255 @@ def _affine_form(
     return G, h
 
 
+@dataclass(frozen=True, eq=False)
+class _HsdSplit:
+    """The result of ``_tight_by_hsd``.
+
+    Fields
+    ------
+     feasible : bool
+        Whether the system is feasible.
+     tight : npt.NDArray[np.bool_]
+        The rows tight at every feasible point.
+     y : npt.NDArray[np.float64]
+        The certificate's row multipliers, zero off the tight rows.
+     nu : npt.NDArray[np.float64] | None
+        The certificate's equality multipliers; ``None`` without equalities or tight
+        rows.
+
+    """
+
+    feasible: bool
+    tight: npt.NDArray[np.bool_]
+    y: npt.NDArray[np.float64]
+    nu: npt.NDArray[np.float64] | None
+
+
+def _tight_by_hsd(
+    G: scipy.sparse.csr_matrix,
+    h: npt.NDArray[np.float64],
+    A: npt.NDArray[np.float64] | None,
+    b: npt.NDArray[np.float64] | None,
+) -> _HsdSplit | None:
+    """Split the rows of G w ≤ h, A w = b with one homogeneous self-dual solve.
+
+    Writes the feasibility problem in standard form, w = u - v and slack
+    s = h - G w, with c = 0:
+       [G  -G  I] [u; v; s] = h,   [A  -A  0] [u; v; s] = b,   (u, v, s) ≥ 0.
+    ``HsdSolver`` needs no strictly feasible start, and an interior-point method
+    converges to the relative interior of the optimal face, here the whole feasible
+    set: its limit is the Goldman-Tucker strictly complementary partition. Each row
+    has either s_i > 0 (some feasible point satisfies it strictly) or a dual slack
+    y_i > 0 (it is tight at every feasible point), never both, so row i is classed
+    tight when y_i > s_i. The dual slacks on s are the Farkas multipliers of the rows.
+
+    The answer is checked before it is trusted, and ``None`` hands the problem to
+    HiGHS when either check fails. The recovered point must satisfy the standard-form
+    equations to ``_HSD_CHECK_RTOL``: ``HsdSolver`` tests convergence on the embedded
+    iterate, so on an infeasible system whose τ collapses (with κ bounded away from
+    zero) it can report OPTIMAL for a recovered point that violates them. And the
+    multipliers, zeroed off the tight rows, must certify them:
+       G^T y + A^T ν ≈ 0,   h^T y + b^T ν ≈ 0,
+    with ν the least-squares solution of the first, relative to ‖y‖_1.
+
+    Parameters
+    ----------
+     G : scipy.sparse.csr_matrix
+        Inequality matrix, of shape (m, M), rows scaled to unit max-norm.
+     h : npt.NDArray[np.float64]
+        Inequality right-hand side, scaled with G.
+     A : npt.NDArray[np.float64] | None
+        Dense equality matrix, or ``None``.
+     b : npt.NDArray[np.float64] | None
+        Equality right-hand side, or ``None``.
+
+    Returns
+    -------
+     split : _HsdSplit | None
+        The split, with the certificate's row multipliers y in the scaled units, zero
+        off the tight rows. ``None`` when the solve did not converge or its answer
+        failed a check, so the caller can fall back to HiGHS.
+
+    """
+    # Imported lazily: the solvers import this package at top level.
+    from ..solvers.hsd_solver import HsdSolver
+    from .cone import Nonneg
+    from .objective import LinearObjective
+    from .problem import Problem
+
+    m, M = G.shape
+    Gd = G.toarray()
+    blocks = [np.hstack([Gd, -Gd, np.eye(m)])]
+    rhs = [h]
+    if A is not None and b is not None:
+        blocks.append(np.hstack([A, -A, np.zeros((A.shape[0], m))]))
+        rhs.append(b)
+    A_std = np.vstack(blocks)
+    n = int(A_std.shape[1])
+    standard = Problem.minimize(LinearObjective(c=np.zeros(n))).subject_to(
+        eq=EqualityConstraintLayer(A_std, np.concatenate(rhs))
+    )
+    result = HsdSolver(cones=[Nonneg(n)]).solve(standard)
+    if result.status is SolveStatus.INFEASIBLE:
+        return _HsdSplit(
+            feasible=False, tight=np.zeros(m, dtype=bool), y=np.zeros(m), nu=None
+        )
+    if result.status not in (SolveStatus.OPTIMAL, SolveStatus.ACCEPTABLE):
+        logger.info(
+            "find_implicit_equalities: HSD ended with %s; falling back to HiGHS.",
+            result.status.name,
+        )
+        return None
+    x = np.asarray(result.solution, dtype=np.float64)
+    b_std = np.concatenate(rhs)
+    primal_residual = float(np.linalg.norm(A_std @ x - b_std))
+    if primal_residual > _HSD_CHECK_RTOL * (1.0 + float(np.linalg.norm(b_std))):
+        logger.info(
+            "find_implicit_equalities: HSD's recovered point misses the constraints "
+            "by %.2e; falling back to HiGHS.",
+            primal_residual,
+        )
+        return None
+    s = x[2 * M :]
+    y_raw = np.asarray(result.inequality_multipliers[2 * M :], dtype=np.float64)
+    tight = y_raw > s
+    y = np.where(tight, np.maximum(y_raw, 0.0), 0.0)
+    nu: npt.NDArray[np.float64] | None = None
+    y_norm = float(np.sum(y))
+    if y_norm > 0.0:
+        GTy = np.asarray(G.T @ y).ravel()
+        stationarity = GTy
+        value = float(h @ y)
+        if A is not None and b is not None:
+            # The least-squares ν, independent of HSD's sign convention.
+            nu = np.asarray(np.linalg.lstsq(A.T, -GTy, rcond=None)[0], dtype=np.float64)
+            stationarity = GTy + A.T @ nu
+            value += float(b @ nu)
+        h_scale = 1.0 + float(np.max(np.abs(h)))
+        if (
+            float(np.linalg.norm(stationarity)) > _HSD_CHECK_RTOL * y_norm
+            or abs(value) > _HSD_CHECK_RTOL * y_norm * h_scale
+        ):
+            logger.info(
+                "find_implicit_equalities: HSD's multipliers do not certify the rows "
+                "it classed tight; falling back to HiGHS."
+            )
+            return None
+    return _HsdSplit(feasible=True, tight=tight, y=y, nu=nu)
+
+
+def _tight_by_highs(
+    G: scipy.sparse.csr_matrix,
+    h: npt.NDArray[np.float64],
+    A: scipy.sparse.csr_matrix | None,
+    b: npt.NDArray[np.float64] | None,
+    tol: float,
+) -> tuple[bool, npt.NDArray[np.bool_]]:
+    """Split the rows of G w ≤ h, A w = b with a sequence of HiGHS linear programs.
+
+    Solves
+       maximize    ∑_{i ∈ R} t_i
+       subject to  G w + t ≤ h,   A w = b,   0 ≤ t_i ≤ 1 (i ∈ R),   t_i = 0 (i ∉ R),
+    starting with R every row. Each row with t_i > ``tol`` at the optimum is strictly
+    satisfiable and leaves R; when none does, every row left in R is tight at every
+    feasible point, since a feasible point strictly satisfying any of them would give a
+    positive objective. Each round removes at least one row, and averaging the points
+    found gives one that strictly satisfies every removed row at once, so the
+    remaining set is exactly the implicit equalities.
+
+    Parameters
+    ----------
+     G : scipy.sparse.csr_matrix
+        Inequality matrix, of shape (m, M), rows scaled to unit max-norm.
+     h : npt.NDArray[np.float64]
+        Inequality right-hand side, scaled with G.
+     A : scipy.sparse.csr_matrix | None
+        Equality matrix, or ``None``.
+     b : npt.NDArray[np.float64] | None
+        Equality right-hand side, or ``None``.
+     tol : float
+        Slack above which a row counts as strictly satisfiable.
+
+    Returns
+    -------
+     split : tuple[bool, npt.NDArray[np.bool_]]
+        Whether the system is feasible, and the tight rows.
+
+    Raises
+    ------
+     RuntimeError
+        When HiGHS fails for a reason other than infeasibility.
+
+    """
+    m, M = G.shape
+    A_ub = scipy.sparse.hstack([G, scipy.sparse.identity(m)], format="csr")
+    A_eq = None
+    if A is not None:
+        A_eq = scipy.sparse.hstack(
+            [A, scipy.sparse.csr_matrix((A.shape[0], m))], format="csr"
+        )
+    candidate = np.ones(m, dtype=bool)
+    while True:
+        c = np.concatenate([np.zeros(M), -candidate.astype(np.float64)])
+        bounds = [(None, None)] * M + [
+            (0.0, 1.0) if candidate[i] else (0.0, 0.0) for i in range(m)
+        ]
+        lp = scipy.optimize.linprog(
+            c, A_ub=A_ub, b_ub=h, A_eq=A_eq, b_eq=b, bounds=bounds, method="highs"
+        )
+        if lp.status == 2:
+            return False, np.zeros(m, dtype=bool)
+        if lp.status != 0:
+            raise RuntimeError(
+                f"find_implicit_equalities: HiGHS failed with status {lp.status} "
+                f"({lp.message})."
+            )
+        strict = candidate & (lp.x[M:] > tol)
+        if not np.any(strict):
+            return True, candidate
+        candidate &= ~strict
+
+
 def find_implicit_equalities(
-    problem: Problem, tol: float = IMPLICIT_EQUALITY_TOL
+    problem: Problem,
+    method: Literal["auto", "hsd", "highs"] = "auto",
+    tol: float = IMPLICIT_EQUALITY_TOL,
 ) -> ImplicitEqualityDiagnosis:
     """Find the inequality constraints that are tight at every feasible point.
 
     A feasible set has an empty strict interior exactly when some inequality holds with
     equality at every feasible point. Opposed row pairs are the common case, and
     ``presolve`` removes them; this function also finds equalities implied by
-    combinations of rows (x ≤ y, y ≤ z, z ≤ x), and names them. It solves, with HiGHS
-    (``scipy.optimize.linprog``), the linear programs
-       maximize    ∑_{i ∈ R} t_i
-       subject to  G w + t ≤ h,   A w = b,   0 ≤ t_i ≤ 1 (i ∈ R),   t_i = 0 (i ∉ R),
-    over the affine layers G w ≤ h, rows scaled to unit max-norm, starting with R every
-    constraint. Each constraint with t_i > ``tol`` at the optimum is strictly
-    satisfiable and leaves R; when none does, every constraint left in R is tight at
-    every feasible point, since a feasible point strictly satisfying any of them would
-    give a positive objective. Each round removes at least one constraint, and averaging
-    the points found gives one that strictly satisfies every removed constraint at
-    once, so the remaining set is exactly the implicit equalities. Most problems need
-    one or two rounds.
+    combinations of rows (x ≤ y, y ≤ z, z ≤ x), and names them. It examines the affine
+    layers, written G w ≤ h with rows scaled to unit max-norm, together with the
+    equality constraints, by one of two methods:
+    - ``"hsd"``: one ``HsdSolver`` solve of the zero-objective program in standard
+      form (see ``_tight_by_hsd``). The barrier and primal-dual solvers cannot do this,
+      since they need the strict interior that is missing, but the homogeneous
+      self-dual embedding starts anywhere and converges to the strictly complementary
+      partition, which separates the tight constraints from the rest in one solve and
+      returns multipliers that certify each tight constraint (``multipliers``). Its
+      normal equations are dense, of order p = m + (equality rows), so it costs
+      O(p^2 n) per iteration with n = 2 M + m.
+    - ``"highs"``: a sequence of linear programs by HiGHS's sparse simplex
+      (``scipy.optimize.linprog``; see ``_tight_by_highs``), usually one or two. It
+      scales to large sparse problems but gives no certificate.
+    ``"auto"`` (the default) uses HSD when p^2 n ≤ ``HSD_MAX_WORK`` (about 3 s) and
+    HiGHS otherwise; HSD falls back to HiGHS when it does not converge.
 
-    Only the affine layers enter the linear programs:
-    ``LinearInequalityConstraintLayer`` and its subclasses, ``BoundsConstraintLayer``
-    and ``ImbalanceConstraintLayer``. Any other layer is left out and listed in
-    ``skipped_layers``.
+    Only the affine layers enter: ``LinearInequalityConstraintLayer`` and its
+    subclasses, ``BoundsConstraintLayer`` and ``ImbalanceConstraintLayer``. Any other
+    layer is left out and listed in ``skipped_layers``.
 
     Parameters
     ----------
      problem : Problem
         The problem to examine; its objective is ignored.
+     method : Literal["auto", "hsd", "highs"]
+        Which method to use, as above.
      tol : float
-        Slack, on rows scaled to unit max-norm, above which a constraint counts as
-        strictly satisfiable.
+        For the HiGHS method, the slack (on rows scaled to unit max-norm) above which a
+        constraint counts as strictly satisfiable. The HSD method needs no tolerance.
 
     Returns
     -------
@@ -467,10 +712,14 @@ def find_implicit_equalities(
 
     Raises
     ------
+     ValueError
+        When ``method`` is not one of the three names.
      RuntimeError
         When HiGHS fails for a reason other than infeasibility.
 
     """
+    if method not in ("auto", "hsd", "highs"):
+        raise ValueError(f"method must be 'auto', 'hsd' or 'highs'; got {method!r}.")
     M = problem.dimension
     blocks: list[scipy.sparse.csr_matrix] = []
     rhs: list[npt.NDArray[np.float64]] = []
@@ -490,68 +739,68 @@ def find_implicit_equalities(
         return ImplicitEqualityDiagnosis(
             feasible=True, constraints={}, rows={}, skipped_layers=tuple(skipped)
         )
-    G_all = scipy.sparse.vstack(blocks, format="csr")
-    h_all = np.concatenate(rhs)
-    m = h_all.size
+    G_raw = scipy.sparse.vstack(blocks, format="csr")
+    h_raw = np.concatenate(rhs)
+    m = h_raw.size
     # Scale rows to unit max-norm so one slack tolerance fits every row. An all-zero
     # row (0 ≤ h_i) keeps scale 1: with h_i = 0 it is tight, as it should be.
-    norms = np.asarray(abs(G_all).max(axis=1).todense()).ravel()
+    norms = np.asarray(abs(G_raw).max(axis=1).todense()).ravel()
     norms = np.where(norms > 0.0, norms, 1.0)
-    D = scipy.sparse.diags(1.0 / norms)
-    G_all = scipy.sparse.csr_matrix(D @ G_all)
-    h_all = h_all / norms
+    G_all = scipy.sparse.csr_matrix(scipy.sparse.diags(1.0 / norms) @ G_raw)
+    h_all = h_raw / norms
+    eq = problem.eq
+    p = m + (0 if eq is None else eq.num_eq_constraints)
+    b_eq = None if eq is None else np.asarray(eq.b, dtype=np.float64)
 
-    A_ub = scipy.sparse.hstack([G_all, scipy.sparse.identity(m)], format="csr")
-    A_eq = None
-    b_eq = None
-    if problem.eq is not None:
-        A_eq = scipy.sparse.hstack(
-            [
-                scipy.sparse.csr_matrix(problem.eq.A),
-                scipy.sparse.csr_matrix((problem.eq.num_eq_constraints, m)),
-            ],
-            format="csr",
-        )
-        b_eq = np.asarray(problem.eq.b, dtype=np.float64)
-
-    candidate = np.ones(m, dtype=bool)
-    while True:
-        c = np.concatenate([np.zeros(M), -candidate.astype(np.float64)])
-        bounds = [(None, None)] * M + [
-            (0.0, 1.0) if candidate[i] else (0.0, 0.0) for i in range(m)
-        ]
-        lp = scipy.optimize.linprog(
-            c,
-            A_ub=A_ub,
-            b_ub=h_all,
-            A_eq=A_eq,
-            b_eq=b_eq,
-            bounds=bounds,
-            method="highs",
-        )
-        if lp.status == 2:
-            return ImplicitEqualityDiagnosis(
-                feasible=False, constraints={}, rows={}, skipped_layers=tuple(skipped)
+    use_hsd = method == "hsd" or (
+        method == "auto" and float(p) ** 2 * (2 * M + m) <= HSD_MAX_WORK
+    )
+    split = None
+    if use_hsd:
+        A_dense = (
+            None
+            if eq is None
+            else (
+                eq.A.toarray()
+                if scipy.sparse.issparse(eq.A)
+                else np.asarray(eq.A, dtype=np.float64)
             )
-        if lp.status != 0:
-            raise RuntimeError(
-                f"find_implicit_equalities: HiGHS failed with status {lp.status} "
-                f"({lp.message})."
-            )
-        strict = candidate & (lp.x[M:] > tol)
-        if not np.any(strict):
-            break
-        candidate &= ~strict
+        )
+        split = _tight_by_hsd(G_all, h_all, A_dense, b_eq)
+    y_all: npt.NDArray[np.float64] | None = None
+    nu: npt.NDArray[np.float64] | None = None
+    if split is not None:
+        feasible, candidate, nu = split.feasible, split.tight, split.nu
+        used = "hsd"
+        y_all = split.y / norms  # Row i of G_all is G_raw[i] / norms[i].
+    else:
+        A_sparse = None if eq is None else scipy.sparse.csr_matrix(eq.A)
+        feasible, candidate = _tight_by_highs(G_all, h_all, A_sparse, b_eq, tol)
+        used = "highs"
+    if not feasible:
+        return ImplicitEqualityDiagnosis(
+            feasible=False,
+            constraints={},
+            rows={},
+            skipped_layers=tuple(skipped),
+            method=used,
+        )
 
     constraints: dict[int, npt.NDArray[np.intp]] = {}
     rows: dict[int, npt.NDArray[np.intp]] = {}
+    multipliers: dict[int, npt.NDArray[np.float64]] | None = (
+        None if y_all is None else {}
+    )
     start = 0
     for index, count in owners:
-        tight = np.flatnonzero(candidate[start : start + count]).astype(np.intp)
+        block = slice(start, start + count)
         start += count
+        tight = np.flatnonzero(candidate[block]).astype(np.intp)
         if tight.size == 0:
             continue
         constraints[index] = tight
+        if multipliers is not None and y_all is not None:
+            multipliers[index] = y_all[block]
         layer = problem.ineq[index]
         if isinstance(layer, LinearInequalityConstraintLayer):
             rows[index] = np.unique(layer.constraint_rows()[tight]).astype(np.intp)
@@ -560,4 +809,7 @@ def find_implicit_equalities(
         constraints=constraints,
         rows=rows,
         skipped_layers=tuple(skipped),
+        method=used,
+        multipliers=multipliers if constraints else None,
+        equality_multipliers=nu if constraints else None,
     )

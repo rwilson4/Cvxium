@@ -699,8 +699,11 @@ the problem you wrote. Pass `presolve=False` to skip it; calling
 returns the reduced problem and the moved rows if you want to inspect
 them. An equality implied by a combination of rows (x ≤ y ≤ z ≤ x) is
 not a pair, and the marginal error then points at
-`find_implicit_equalities`, which names every tight inequality with a
-few linear programs:
+`find_implicit_equalities`, which names every tight inequality. On
+problems small enough for its dense normal equations it uses one
+`HsdSolver` solve, which needs no strictly feasible start and also
+returns multipliers certifying each tight row (`diagnosis.multipliers`);
+larger problems go to a short sequence of HiGHS linear programs:
 
 ```python
 from cvxium import LinearInequalityConstraintLayer, find_implicit_equalities

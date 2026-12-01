@@ -2,6 +2,7 @@
 
 import logging
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import numpy.typing as npt
@@ -13,6 +14,7 @@ from cvxium.linalg.systems import (
     DiagonalSystem,
     SparseSaddleFactory,
 )
+from cvxium.problems import presolve as presolve_module
 from cvxium.problems.linear_constraints import (
     BandedLinearInequalityLayer,
     BoundsConstraintLayer,
@@ -20,7 +22,11 @@ from cvxium.problems.linear_constraints import (
     LinearInequalityConstraintLayer,
 )
 from cvxium.problems.objective import LinearObjective, QuadraticObjective
-from cvxium.problems.presolve import find_implicit_equalities, presolve
+from cvxium.problems.presolve import (
+    ImplicitEqualityDiagnosis,
+    find_implicit_equalities,
+    presolve,
+)
 from cvxium.problems.problem import Problem
 from cvxium.problems.quadratic_constraints import NormConstraintLayer
 from cvxium.problems.result import SolveStatus
@@ -298,15 +304,40 @@ class PresolvedSolveTest(unittest.TestCase):
         self.assertIn("find_implicit_equalities", str(ctx.exception))
 
 
-class FindImplicitEqualitiesTest(unittest.TestCase):
-    """cvxium.find_implicit_equalities."""
+_METHODS = [("hsd", "hsd"), ("highs", "highs")]
 
-    def test_cycle(self) -> None:
-        """x <= y <= z <= x pins all three rows; a free row is not reported."""
+
+def _certificate_residuals(
+    problem: Problem, diagnosis: ImplicitEqualityDiagnosis
+) -> tuple[float, float]:
+    """Return |sum G_k^T y_k + A^T nu| and |sum h_k^T y_k + b^T nu| for a certificate."""
+    assert diagnosis.multipliers is not None
+    M = problem.dimension
+    stationarity = np.zeros(M)
+    value = 0.0
+    for index, y in diagnosis.multipliers.items():
+        layer = problem.ineq[index]
+        # Each affine layer reads G w - h = constraints(w).
+        h = -layer.constraints(np.zeros(M))
+        stationarity += layer.grad_constraints_transpose_multiply(np.zeros(M), y)
+        value += float(h @ y)
+    if problem.eq is not None:
+        nu = diagnosis.equality_multipliers
+        assert nu is not None
+        stationarity += problem.eq.A.T @ nu
+        value += float(problem.eq.b @ nu)
+    return float(np.linalg.norm(stationarity)), abs(value)
+
+
+class FindImplicitEqualitiesTest(unittest.TestCase):
+    """cvxium.find_implicit_equalities, by both methods."""
+
+    @staticmethod
+    def _cycle_problem() -> Problem:
         C = np.array(
             [[1.0, -1.0, 0.0], [0.0, 1.0, -1.0], [-1.0, 0.0, 1.0], [0.0, 0.0, 1.0]]
         )
-        problem = Problem.subject_to(
+        return Problem.subject_to(
             ineq=[
                 BoundsConstraintLayer(lb=-np.ones(3), ub=np.ones(3)),
                 LinearInequalityConstraintLayer(
@@ -314,25 +345,35 @@ class FindImplicitEqualitiesTest(unittest.TestCase):
                 ),
             ]
         )
-        diagnosis = find_implicit_equalities(problem)
+
+    @parameterized.expand(_METHODS)
+    def test_cycle(self, _name: str, method: str) -> None:
+        """x <= y <= z <= x pins all three rows; a free row is not reported."""
+        diagnosis = find_implicit_equalities(
+            self._cycle_problem(), method=method  # type: ignore[arg-type]
+        )
+        self.assertEqual(diagnosis.method, method)
         self.assertTrue(diagnosis.feasible)
         self.assertFalse(diagnosis.has_interior)
         self.assertEqual(list(diagnosis.constraints), [1])
         np.testing.assert_array_equal(diagnosis.constraints[1], [0, 1, 2])
         np.testing.assert_array_equal(diagnosis.rows[1], [0, 1, 2])
 
-    def test_strict_interior(self) -> None:
+    @parameterized.expand(_METHODS)
+    def test_strict_interior(self, _name: str, method: str) -> None:
         """A problem with a strict interior has no tight constraints."""
         _, A, cu, _, _ = _qp_with_pair()
         diagnosis = find_implicit_equalities(
-            Problem.subject_to(ineq=[LinearInequalityConstraintLayer(A, cu=cu)])
+            Problem.subject_to(ineq=[LinearInequalityConstraintLayer(A, cu=cu)]),
+            method=method,  # type: ignore[arg-type]
         )
         self.assertTrue(diagnosis.has_interior)
+        self.assertIsNone(diagnosis.multipliers)
 
-    def test_bound_pinned_by_row_and_equality(self) -> None:
-        """A bound made tight by an equality and a row is reported on its layer."""
+    @staticmethod
+    def _pinned_bound_problem() -> Problem:
         # w0 >= 0 (bound), w0 + w1 <= 0 (row), w1 = 0 (equality): w0 = 0.
-        problem = Problem.subject_to(
+        return Problem.subject_to(
             eq=EqualityConstraintLayer(np.array([[0.0, 1.0]]), np.array([0.0])),
             ineq=[
                 BoundsConstraintLayer(lb=np.array([0.0, -np.inf])),
@@ -341,11 +382,18 @@ class FindImplicitEqualitiesTest(unittest.TestCase):
                 ),
             ],
         )
-        diagnosis = find_implicit_equalities(problem)
+
+    @parameterized.expand(_METHODS)
+    def test_bound_pinned_by_row_and_equality(self, _name: str, method: str) -> None:
+        """A bound made tight by an equality and a row is reported on its layer."""
+        diagnosis = find_implicit_equalities(
+            self._pinned_bound_problem(), method=method  # type: ignore[arg-type]
+        )
         np.testing.assert_array_equal(diagnosis.constraints[0], [0])
         np.testing.assert_array_equal(diagnosis.constraints[1], [0])
 
-    def test_infeasible(self) -> None:
+    @parameterized.expand(_METHODS)
+    def test_infeasible(self, _name: str, method: str) -> None:
         """Contradictory rows are reported infeasible, not marginal."""
         g = np.array([1.0, 1.0])
         problem = Problem.subject_to(
@@ -355,11 +403,64 @@ class FindImplicitEqualitiesTest(unittest.TestCase):
                 )
             ]
         )
-        diagnosis = find_implicit_equalities(problem)
+        diagnosis = find_implicit_equalities(
+            problem, method=method  # type: ignore[arg-type]
+        )
         self.assertFalse(diagnosis.feasible)
         self.assertFalse(diagnosis.has_interior)
 
-    def test_curved_layer_is_skipped(self) -> None:
+    @parameterized.expand(
+        [
+            ("cycle", "_cycle_problem"),
+            ("pinned_bound", "_pinned_bound_problem"),
+        ]
+    )
+    def test_hsd_certificate(self, _name: str, builder: str) -> None:
+        """HSD's multipliers are nonnegative, positive on the tight constraints only,
+        and certify them: sum G^T y + A^T nu = 0 and sum h^T y + b^T nu = 0."""
+        problem: Problem = getattr(self, builder)()
+        diagnosis = find_implicit_equalities(problem, method="hsd")
+        assert diagnosis.multipliers is not None
+        self.assertEqual(set(diagnosis.multipliers), set(diagnosis.constraints))
+        for index, y in diagnosis.multipliers.items():
+            self.assertTrue(np.all(y >= 0.0))
+            np.testing.assert_array_equal(
+                np.flatnonzero(y > 0.0), diagnosis.constraints[index]
+            )
+        scale = max(float(np.max(y)) for y in diagnosis.multipliers.values())
+        stationarity, value = _certificate_residuals(problem, diagnosis)
+        self.assertLess(stationarity, 1e-5 * scale)
+        self.assertLess(value, 1e-5 * scale)
+
+    def test_highs_gives_no_certificate(self) -> None:
+        """The HiGHS method finds the constraints but certifies nothing."""
+        diagnosis = find_implicit_equalities(self._cycle_problem(), method="highs")
+        self.assertIsNone(diagnosis.multipliers)
+        self.assertIsNone(diagnosis.equality_multipliers)
+
+    def test_auto_dispatches_on_size(self) -> None:
+        """Auto uses HSD on a small problem and HiGHS past ``HSD_MAX_WORK``."""
+        problem = self._cycle_problem()
+        self.assertEqual(find_implicit_equalities(problem).method, "hsd")
+        with patch.object(presolve_module, "HSD_MAX_WORK", 0.0):
+            self.assertEqual(find_implicit_equalities(problem).method, "highs")
+
+    def test_hsd_falls_back_to_highs(self) -> None:
+        """An HSD solve that does not converge hands over to HiGHS."""
+        with patch.object(presolve_module, "_tight_by_hsd", return_value=None):
+            diagnosis = find_implicit_equalities(self._cycle_problem(), method="hsd")
+        self.assertEqual(diagnosis.method, "highs")
+        np.testing.assert_array_equal(diagnosis.constraints[1], [0, 1, 2])
+
+    def test_unknown_method(self) -> None:
+        """An unknown method name is rejected."""
+        with self.assertRaises(ValueError):
+            find_implicit_equalities(
+                self._cycle_problem(), method="simplex"  # type: ignore[arg-type]
+            )
+
+    @parameterized.expand(_METHODS)
+    def test_curved_layer_is_skipped(self, _name: str, method: str) -> None:
         """A layer the linear programs cannot represent is listed, not examined."""
         problem = Problem.subject_to(
             ineq=[
@@ -367,7 +468,9 @@ class FindImplicitEqualitiesTest(unittest.TestCase):
                 BoundsConstraintLayer(lb=-np.ones(2), ub=np.ones(2)),
             ]
         )
-        diagnosis = find_implicit_equalities(problem)
+        diagnosis = find_implicit_equalities(
+            problem, method=method  # type: ignore[arg-type]
+        )
         self.assertEqual(diagnosis.skipped_layers, (0,))
         self.assertTrue(diagnosis.has_interior)
 
