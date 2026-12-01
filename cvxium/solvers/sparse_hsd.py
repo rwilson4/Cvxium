@@ -73,6 +73,17 @@ COUPLING_ROW_LOW_COLUMNS: int = 32
 S_L in (a budget row summing thousands of slacks, say), so it is always kept
 explicit with the tight rows instead of being eliminated into S_L."""
 
+HEAVY_ROW_CORE_FRACTION: float = 0.05
+"""A row of R with more than this fraction of the dense core's columns is heavy: its
+share of the core block of S_L = ... + R_L^T Δ_L^{-1} R_L is formed by one dense
+product over all heavy rows instead of SciPy's single-threaded sparse product. On
+RadOptLIB rt-qp-0062 2,077 heavy rows (of 31,328) carried nine tenths of that
+product's work, and the split took 0.22 s per iterate instead of 0.50 s (issue #66);
+the time was flat for fractions from 0.05 to 0.09."""
+
+HEAVY_ROW_MIN_CORE: int = 256
+"""Smallest dense core for which heavy rows are split off."""
+
 COUPLING_ROWS_MAX: int = 200
 """Most coupling rows kept explicit; past this the low-degree elimination is
 skipped, since the dense Schur complement of the explicit rows would grow too big."""
@@ -125,6 +136,18 @@ class _ColumnStructure:
         always kept explicit; empty when ``low`` is.
      rest_columns : npt.NDArray[np.intp]
         For each rest column, the column of A it represents.
+     heavy : npt.NDArray[np.bool_]
+        For each row, whether it is heavy (``HEAVY_ROW_CORE_FRACTION``); all
+        False when ``low`` is empty or the core is small.
+     R_core_dense_cols : scipy.sparse.csr_matrix | None
+        R restricted to the core (non-low rest) columns, in their order; ``None``
+        when no row is heavy.
+     R_low_only : scipy.sparse.csr_matrix | None
+        R with its core columns removed (zeroed), in rest coordinates; ``None``
+        when no row is heavy.
+     R_core_only : scipy.sparse.csr_matrix | None
+        R with its low columns removed (zeroed), in rest coordinates; ``None``
+        when no row is heavy.
 
     """
 
@@ -139,6 +162,10 @@ class _ColumnStructure:
     low: npt.NDArray[np.intp]
     coupling_rows: npt.NDArray[np.intp]
     rest_columns: npt.NDArray[np.intp]
+    heavy: npt.NDArray[np.bool_]
+    R_core_dense_cols: scipy.sparse.csr_matrix | None
+    R_low_only: scipy.sparse.csr_matrix | None
+    R_core_only: scipy.sparse.csr_matrix | None
 
     @staticmethod
     def from_matrix(
@@ -227,7 +254,60 @@ class _ColumnStructure:
             low=low,
             coupling_rows=coupling_rows,
             rest_columns=reps[rest],
+            **_heavy_rows(R, low),
         )
+
+
+def _heavy_rows(
+    R: scipy.sparse.csc_matrix, low: npt.NDArray[np.intp]
+) -> dict[str, Any]:
+    """Find the heavy rows of R and the column splits their assembly needs.
+
+    Parameters
+    ----------
+     R : scipy.sparse.csc_matrix
+        The rest columns, of shape (p, r).
+     low : npt.NDArray[np.intp]
+        The low-degree columns (``_low_degree_split``).
+
+    Returns
+    -------
+     fields : dict[str, Any]
+        ``heavy``, ``R_core_dense_cols``, ``R_low_only`` and ``R_core_only`` for
+        ``_ColumnStructure``.
+
+    """
+    p, r = R.shape
+    none: dict[str, Any] = {
+        "heavy": np.zeros(p, dtype=bool),
+        "R_core_dense_cols": None,
+        "R_low_only": None,
+        "R_core_only": None,
+    }
+    if low.size == 0:
+        return none
+    is_low = np.zeros(r, dtype=bool)
+    is_low[low] = True
+    core = np.flatnonzero(~is_low)
+    if core.size < HEAVY_ROW_MIN_CORE:
+        return none
+    R_csr = scipy.sparse.csr_matrix(R)
+    R_core = scipy.sparse.csr_matrix(R_csr[:, core])
+    heavy = np.diff(R_core.indptr) > HEAVY_ROW_CORE_FRACTION * core.size
+    if not heavy.any():
+        return none
+    keep_low = scipy.sparse.diags(is_low.astype(np.float64))
+    keep_core = scipy.sparse.diags((~is_low).astype(np.float64))
+    R_low_only = scipy.sparse.csr_matrix(R_csr @ keep_low)
+    R_core_only = scipy.sparse.csr_matrix(R_csr @ keep_core)
+    R_low_only.eliminate_zeros()
+    R_core_only.eliminate_zeros()
+    return {
+        "heavy": heavy,
+        "R_core_dense_cols": R_core,
+        "R_low_only": R_low_only,
+        "R_core_only": R_core_only,
+    }
 
 
 def _low_degree_split(
@@ -277,7 +357,7 @@ def _low_degree_split(
 
 
 def _factor_spd(
-    matrix: scipy.sparse.spmatrix,
+    matrix: scipy.sparse.spmatrix | npt.NDArray[np.float64],
 ) -> Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]:
     """Factor a symmetric positive definite matrix and return its solve.
 
@@ -291,8 +371,8 @@ def _factor_spd(
 
     Parameters
     ----------
-     matrix : scipy.sparse.spmatrix
-        The matrix, of order k.
+     matrix : scipy.sparse.spmatrix | npt.NDArray[np.float64]
+        The matrix, of order k; a dense array is factored densely.
 
     Returns
     -------
@@ -306,25 +386,32 @@ def _factor_spd(
 
     """
     k = int(matrix.shape[0])
-    diag = matrix.diagonal()
+    dense_matrix: npt.NDArray[np.float64] | None = None
+    if isinstance(matrix, np.ndarray):
+        dense_matrix = np.asarray(matrix, dtype=np.float64)
+        diag = np.diagonal(dense_matrix)
+    else:
+        diag = matrix.diagonal()
+        if k <= DENSE_FACTOR_MAX or matrix.nnz > DENSE_FACTOR_DENSITY * k * k:
+            dense_matrix = np.asarray(matrix.toarray(), dtype=np.float64)
     scale = max(1.0, float(np.max(np.abs(diag)))) if k else 1.0
-    dense = k <= DENSE_FACTOR_MAX or matrix.nnz > DENSE_FACTOR_DENSITY * k * k
-    dense_matrix = matrix.toarray() if dense else None
+    # One finiteness check here, so the factor and every solve with it can skip
+    # SciPy's: its check of each right-hand-side block cost a tenth of a QP-HSD
+    # run on RadOptLIB rt-qp-0062 (issue #66).
+    if dense_matrix is not None and not np.all(np.isfinite(dense_matrix)):
+        raise np.linalg.LinAlgError("Normal equations are not finite.")
     for shift in _REGULARIZATION_SHIFTS:
         try:
             if dense_matrix is not None:
-                shifted = dense_matrix + shift * scale * np.eye(k)
-                factor = scipy.linalg.cho_factor(shifted, lower=True)
-
-                def dense_solve(
-                    rhs: npt.NDArray[np.float64],
-                    factor: tuple[npt.NDArray[np.float64], bool] = factor,
-                ) -> npt.NDArray[np.float64]:
-                    return np.asarray(
-                        scipy.linalg.cho_solve(factor, rhs), dtype=np.float64
-                    )
-
-                return dense_solve
+                if shift == 0.0:
+                    shifted = dense_matrix.copy()
+                else:
+                    shifted = dense_matrix.copy()
+                    shifted[np.diag_indices(k)] += shift * scale
+                factor = scipy.linalg.cho_factor(
+                    shifted, lower=True, overwrite_a=True, check_finite=False
+                )
+                return _DenseCholesky(factor)
             shifted_sparse = scipy.sparse.csc_matrix(
                 matrix + shift * scale * scipy.sparse.identity(k)
             )
@@ -350,8 +437,171 @@ def _factor_spd(
     )
 
 
+class _DenseCholesky:
+    """A dense Cholesky factor L L^T of an SPD matrix S, applied as S^{-1}.
+
+    Parameters
+    ----------
+     factor : tuple[npt.NDArray[np.float64], bool]
+        ``scipy.linalg.cho_factor``'s output, lower triangular.
+
+    """
+
+    def __init__(self, factor: tuple[npt.NDArray[np.float64], bool]) -> None:
+        self._factor = factor
+
+    def __call__(self, rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Apply S^{-1} to a vector or block.
+
+        Parameters
+        ----------
+         rhs : npt.NDArray[np.float64]
+            Vector of length k or (k, j) block.
+
+        Returns
+        -------
+         z : npt.NDArray[np.float64]
+            S^{-1} rhs.
+
+        """
+        return np.asarray(
+            scipy.linalg.cho_solve(self._factor, rhs, check_finite=False),
+            dtype=np.float64,
+        )
+
+    def quad_form(
+        self, B: npt.NDArray[np.float64] | scipy.sparse.spmatrix
+    ) -> npt.NDArray[np.float64]:
+        """Return B^T S^{-1} B = (L^{-1} B)^T (L^{-1} B): one triangular solve.
+
+        Parameters
+        ----------
+         B : npt.NDArray[np.float64] | scipy.sparse.spmatrix
+            The (k, j) block, densified when sparse.
+
+        Returns
+        -------
+         G : npt.NDArray[np.float64]
+            The (j, j) product.
+
+        """
+        B_dense: npt.NDArray[np.float64] = np.asarray(
+            B.toarray() if scipy.sparse.issparse(B) else B,  # type: ignore[union-attr]
+            dtype=np.float64,
+        )
+        W = scipy.linalg.solve_triangular(
+            self._factor[0], B_dense, lower=True, check_finite=False
+        )
+        return np.asarray(W.T @ W, dtype=np.float64)
+
+
+def _quad_form(
+    solve: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]],
+    B: scipy.sparse.spmatrix,
+) -> npt.NDArray[np.float64]:
+    """Return B^T S^{-1} B for a factored S, through its ``quad_form`` if it has one.
+
+    Parameters
+    ----------
+     solve : Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]
+        Applies S^{-1}, as returned by ``_factor_spd`` or
+        ``_factor_spd_partitioned``.
+     B : scipy.sparse.spmatrix
+        The (k, j) block.
+
+    Returns
+    -------
+     G : npt.NDArray[np.float64]
+        The (j, j) product.
+
+    """
+    quad_form = getattr(solve, "quad_form", None)
+    if quad_form is not None:
+        return np.asarray(quad_form(B), dtype=np.float64)
+    return np.asarray(B.T @ solve(np.asarray(B.toarray())), dtype=np.float64)
+
+
+class _PartitionedFactor:
+    """S^{-1} for S = [S_ll S_lc; S_cl S_cc] with a diagonal low block.
+
+    Built by ``_factor_spd_partitioned``; see there for the solve.
+
+    """
+
+    def __init__(
+        self,
+        low: npt.NDArray[np.intp],
+        core: npt.NDArray[np.intp],
+        inv_ll: npt.NDArray[np.float64],
+        S_cl: scipy.sparse.csr_matrix,
+        solve_cc: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]],
+    ) -> None:
+        self._low = low
+        self._core = core
+        self._inv_ll = inv_ll
+        self._S_cl = S_cl
+        self._solve_cc = solve_cc
+
+    def __call__(self, rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Apply S^{-1} to a vector or block.
+
+        Parameters
+        ----------
+         rhs : npt.NDArray[np.float64]
+            Vector of length k or (k, j) block.
+
+        Returns
+        -------
+         z : npt.NDArray[np.float64]
+            S^{-1} rhs.
+
+        """
+        low, core, S_cl = self._low, self._core, self._S_cl
+        f = rhs[low]
+        g = rhs[core]
+        b = self._solve_cc(g - np.asarray(S_cl @ _scale_rows(self._inv_ll, f)))
+        a = _scale_rows(self._inv_ll, f - np.asarray(S_cl.T @ b))
+        z = np.empty_like(rhs)
+        z[low] = a
+        z[core] = b
+        return z
+
+    def quad_form(self, B: scipy.sparse.spmatrix) -> npt.NDArray[np.float64]:
+        """Return B^T S^{-1} B without solving with S column by column.
+
+        With B split into its low rows B_l and core rows B_c, and the core's
+        Schur complement Σ = S_cc - S_cl D^{-1} S_lc (D the diagonal low block),
+           B^T S^{-1} B = B_l^T D^{-1} B_l + Y^T Σ^{-1} Y,   Y = B_c - S_cl D^{-1} B_l,
+        and with a dense Cholesky factor of Σ the last term is one triangular solve
+        and a symmetric product. On RadOptLIB rt-qp-0062 this replaced a solve with
+        S on 2,000 dense columns of length 8,665 (issue #66).
+
+        Parameters
+        ----------
+         B : scipy.sparse.spmatrix
+            The (k, j) block.
+
+        Returns
+        -------
+         G : npt.NDArray[np.float64]
+            The (j, j) product.
+
+        """
+        B_csr = scipy.sparse.csr_matrix(B)
+        B_l = B_csr[self._low]
+        B_c = B_csr[self._core]
+        scaled_l = scipy.sparse.diags(self._inv_ll) @ B_l
+        low_part = np.asarray((B_l.T @ scaled_l).toarray())
+        Y = np.asarray(B_c.toarray()) - np.asarray((self._S_cl @ scaled_l).toarray())
+        quad_form = getattr(self._solve_cc, "quad_form", None)
+        core_part = quad_form(Y) if quad_form is not None else Y.T @ self._solve_cc(Y)
+        return np.asarray(low_part + core_part, dtype=np.float64)
+
+
 def _factor_spd_partitioned(
-    matrix: scipy.sparse.csc_matrix, low: npt.NDArray[np.intp]
+    matrix: scipy.sparse.csc_matrix,
+    low: npt.NDArray[np.intp],
+    core_addition: npt.NDArray[np.float64] | None = None,
 ) -> Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]:
     """Factor an SPD matrix by eliminating a sparse block first.
 
@@ -373,6 +623,10 @@ def _factor_spd_partitioned(
         The SPD matrix, of order k.
      low : npt.NDArray[np.intp]
         The indices to eliminate first.
+     core_addition : npt.NDArray[np.float64] | None
+        A dense term added to the core block S_cc, of the core's order in
+        ascending index order: the matrix factored is ``matrix`` plus this term
+        on the core. ``None`` for none.
 
     Returns
     -------
@@ -406,10 +660,15 @@ def _factor_spd_partitioned(
     else:
         solve_ll = _factor_spd(S_ll)
         X = solve_ll(np.asarray(S_cl.T.toarray()))
-        schur = scipy.sparse.csc_matrix(S_cc.toarray() - np.asarray(S_cl @ X))
+        schur = S_cc.toarray() - np.asarray(S_cl @ X)
     if core.size == 0:
         return solve_ll
-    solve_cc = _factor_spd(scipy.sparse.csc_matrix(schur))
+    if core_addition is not None:
+        dense_schur = schur if isinstance(schur, np.ndarray) else schur.toarray()
+        schur = dense_schur + core_addition
+    solve_cc = _factor_spd(schur)
+    if diagonal:
+        return _PartitionedFactor(low, core, inv_ll, S_cl, solve_cc)
 
     def partitioned(rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         f = rhs[low]
@@ -518,22 +777,50 @@ class _NormalEquations:
 
             self._approx = diagonal
             return
-        S_L = scipy.sparse.diags(1.0 / w_rest) + R_L.T @ (
-            scipy.sparse.diags(delta_L_inv) @ R_L
-        )
+        core_addition: npt.NDArray[np.float64] | None = None
+        if structure.R_core_dense_cols is not None and structure.low.size:
+            # Heavy rows R_h = H_c + H_l (core and low columns): H_c^T Δ^{-1} H_c is
+            # one dense product on the core; the rest of their contribution,
+            # R_h^T Δ^{-1} H_l + H_l^T Δ^{-1} H_c, stays sparse with the light rows'.
+            heavy_L = structure.heavy[L]
+            L_light, L_heavy = L[~heavy_L], L[heavy_L]
+            inv_light = 1.0 / delta[L_light]
+            inv_heavy = 1.0 / delta[L_heavy]
+            R_light = R_csr[L_light]
+            S_L = scipy.sparse.diags(1.0 / w_rest) + R_light.T @ (
+                scipy.sparse.diags(inv_light) @ R_light
+            )
+            if L_heavy.size:
+                assert structure.R_low_only is not None
+                assert structure.R_core_only is not None
+                H_l = structure.R_low_only[L_heavy]
+                H_l_scaled = scipy.sparse.diags(inv_heavy) @ H_l
+                S_L = (
+                    S_L
+                    + R_csr[L_heavy].T @ H_l_scaled
+                    + H_l_scaled.T @ structure.R_core_only[L_heavy]
+                )
+                H_c = structure.R_core_dense_cols[L_heavy].toarray()
+                H_c *= np.sqrt(inv_heavy)[:, None]
+                core_addition = H_c.T @ H_c
+        else:
+            S_L = scipy.sparse.diags(1.0 / w_rest) + R_L.T @ (
+                scipy.sparse.diags(delta_L_inv) @ R_L
+            )
         if P_R is not None:
             S_L = S_L + P_R
         S_L_csc = scipy.sparse.csc_matrix(S_L)
         solve_S = (
-            _factor_spd_partitioned(S_L_csc, structure.low)
+            _factor_spd_partitioned(S_L_csc, structure.low, core_addition)
             if structure.low.size
             else _factor_spd(S_L_csc)
         )
         has_tight = T.size > 0
         if has_tight:
-            X = solve_S(np.asarray(R_T.T.toarray()))  # S_L^{-1} R_T^T, (r, |T|)
-            C = np.diag(delta_T) + np.asarray(R_T @ X)
-            solve_C = _factor_spd(scipy.sparse.csc_matrix(0.5 * (C + C.T)))
+            C = _quad_form(solve_S, R_T.T)  # R_T S_L^{-1} R_T^T
+            C = 0.5 * (C + C.T)
+            C[np.diag_indices_from(C)] += delta_T
+            solve_C = _factor_spd(C)
 
         def split(rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
             # With t = W R^T z, M z = rhs reads Δ z + R t = rhs, R^T z = W^{-1} t.
