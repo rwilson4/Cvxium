@@ -230,6 +230,7 @@ class HsdSolver(Solver):
             tau_history=tau_history,
             kappa_history=kappa_history,
             gap_history=gap_history,
+            soft_tol=settings.outer.tolerance_soft,
         )
 
     def _run_iteration_loop(
@@ -250,9 +251,13 @@ class HsdSolver(Solver):
     ]:
         """Run the path-following loop until it converges, fails, or hits the cap.
 
-        At each iteration, computes μ and the relative primal and dual residuals at the
-        current iterate, stops with status 0 when all three are below ``outer_tol``, and
-        otherwise takes one Newton step (``_take_newton_step``). A ``ConeBoundaryError``
+        At each iteration, computes the relative gap and the relative primal and dual
+        residuals of the recovered point (``_recovered_metrics``) and stops with status
+        0 when all three are below ``outer_tol``. Otherwise, when κ dominates τ and the
+        iterate carries a certificate that satisfies its equations to ``outer_tol``
+        (``detect_infeasibility``), it stops with status 2, leaving the certificate for
+        ``_build_result`` to report. Otherwise it takes one Newton step
+        (``_take_newton_step``). A ``ConeBoundaryError``
         or ``np.linalg.LinAlgError`` from the step ends the loop with status 1 when the
         pre-step iterate met ``soft_tol``, and with status 2 otherwise; the iterate is
         left at its pre-step value. ``_promote_terminal_status`` then settles the final
@@ -321,10 +326,10 @@ class HsdSolver(Solver):
 
         for nit in range(max_iters):
             iter_start = time.time()
-            mu = embedding.complementarity_gap()
             r_p, r_d, r_g, _r_xs, _r_tk = embedding.residuals()
-            rel_pres = float(np.linalg.norm(r_p)) / b_scale
-            rel_dres = float(np.linalg.norm(r_d)) / c_scale
+            mu, rel_pres, rel_dres = self._recovered_metrics(
+                embedding, r_p, r_d, b_scale, c_scale
+            )
 
             converged_hard = (
                 mu < outer_tol and rel_pres < outer_tol and rel_dres < outer_tol
@@ -338,6 +343,18 @@ class HsdSolver(Solver):
                     f"HSD converged to outer.tolerance={outer_tol:.1e} "
                     f"(mu={mu:.2e}, pres={rel_pres:.2e}, dres={rel_dres:.2e})."
                 )
+                exhausted_iters = False
+                break
+            # τ collapsing against κ is the embedding's sign of infeasibility or
+            # unboundedness; stop as soon as the iterate carries a certificate that
+            # satisfies its own equations to ``outer_tol`` (issue #91).
+            primal_cert, dual_cert, cert_message = embedding.detect_infeasibility(
+                verify_tol=outer_tol
+            )
+            if primal_cert is not None or dual_cert is not None:
+                status = 2
+                message = cert_message
+                converged_soft = False
                 exhausted_iters = False
                 break
             try:
@@ -415,6 +432,70 @@ class HsdSolver(Solver):
             )
         )
         return mu, status, message, tau_history, kappa_history, gap_history
+
+    @staticmethod
+    def _recovered_metrics(
+        embedding: _HsdEmbedding,
+        r_p: npt.NDArray[np.float64],
+        r_d: npt.NDArray[np.float64],
+        b_scale: float,
+        c_scale: float,
+    ) -> tuple[float, float, float]:
+        """Return the convergence measures of the recovered point (x, y, s) / τ.
+
+        The embedded residuals r_p = b τ - A x and r_d = A^T y + s - c τ, and the gap
+        μ, shrink with the iterate, so on an infeasible program whose τ collapses (κ
+        staying positive) they reach any tolerance while the recovered point x / τ
+        misses A x = b by ‖r_p‖ / τ (issue #91). Dividing by τ measures the point the
+        result reports:
+           μ / (τ_c^2 (1 + max(|c^T x|, |b^T y|) / τ)),
+           ‖r_p‖ / (τ_c (1 + ‖b‖)),   ‖r_d‖ / (τ_c (1 + ‖c‖)),
+        with τ_c = min(τ, 1). The cap keeps the residual tests no looser than the
+        embedded ones when τ grows past 1. The gap is relative to the size of the
+        recovered objectives, as the residuals are relative to ‖b‖ and ‖c‖: μ is a
+        per-coordinate x^T s, which grows with the solution, so an absolute test
+        stalls on a program whose optimal value is large (it held only while τ
+        collapsed with it).
+
+        Parameters
+        ----------
+         embedding : _HsdEmbedding
+            The embedding at the iterate to measure.
+         r_p : npt.NDArray[np.float64]
+            Embedded primal residual at that iterate.
+         r_d : npt.NDArray[np.float64]
+            Embedded dual residual at that iterate.
+         b_scale : float
+            Primal residual scale 1 + ‖b‖.
+         c_scale : float
+            Dual residual scale 1 + ‖c‖.
+
+        Returns
+        -------
+         mu : float
+            Relative complementarity gap of the recovered point.
+         rel_pres : float
+            Relative primal residual of the recovered point.
+         rel_dres : float
+            Relative dual residual of the recovered point.
+
+        """
+        tau_c = min(embedding._tau or 0.0, 1.0)
+        if tau_c <= 0.0:
+            return float("inf"), float("inf"), float("inf")
+        tau = embedding._tau or 0.0
+        assert embedding._x is not None and embedding._y is not None
+        objective_scale = 1.0 + (
+            max(
+                abs(float(embedding._c @ embedding._x)),
+                abs(float(embedding._b @ embedding._y)),
+            )
+            / tau
+        )
+        mu = embedding.complementarity_gap() / (tau_c**2 * objective_scale)
+        rel_pres = float(np.linalg.norm(r_p)) / (tau_c * b_scale)
+        rel_dres = float(np.linalg.norm(r_d)) / (tau_c * c_scale)
+        return mu, rel_pres, rel_dres
 
     @staticmethod
     def _take_newton_step(
@@ -547,10 +628,10 @@ class HsdSolver(Solver):
 
         """
         if exhausted_iters:
-            mu = embedding.complementarity_gap()
             r_p_final, r_d_final, _, _, _ = embedding.residuals()
-            rel_pres = float(np.linalg.norm(r_p_final)) / b_scale
-            rel_dres = float(np.linalg.norm(r_d_final)) / c_scale
+            mu, rel_pres, rel_dres = HsdSolver._recovered_metrics(
+                embedding, r_p_final, r_d_final, b_scale, c_scale
+            )
             converged_hard = (
                 mu < outer_tol and rel_pres < outer_tol and rel_dres < outer_tol
             )
@@ -587,12 +668,15 @@ class HsdSolver(Solver):
         tau_history: list[float],
         kappa_history: list[float],
         gap_history: list[float],
+        soft_tol: float | None = None,
     ) -> SolveResult:
         """Recover the original-problem solution and package it as a ``SolveResult``.
 
         When the loop ended with status 2, first asks ``detect_infeasibility`` for a
-        certificate. A converged run is not tested, since κ / (τ + κ) can cross the
-        threshold transiently when τ and κ shrink together. A primal-infeasibility
+        certificate, verified against its own equations to ``soft_tol``. A converged
+        run is not tested: its recovered point (x, y, s) / τ meets the tolerance, which
+        the convergence test now measures, so the program has a solution, even when
+        κ / (τ + κ) crosses the threshold transiently with τ and κ shrinking together. A primal-infeasibility
         certificate y becomes the ``dual_witness`` of an ``InfeasibilityCertificate`` of
         kind ``"infeasible"``, and a dual-infeasibility certificate x the
         ``primal_witness`` of one of kind ``"unbounded"``. The certificate's message
@@ -619,6 +703,10 @@ class HsdSolver(Solver):
             κ at each iterate.
          gap_history : list[float]
             μ at each iterate.
+         soft_tol : float | None
+            Tolerance to which a certificate must satisfy its equations; ``None``
+            accepts it on the sign tests alone. ``solve`` passes
+            ``outer.tolerance_soft``.
 
         Returns
         -------
@@ -637,7 +725,7 @@ class HsdSolver(Solver):
         dual_infeas_cert: npt.NDArray[np.float64] | None = None
         if status not in (0, 1):
             primal_infeas_cert, dual_infeas_cert, cert_message = (
-                embedding.detect_infeasibility()
+                embedding.detect_infeasibility(verify_tol=soft_tol)
             )
             # Only replace the loop's original message when a certificate
             # was actually populated. Otherwise (marginal-infeasibility
@@ -669,10 +757,9 @@ class HsdSolver(Solver):
             equality_mults = y_emb.copy()
             inequality_mults = s_emb.copy()
         objective_value = float(c_vec @ solution)
-        # ``b^T y`` is the LP-style dual objective; under tau-collapse the
-        # ratio ``y_emb / tau`` is numerically noisy. Stable dual recovery
-        # in the converged-feasible case requires the kappa/(tau+kappa) ~ 0
-        # check above to have passed; otherwise treat as informational.
+        # ``b^T y`` is the LP-style dual objective. On a converged run the
+        # convergence test measured the recovered point, so y / tau is
+        # reliable; on any other run it is informational.
         dual_value = float(b_vec @ equality_mults)
         suboptimality = mu  # Embedded gap; the quantity the loop checked.
 
@@ -1365,6 +1452,7 @@ class _HsdEmbedding:
         self,
         ratio_threshold: float = 0.9,
         cert_eps: float = 1e-8,
+        verify_tol: float | None = None,
     ) -> tuple[
         npt.NDArray[np.float64] | None,
         npt.NDArray[np.float64] | None,
@@ -1383,8 +1471,13 @@ class _HsdEmbedding:
           infeasibility (the program is unbounded if feasible). As τ → 0, A x = 0
           with x ∈ K, so x is a recession direction along which the objective
           decreases.
-        Only the ratio and these sign tests are checked; the equations hold only
-        asymptotically and are not verified.
+        The equations hold only asymptotically. With ``verify_tol`` they are also
+        checked, scaled by the certificate's own margin:
+           ‖A^T y + s‖ ≤ verify_tol b^T y      (primal infeasibility),
+           ‖A x‖ ≤ verify_tol (-c^T x)          (dual infeasibility),
+        so a candidate that passes the sign test while the equations are far from
+        holding (τ and κ shrinking together on a feasible program) is not reported.
+        Without it only the ratio and the sign tests are checked.
 
         Parameters
         ----------
@@ -1392,6 +1485,8 @@ class _HsdEmbedding:
             Threshold on κ / (τ + κ) above which τ is treated as collapsed.
          cert_eps : float
             Margin for the sign tests on b^T y and c^T x.
+         verify_tol : float | None
+            Tolerance for the equation checks above; ``None`` skips them.
 
         Returns
         -------
@@ -1418,9 +1513,10 @@ class _HsdEmbedding:
             )
         x = self._x
         y = self._y
+        s = self._s
         tau = self._tau
         kappa = self._kappa
-        assert y is not None and tau is not None and kappa is not None
+        assert y is not None and s is not None and tau is not None and kappa is not None
 
         ratio = kappa / (tau + kappa + 1e-300)
         if ratio <= ratio_threshold:
@@ -1428,7 +1524,15 @@ class _HsdEmbedding:
 
         b_dot_y = float(self._b @ y)
         c_dot_x = float(self._c @ x)
-        if b_dot_y > cert_eps:
+        primal_ok = b_dot_y > cert_eps and (
+            verify_tol is None
+            or float(np.linalg.norm(self._A.T @ y + s)) <= verify_tol * b_dot_y
+        )
+        dual_ok = c_dot_x < -cert_eps and (
+            verify_tol is None
+            or float(np.linalg.norm(self._A @ x)) <= verify_tol * (-c_dot_x)
+        )
+        if primal_ok:
             return (
                 y.copy(),
                 None,
@@ -1436,7 +1540,7 @@ class _HsdEmbedding:
                 f"={ratio:.3f} > {ratio_threshold}, b^T y={b_dot_y:.3e} > 0). "
                 "y stored in primal_infeasibility_certificate.",
             )
-        if c_dot_x < -cert_eps:
+        if dual_ok:
             return (
                 None,
                 x.copy(),
@@ -1449,9 +1553,10 @@ class _HsdEmbedding:
             None,
             None,
             f"HSD found tau-collapse direction "
-            f"(kappa/(tau+kappa)={ratio:.3f}) but neither b^T y > "
-            f"{cert_eps} nor c^T x < -{cert_eps}. Problem likely "
-            "marginally infeasible; no certificate populated.",
+            f"(kappa/(tau+kappa)={ratio:.3f}) but neither y nor x is a certificate "
+            f"(b^T y={b_dot_y:.3e}, c^T x={c_dot_x:.3e}"
+            + ("" if verify_tol is None else f", equations checked to {verify_tol:.1e}")
+            + "). Problem likely marginally infeasible; no certificate populated.",
         )
 
     def advance_iterate(
