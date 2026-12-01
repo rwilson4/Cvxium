@@ -420,6 +420,38 @@ def _scale_rows(
     return scale * block if block.ndim == 1 else scale[:, None] * block
 
 
+@dataclass(frozen=True, eq=False)
+class _IterateFactors:
+    """What the sparse embedding's Newton solves share at one iterate.
+
+    Fields
+    ------
+     d : npt.NDArray[np.float64]
+        The diagonal of W^2.
+     u : npt.NDArray[np.float64]
+        The border column A W^2 c + b.
+     v : npt.NDArray[np.float64]
+        The border row b - A W^2 c.
+     omega : float
+        The corner c^T W^2 c + κ / τ.
+     normal : _NormalEquations | None
+        The factored normal equations; ``None`` without equality rows.
+     z2 : npt.NDArray[np.float64]
+        M^{-1} u, unrefined.
+     pivot : float
+        The bordered system's pivot ω + v^T z_2.
+
+    """
+
+    d: npt.NDArray[np.float64]
+    u: npt.NDArray[np.float64]
+    v: npt.NDArray[np.float64]
+    omega: float
+    normal: _NormalEquations | None
+    z2: npt.NDArray[np.float64]
+    pivot: float
+
+
 class _SparseNonnegHsdEmbedding(_HsdEmbedding):
     """HSD embedding of a nonnegative-orthant LP that keeps A sparse.
 
@@ -470,12 +502,71 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         """
         return scipy.sparse.csr_matrix(A, dtype=np.float64)
 
+    def _iterate_factors(self) -> _IterateFactors:
+        """Return the iterate's W^2, border and factored normal equations, cached.
+
+        Everything here depends only on the iterate, so it is computed once per
+        iterate (keyed on ``_version``) and shared by every solve at it: the Mehrotra
+        predictor and corrector of one ``HsdSolver`` iteration factor once.
+
+        Returns
+        -------
+         factors : _IterateFactors
+            The cached factors.
+
+        Raises
+        ------
+         ConeBoundaryError
+            Propagated from ``Nonneg.prepare_w_squared`` when x or s is not strictly
+            positive.
+         np.linalg.LinAlgError
+            When M cannot be factored or the pivot ω + v^T z_2 vanishes.
+
+        """
+        cache = self._kkt_cache
+        if cache is not None and cache[0] == self._version:
+            factors: _IterateFactors = cache[1]
+            return factors
+        x = self._x
+        s = self._s
+        tau = self._tau
+        kappa = self._kappa
+        assert x is not None and s is not None
+        assert tau is not None and kappa is not None
+        A = self._A
+        b = self._b
+        c = self._c
+        d = np.concatenate(
+            [
+                cone.prepare_w_squared(x[sl], s[sl]).w_sq  # type: ignore[attr-defined]
+                for cone, sl in zip(self._cones, self._cone_slices, strict=True)
+            ]
+        )
+        W2c = d * c
+        AW2c = np.asarray(A @ W2c).ravel()
+        u = AW2c + b
+        v = b - AW2c
+        omega = float(c @ W2c) + kappa / tau
+        normal: _NormalEquations | None = None
+        if self._num_eq > 0:
+            normal = _NormalEquations(self._structure, A, d)
+            z2 = normal.approx_solve(u)
+        else:
+            z2 = np.zeros(0)
+        pivot = omega + float(v @ z2)
+        if not np.isfinite(pivot) or pivot == 0.0:
+            raise np.linalg.LinAlgError(
+                f"HSD bordered system is singular (pivot {pivot!r})."
+            )
+        factors = _IterateFactors(
+            d=d, u=u, v=v, omega=omega, normal=normal, z2=z2, pivot=pivot
+        )
+        self._kkt_cache = (self._version, factors)
+        return factors
+
     def _solve_bordered(
         self,
-        d: npt.NDArray[np.float64],
-        u: npt.NDArray[np.float64],
-        v: npt.NDArray[np.float64],
-        omega: float,
+        factors: _IterateFactors,
         rhs_y: npt.NDArray[np.float64],
         rhs_tau: float,
     ) -> tuple[npt.NDArray[np.float64], float]:
@@ -484,8 +575,8 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         Solves
            [ M     -u ] [ Δy ]   [ rhs_y   ]
            [ v^T    ω ] [ Δτ ] = [ rhs_tau ]
-        with the factored M: z_2 = M^{-1} u once, then for each right-hand side
-        z_1 = M^{-1} rhs_y and
+        with the iterate's factored M and z_2 = M^{-1} u (``_iterate_factors``): for
+        each right-hand side z_1 = M^{-1} rhs_y and
            Δτ = (rhs_tau - v^T z_1) / (ω + v^T z_2),   Δy = z_1 + Δτ z_2.
         Near convergence M is nearly singular along directions the border controls
         (on a problem without a strict interior, along the Farkas certificate of its
@@ -497,14 +588,8 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
 
         Parameters
         ----------
-         d : npt.NDArray[np.float64]
-            The diagonal of W^2.
-         u : npt.NDArray[np.float64]
-            The border column A W^2 c + b.
-         v : npt.NDArray[np.float64]
-            The border row b - A W^2 c.
-         omega : float
-            The corner c^T W^2 c + κ / τ.
+         factors : _IterateFactors
+            The iterate's cached factors.
          rhs_y : npt.NDArray[np.float64]
             Right-hand side of the first block row, of length p.
          rhs_tau : float
@@ -517,24 +602,13 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
          delta_tau : float
             Δτ.
 
-        Raises
-        ------
-         np.linalg.LinAlgError
-            When M cannot be factored or the pivot ω + v^T z_2 vanishes.
-
         """
         p = self._num_eq
-        if p == 0:
-            if omega == 0.0:
-                raise np.linalg.LinAlgError("HSD bordered system is singular.")
-            return np.zeros(0), rhs_tau / omega
-        normal = _NormalEquations(self._structure, self._A, d)
-        z2 = normal.approx_solve(u)
-        pivot = omega + float(v @ z2)
-        if not np.isfinite(pivot) or pivot == 0.0:
-            raise np.linalg.LinAlgError(
-                f"HSD bordered system is singular (pivot {pivot!r})."
-            )
+        u, v, omega = factors.u, factors.v, factors.omega
+        z2, pivot = factors.z2, factors.pivot
+        if p == 0 or factors.normal is None:
+            return np.zeros(0), rhs_tau / pivot
+        normal = factors.normal
 
         def step(
             ry: npt.NDArray[np.float64], rt: float
@@ -638,33 +712,21 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
             raise RuntimeError(
                 "Embedded state not initialized; call initial_iterate() first."
             )
-        x = self._x
-        s = self._s
         tau = self._tau
         kappa = self._kappa
-        assert s is not None and tau is not None and kappa is not None
+        assert tau is not None and kappa is not None
         A = self._A
-        b = self._b
         c = self._c
 
-        d = np.concatenate(
-            [
-                cone.prepare_w_squared(x[sl], s[sl]).w_sq  # type: ignore[attr-defined]
-                for cone, sl in zip(self._cones, self._cone_slices, strict=True)
-            ]
-        )
-        W2c = d * c
-        AW2c = np.asarray(A @ W2c).ravel()
-        u = AW2c + b
-        v = b - AW2c
-        omega = float(c @ W2c) + kappa / tau
+        factors = self._iterate_factors()
+        d = factors.d
 
         p_term = rhs_d + rhs_xs
         Wp = d * p_term
         rhs_y = rhs_p - np.asarray(A @ Wp).ravel()
         rhs_tau = rhs_g + float(c @ Wp) + rhs_tk / tau
 
-        delta_y, delta_tau = self._solve_bordered(d, u, v, omega, rhs_y, rhs_tau)
+        delta_y, delta_tau = self._solve_bordered(factors, rhs_y, rhs_tau)
 
         ATdy = np.asarray(A.T @ delta_y).ravel()
         delta_x = d * (ATdy - c * delta_tau + p_term)

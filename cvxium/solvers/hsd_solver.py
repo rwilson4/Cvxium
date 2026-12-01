@@ -38,10 +38,12 @@ Interior-Point Method for Conic Quadratic Optimization, Mathematical Programming
 from __future__ import annotations
 
 import time
+import warnings
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import numpy.typing as npt
+import scipy.linalg
 import scipy.sparse
 
 from ..exceptions import ConeBoundaryError
@@ -227,13 +229,12 @@ class HsdSolver(Solver):
         embedding.initial_iterate()
 
         # OptimizationSettings has no outer-iteration cap; use a generous
-        # hardcoded ceiling. Mehrotra adaptive sigma would tighten this
-        # further; the long-step driver here typically needs 30-50 iters.
+        # hardcoded ceiling. The Mehrotra predictor-corrector typically needs
+        # 10-20 iterations.
         max_iters = 100
         settings = (
             self.settings if self.settings is not None else OptimizationSettings()
         )
-        sigma = 0.1  # Fixed centering parameter (Mehrotra adaptation deferred).
 
         trace = settings.trace
         label = settings.observability.label
@@ -251,7 +252,6 @@ class HsdSolver(Solver):
         ) = self._run_iteration_loop(
             embedding=embedding,
             max_iters=max_iters,
-            sigma=sigma,
             outer_tol=settings.outer.tolerance,
             soft_tol=settings.outer.tolerance_soft,
             trace=trace,
@@ -277,7 +277,6 @@ class HsdSolver(Solver):
         self,
         embedding: _HsdEmbedding,
         max_iters: int,
-        sigma: float,
         outer_tol: float,
         soft_tol: float,
         trace: Trace,
@@ -309,8 +308,6 @@ class HsdSolver(Solver):
             The embedding, already at its initial iterate; advanced in place.
          max_iters : int
             Maximum number of Newton steps.
-         sigma : float
-            Centering parameter σ, fixed across iterations.
          outer_tol : float
             Hard tolerance on μ and the relative residuals.
          soft_tol : float
@@ -400,8 +397,6 @@ class HsdSolver(Solver):
             try:
                 self._take_newton_step(
                     embedding=embedding,
-                    sigma=sigma,
-                    mu=mu,
                     r_p=r_p,
                     r_d=r_d,
                     r_g=r_g,
@@ -540,31 +535,36 @@ class HsdSolver(Solver):
     @staticmethod
     def _take_newton_step(
         embedding: _HsdEmbedding,
-        sigma: float,
-        mu: float,
         r_p: npt.NDArray[np.float64],
         r_d: npt.NDArray[np.float64],
         r_g: float,
     ) -> None:
-        """Take one damped Newton step toward the central path.
+        """Take one Mehrotra predictor-corrector step.
 
-        Builds the centering right-hand sides for the target σμ
-        (``compute_centering_rhs`` without affine deltas), solves the embedded Newton
-        system with the current residuals as the linear right-hand sides
-        (``kkt_solve``), and advances the embedding by the step length from
-        ``compute_step_length``. The residuals pass through unchanged because their
-        signs make a full step zero them: for example, r_p = b τ - A x, and the step
-        solves
-           A Δx - b Δτ = r_p.
+        With μ the embedded complementarity gap (``complementarity_gap``):
+        1. Predictor: solve the Newton system with σ = 0 (pure affine scaling) and the
+           current residuals, and find the undamped step length α_aff to the cone
+           boundary and the gap μ_aff it would reach (``predicted_mu``).
+        2. Centering: σ = (μ_aff / μ)^3, clipped to [0, 1]. A predictor that can
+           travel far gets little centering, one blocked by the boundary much more.
+        3. Corrector: solve again at the same iterate, so with the same
+           factorization (the embeddings cache it per iterate), with target σ μ, the
+           second-order term of the affine step (``compute_centering_rhs`` with the
+           affine deltas), and the linear residuals scaled by 1 - σ, so the
+           infeasibility shrinks at the rate the gap does.
+        The iterate then advances by 0.99 of the corrector's step to the boundary.
+
+        The residuals pass through with their signs because a full step zeroes them:
+        for example r_p = b τ - A x, and the step solves A Δx - b Δτ = r_p.
+
+        Before issue #94 the loop took one step toward a fixed σ = 0.1 instead, and
+        on top of that doubled the complementarity right-hand side (see
+        ``compute_centering_rhs``).
 
         Parameters
         ----------
          embedding : _HsdEmbedding
             The embedding, advanced in place.
-         sigma : float
-            Centering parameter σ.
-         mu : float
-            Complementarity gap at the current iterate.
          r_p : npt.NDArray[np.float64]
             Primal residual, of length p.
          r_d : npt.NDArray[np.float64]
@@ -581,19 +581,32 @@ class HsdSolver(Solver):
             Propagated from ``kkt_solve`` when the reduced system is singular.
 
         """
-        rhs_xs_sym, rhs_tk_sym = embedding.compute_centering_rhs(sigma=sigma, mu=mu)
-        # The residuals are signed so that ``r = 0`` at feasibility
-        # (e.g. ``r_p = -A x + b tau = -(A x - b tau)``). The
-        # ``kkt_solve`` then expects ``A Delta_x - b Delta_tau = rhs_p``,
-        # which is the Newton step that drives the next iterate to
-        # ``A(x + Delta_x) - b(tau + Delta_tau) = 0``. Substituting:
-        # ``rhs_p = -(A x - b tau) = r_p``. Pass the residuals directly.
+        mu = embedding.complementarity_gap()
+        rhs_xs_aff, rhs_tk_aff = embedding.compute_centering_rhs(sigma=0.0, mu=mu)
+        dx_aff, _, dtau_aff, ds_aff, dkappa_aff = embedding.kkt_solve(
+            rhs_p=r_p, rhs_d=r_d, rhs_g=r_g, rhs_xs=rhs_xs_aff, rhs_tk=rhs_tk_aff
+        )
+        alpha_aff = embedding.compute_step_length(
+            dx_aff, ds_aff, dtau_aff, dkappa_aff, damping=1.0
+        )
+        mu_aff = embedding.predicted_mu(alpha_aff, dx_aff, ds_aff, dtau_aff, dkappa_aff)
+        sigma = min(1.0, max(0.0, mu_aff / mu)) ** 3 if mu > 0.0 else 0.0
+
+        rhs_xs, rhs_tk = embedding.compute_centering_rhs(
+            sigma=sigma,
+            mu=mu,
+            delta_x_aff=dx_aff,
+            delta_s_aff=ds_aff,
+            delta_tau_aff=dtau_aff,
+            delta_kappa_aff=dkappa_aff,
+        )
+        scale = 1.0 - sigma
         delta_x, delta_y, delta_tau, delta_s, delta_kappa = embedding.kkt_solve(
-            rhs_p=r_p,
-            rhs_d=r_d,
-            rhs_g=r_g,
-            rhs_xs=rhs_xs_sym,
-            rhs_tk=rhs_tk_sym,
+            rhs_p=scale * r_p,
+            rhs_d=scale * r_d,
+            rhs_g=scale * r_g,
+            rhs_xs=rhs_xs,
+            rhs_tk=rhs_tk,
         )
         alpha = embedding.compute_step_length(delta_x, delta_s, delta_tau, delta_kappa)
         embedding.advance_iterate(
@@ -948,6 +961,11 @@ class _HsdEmbedding:
         self._tau: float | None = None
         self._s: npt.NDArray[np.float64] | None = None
         self._kappa: float | None = None
+        # Incremented whenever the iterate moves; keys per-iterate caches such as
+        # the factored reduced system, which the Mehrotra predictor and corrector
+        # share.
+        self._version: int = 0
+        self._kkt_cache: tuple[Any, ...] | None = None
 
     def _store_equality_matrix(self, A: Any) -> Any:
         """Return the equality matrix in the form this embedding computes with.
@@ -990,6 +1008,7 @@ class _HsdEmbedding:
         self._y = np.zeros(self._num_eq, dtype=np.float64)
         self._tau = 1.0
         self._kappa = 1.0
+        self._version += 1
 
     def residuals(
         self,
@@ -1146,18 +1165,20 @@ class _HsdEmbedding:
 
         p = self._num_eq
         A = self._A
-        b = self._b
         c = self._c
 
-        # Precompute the per-cone NT factors once per kkt_solve. The
-        # apply_w_squared closure fires twice (lines below: ``Wp = ...``
-        # and ``delta_x = ...``) and accumulate_normal_equations fires
-        # once, so this caches the per-cone (scale, y) computation across
-        # those three call-sites.
-        nt_factors = [
-            cone.prepare_w_squared(x[sl], s[sl])
-            for cone, sl in zip(self._cones, self._cone_slices, strict=False)
-        ]
+        # The NT factors and the factored reduced system depend only on the
+        # iterate, so they are computed once per iterate and reused by every
+        # solve at it: the Mehrotra predictor and corrector share them.
+        cache = self._kkt_cache
+        if cache is None or cache[0] != self._version:
+            nt_factors = [
+                cone.prepare_w_squared(x[sl], s[sl])
+                for cone, sl in zip(self._cones, self._cone_slices, strict=False)
+            ]
+            cache = (self._version, nt_factors, *self._factor_reduced(nt_factors))
+            self._kkt_cache = cache
+        _, nt_factors, u, v, lu = cache
 
         def apply_w_squared(v: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
             """Multiply a vector by the block-diagonal W^2.
@@ -1183,6 +1204,64 @@ class _HsdEmbedding:
                 out[sl] = cone.apply_w_squared(nt, v[sl])
             return out
 
+        p_term = rhs_d + rhs_xs  # (n,)
+        Wp = apply_w_squared(p_term)
+        rhs_y = rhs_p - A @ Wp  # (p,)
+        rhs_tau = rhs_g + float(c @ Wp) + rhs_tk / tau
+
+        # Solve the factored (p+1) x (p+1) reduced system.
+        rhs_red = np.empty(p + 1, dtype=np.float64)
+        rhs_red[:p] = rhs_y
+        rhs_red[p] = rhs_tau
+        sol = np.asarray(scipy.linalg.lu_solve(lu, rhs_red), dtype=np.float64)
+        delta_y = sol[:p]
+        delta_tau = float(sol[p])
+
+        # Back-substitute.
+        delta_x = apply_w_squared(A.T @ delta_y - c * delta_tau + p_term)
+        delta_s = -A.T @ delta_y + c * delta_tau - rhs_d
+        delta_kappa = (rhs_tk - kappa * delta_tau) / tau
+
+        return delta_x, delta_y, delta_tau, delta_s, delta_kappa
+
+    def _factor_reduced(
+        self, nt_factors: list[Any]
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], Any]:
+        """Assemble and LU-factor the reduced system of ``kkt_solve`` at the iterate.
+
+        Builds
+           K = [ M     -u ]
+               [ v^T    ω ],
+        with M = A W^2 A^T, u = A W^2 c + b, v = b - A W^2 c and ω = c^T W^2 c + κ / τ,
+        from the cones' ``accumulate_normal_equations``, and factors it once.
+
+        Parameters
+        ----------
+         nt_factors : list[Any]
+            Each cone's ``prepare_w_squared`` factors at the iterate.
+
+        Returns
+        -------
+         u : npt.NDArray[np.float64]
+            The border column, of length p.
+         v : npt.NDArray[np.float64]
+            The border row, of length p.
+         lu : Any
+            The LU factorization of K (``scipy.linalg.lu_factor``).
+
+        Raises
+        ------
+         np.linalg.LinAlgError
+            When K is exactly singular.
+
+        """
+        tau = self._tau
+        kappa = self._kappa
+        assert tau is not None and kappa is not None
+        p = self._num_eq
+        A = self._A
+        b = self._b
+        c = self._c
         M = np.zeros((p, p), dtype=np.float64)
         AW2c = np.zeros(p, dtype=np.float64)
         cW2c = 0.0
@@ -1193,35 +1272,23 @@ class _HsdEmbedding:
             M += M_b
             AW2c += AW2c_b
             cW2c += cW2c_b
-
-        u = AW2c + b  # (p,)
-        v = b - AW2c  # (p,)
-        sigma = cW2c + kappa / tau
-
-        p_term = rhs_d + rhs_xs  # (n,)
-        Wp = apply_w_squared(p_term)
-        rhs_y = rhs_p - A @ Wp  # (p,)
-        rhs_tau = rhs_g + float(c @ Wp) + rhs_tk / tau
-
-        # Assemble and solve the (p+1) x (p+1) reduced system.
+        u = AW2c + b
+        v = b - AW2c
         K = np.zeros((p + 1, p + 1), dtype=np.float64)
         K[:p, :p] = M
         K[:p, p] = -u
         K[p, :p] = v
-        K[p, p] = sigma
-        rhs_red = np.empty(p + 1, dtype=np.float64)
-        rhs_red[:p] = rhs_y
-        rhs_red[p] = rhs_tau
-        sol = np.asarray(np.linalg.solve(K, rhs_red), dtype=np.float64)
-        delta_y = sol[:p]
-        delta_tau = float(sol[p])
-
-        # Back-substitute.
-        delta_x = apply_w_squared(A.T @ delta_y - c * delta_tau + p_term)
-        delta_s = -A.T @ delta_y + c * delta_tau - rhs_d
-        delta_kappa = (rhs_tk - kappa * delta_tau) / tau
-
-        return delta_x, delta_y, delta_tau, delta_s, delta_kappa
+        K[p, p] = cW2c + kappa / tau
+        if not np.all(np.isfinite(K)):
+            raise np.linalg.LinAlgError("HSD reduced system is not finite.")
+        with warnings.catch_warnings():
+            # An exactly singular K is reported below as LinAlgError, which the
+            # iteration loop handles; SciPy's own warning would only duplicate it.
+            warnings.simplefilter("ignore", scipy.linalg.LinAlgWarning)
+            lu, piv = scipy.linalg.lu_factor(K, check_finite=False)
+        if np.any(np.diag(lu) == 0.0):
+            raise np.linalg.LinAlgError("HSD reduced system is singular.")
+        return u, v, (lu, piv)
 
     def complementarity_gap(self) -> float:
         """Compute the normalized complementarity gap μ at the current iterate.
@@ -1276,15 +1343,16 @@ class _HsdEmbedding:
         which equals W s_b = W^{-1} x_b since W^2 s_b = x_b, it forms the target
            t = σ μ e - v ∘ v
         and returns
-           rhs_xs = 2 W^{-1} L(v)^{-1} t,
+           rhs_xs = W^{-1} L(v)^{-1} t,
         where e is the block's ``interior_point`` and L(v) its arrow operator, inverted
         by ``solve_jordan_arrow``. For the homogenizing pair it returns
            rhs_tk = σ μ - τ κ.
 
-        Without affine deltas, these are the pure centering right-hand sides that the
-        ``HsdSolver`` loop uses. With all four affine deltas, it adds second-order
-        corrector terms in the style of Mehrotra: t gains -Δv_aff ∘ Δv_aff, where
-           Δv_aff = (W^{-1} Δx_aff + W Δs_aff) / 2,
+        Without affine deltas (and σ = 0) these are the right-hand sides of the
+        Mehrotra predictor. With all four affine deltas they are the corrector's: t
+        gains the second-order term of the scaled complementarity along the affine
+        step,
+           -(W^{-1} Δx_aff) ∘ (W Δs_aff),
         and rhs_tk gains -Δτ_aff Δκ_aff. The four must be given together, since a
         partial set would silently drop terms.
 
@@ -1322,14 +1390,14 @@ class _HsdEmbedding:
 
         Notes
         -----
-        The factor 2 doubles the complementarity right-hand side relative to Newton's
-        method. For an orthant block, where W = diag(sqrt(x / s)) and v = sqrt(x s),
-        equation (IV) with this right-hand side reads
-           s ∘ Δx + x ∘ Δs = 2 (σ μ e - x ∘ s),
-        whereas the Newton linearization of x ∘ s = σ μ e has the undoubled right-hand
-        side
-           σ μ e - x ∘ s,
-        as the homogenizing equation (V) has for τ κ.
+        This is Newton's linearization of the scaled complementarity
+        (W^{-1} x) ∘ (W s) = σ μ e: since W^{-1} x = W s = v,
+           v ∘ (W^{-1} Δx + W Δs) = σ μ e - v ∘ v,
+        and multiplying L(v)^{-1} through by W^{-1} gives equation (IV). On an
+        orthant block it reads s ∘ Δx + x ∘ Δs = σ μ e - x ∘ s, like equation (V)
+        for τ κ. Releases before issue #94 doubled this right-hand side, which aimed
+        each product x_i s_i at 2 σ μ - x_i s_i rather than σ μ, and took about a
+        quarter more iterations.
 
         """
         if self._x is None:
@@ -1380,13 +1448,14 @@ class _HsdEmbedding:
             target = sigma * mu * e_b - v_jordan_v
             if use_mehrotra:
                 assert delta_x_aff is not None and delta_s_aff is not None
-                dv_aff = 0.5 * (
-                    scaling.apply_W_inv(delta_x_aff[sl])
-                    + scaling.apply_W(delta_s_aff[sl])
+                # The second-order term of (W^{-1} x) ∘ (W s) along the affine
+                # step: (W^{-1} Δx_aff) ∘ (W Δs_aff), Δx_aff ∘ Δs_aff on an orthant.
+                target = target - cone.jordan_product(
+                    scaling.apply_W_inv(delta_x_aff[sl]),
+                    scaling.apply_W(delta_s_aff[sl]),
                 )
-                target = target - cone.jordan_product(dv_aff, dv_aff)
             inner = cone.solve_jordan_arrow(v_b, target)
-            rhs_xs[sl] = 2.0 * scaling.apply_W_inv(inner)
+            rhs_xs[sl] = scaling.apply_W_inv(inner)
         rhs_tk = sigma * mu - tau * kappa
         if use_mehrotra:
             assert delta_tau_aff is not None and delta_kappa_aff is not None
@@ -1406,8 +1475,7 @@ class _HsdEmbedding:
         Evaluates the formula of ``complementarity_gap`` at
            (x + α Δx, s + α Δs, τ + α Δτ, κ + α Δκ).
         It supports Mehrotra's adaptive centering rule σ = (μ_aff / μ)^3, with μ_aff the
-        gap after the affine step; the ``HsdSolver`` loop uses a fixed σ and does not
-        call it.
+        gap after the affine step (``HsdSolver._take_newton_step``).
 
         Parameters
         ----------
@@ -1458,12 +1526,15 @@ class _HsdEmbedding:
         delta_s: npt.NDArray[np.float64],
         delta_tau: float,
         delta_kappa: float,
+        damping: float = 0.99,
     ) -> float:
         """Find a step length that keeps the iterate strictly inside the cones.
 
         Takes the largest α ≤ 1 that keeps every x and s block in its closed cone
         (``Cone.step_to_boundary``) and keeps τ + α Δτ ≥ 0 and κ + α Δκ ≥ 0, then scales
-        it by 0.99 so that the next iterate stays strictly interior.
+        it by ``damping`` so that the next iterate stays strictly interior. The
+        Mehrotra predictor asks for the undamped length (``damping=1``) to predict
+        the gap.
 
         Parameters
         ----------
@@ -1475,11 +1546,13 @@ class _HsdEmbedding:
             Step Δτ.
          delta_kappa : float
             Step Δκ.
+         damping : float
+            Fraction of the boundary step to take.
 
         Returns
         -------
          alpha : float
-            The damped step length, in [0, 0.99].
+            The damped step length, in [0, damping].
 
         Raises
         ------
@@ -1507,7 +1580,7 @@ class _HsdEmbedding:
             alpha = min(alpha, -tau / delta_tau)
         if delta_kappa < 0.0:
             alpha = min(alpha, -kappa / delta_kappa)
-        return 0.99 * alpha
+        return damping * alpha
 
     def detect_infeasibility(
         self,
@@ -1667,3 +1740,4 @@ class _HsdEmbedding:
         self._tau += alpha * delta_tau
         self._s += alpha * delta_s
         self._kappa += alpha * delta_kappa
+        self._version += 1
