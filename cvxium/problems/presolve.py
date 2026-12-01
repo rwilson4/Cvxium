@@ -13,8 +13,8 @@ This module handles both halves of the problem (issue #63):
   ``Problem.solve`` does this by default.
 - ``find_implicit_equalities`` diagnoses the general case, an equality implied by a
   combination of rows, over the problem's affine layers: with one ``HsdSolver`` solve,
-  which also certifies each tight row, or, for problems too large for its dense normal
-  equations, with a sequence of HiGHS linear programs.
+  which also certifies each tight row, or, for problems with too many variables, with
+  a sequence of HiGHS linear programs.
 
 """
 
@@ -56,12 +56,20 @@ _HSD_CHECK_RTOL: float = 1e-5
 """Relative tolerance of the checks ``_tight_by_hsd`` makes on HSD's answer: ten times
 ``HsdSolver``'s default convergence tolerance."""
 
-HSD_MAX_WORK: float = 1e10
-"""Largest estimated cost p^2 n of the dense HSD normal equations for which
-``find_implicit_equalities(method="auto")`` uses ``HsdSolver`` (about 3 s); larger
-problems go to HiGHS, whose sparse simplex scales to them. Here p is the number of
-inequality and equality rows and n = 2 M + m the standard-form dimension. A sparse
-HSD kernel (issue #90) would lift this limit."""
+HSD_MAX_ORDER: int = 10000
+"""Largest order of the matrix HSD factors per iteration for which
+``find_implicit_equalities(method="auto")`` uses ``HsdSolver``. On the sparse standard
+form the inequality rows fold into a diagonal and the split halves of each variable
+merge (``sparse_hsd``), so the factored matrix has order M plus the equality rows,
+which have no slack. Measured on random sparse problems with signed entries, whose
+factored matrix fills in completely: M = 2000 with 10,000 rows takes 5 s, where HiGHS
+does not finish its first linear program in 300 s, and M = 5000 with 27,000 rows takes
+19 s. (On nonnegative random data HiGHS's presolve removes every row through forcing
+columns and finishes in 0.5 s, so data with sign structure can favor it.) On
+RadOptLIB's rt-qp-0062 (8,665 variables, 27,313 rows, 1.3 million nonzeros plus
+bounds) HSD finds and certifies the opposed pair in 264 s, 28 steps each dominated
+by an 11 s dense Cholesky of order 8,665, and HiGHS finds it in 368 s. The dense
+factorization's cubic cost makes HiGHS the better default past this order."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -481,7 +489,7 @@ class _HsdSplit:
 def _tight_by_hsd(
     G: scipy.sparse.csr_matrix,
     h: npt.NDArray[np.float64],
-    A: npt.NDArray[np.float64] | None,
+    A: scipy.sparse.csr_matrix | None,
     b: npt.NDArray[np.float64] | None,
 ) -> _HsdSplit | None:
     """Split the rows of G w ≤ h, A w = b with one homogeneous self-dual solve.
@@ -512,8 +520,8 @@ def _tight_by_hsd(
         Inequality matrix, of shape (m, M), rows scaled to unit max-norm.
      h : npt.NDArray[np.float64]
         Inequality right-hand side, scaled with G.
-     A : npt.NDArray[np.float64] | None
-        Dense equality matrix, or ``None``.
+     A : scipy.sparse.csr_matrix | None
+        Equality matrix, or ``None``.
      b : npt.NDArray[np.float64] | None
         Equality right-hand side, or ``None``.
 
@@ -532,13 +540,19 @@ def _tight_by_hsd(
     from .problem import Problem
 
     m, M = G.shape
-    Gd = G.toarray()
-    blocks = [np.hstack([Gd, -Gd, np.eye(m)])]
+    blocks = [scipy.sparse.hstack([G, -G, scipy.sparse.identity(m)], format="csr")]
     rhs = [h]
     if A is not None and b is not None:
-        blocks.append(np.hstack([A, -A, np.zeros((A.shape[0], m))]))
+        blocks.append(
+            scipy.sparse.hstack(
+                [A, -A, scipy.sparse.csr_matrix((A.shape[0], m))], format="csr"
+            )
+        )
         rhs.append(b)
-    A_std = np.vstack(blocks)
+    # A sparse standard form, so ``HsdSolver`` takes its sparse nonnegative-orthant
+    # embedding (issue #90): the split halves u, v merge into one column, the
+    # slacks fold into a diagonal, and the normal equations are factored at order M.
+    A_std = scipy.sparse.vstack(blocks, format="csr")
     n = int(A_std.shape[1])
     standard = Problem.minimize(LinearObjective(c=np.zeros(n))).subject_to(
         eq=EqualityConstraintLayer(A_std, np.concatenate(rhs))
@@ -556,7 +570,7 @@ def _tight_by_hsd(
         return None
     x = np.asarray(result.solution, dtype=np.float64)
     b_std = np.concatenate(rhs)
-    primal_residual = float(np.linalg.norm(A_std @ x - b_std))
+    primal_residual = float(np.linalg.norm(np.asarray(A_std @ x).ravel() - b_std))
     if primal_residual > _HSD_CHECK_RTOL * (1.0 + float(np.linalg.norm(b_std))):
         logger.info(
             "find_implicit_equalities: HSD's recovered point misses the constraints "
@@ -576,8 +590,10 @@ def _tight_by_hsd(
         value = float(h @ y)
         if A is not None and b is not None:
             # The least-squares ν, independent of HSD's sign convention.
-            nu = np.asarray(np.linalg.lstsq(A.T, -GTy, rcond=None)[0], dtype=np.float64)
-            stationarity = GTy + A.T @ nu
+            nu = np.asarray(
+                np.linalg.lstsq(A.T.toarray(), -GTy, rcond=None)[0], dtype=np.float64
+            )
+            stationarity = GTy + np.asarray(A.T @ nu).ravel()
             value += float(b @ nu)
         h_scale = 1.0 + float(np.max(np.abs(h)))
         if (
@@ -682,14 +698,15 @@ def find_implicit_equalities(
       since they need the strict interior that is missing, but the homogeneous
       self-dual embedding starts anywhere and converges to the strictly complementary
       partition, which separates the tight constraints from the rest in one solve and
-      returns multipliers that certify each tight constraint (``multipliers``). Its
-      normal equations are dense, of order p = m + (equality rows), so it costs
-      O(p^2 n) per iteration with n = 2 M + m.
+      returns multipliers that certify each tight constraint (``multipliers``). The
+      standard form is sparse, and ``HsdSolver``'s sparse embedding factors a matrix
+      of order M plus the equality rows per iteration.
     - ``"highs"``: a sequence of linear programs by HiGHS's sparse simplex
       (``scipy.optimize.linprog``; see ``_tight_by_highs``), usually one or two. It
       scales to large sparse problems but gives no certificate.
-    ``"auto"`` (the default) uses HSD when p^2 n ≤ ``HSD_MAX_WORK`` (about 3 s) and
-    HiGHS otherwise; HSD falls back to HiGHS when it does not converge.
+    ``"auto"`` (the default) uses HSD when that order is at most ``HSD_MAX_ORDER``
+    and HiGHS otherwise; HSD falls back to HiGHS when it does not converge or its
+    answer fails a check.
 
     Only the affine layers enter: ``LinearInequalityConstraintLayer`` and its
     subclasses, ``BoundsConstraintLayer`` and ``ImbalanceConstraintLayer``. Any other
@@ -753,21 +770,11 @@ def find_implicit_equalities(
     p = m + (0 if eq is None else eq.num_eq_constraints)
     b_eq = None if eq is None else np.asarray(eq.b, dtype=np.float64)
 
-    use_hsd = method == "hsd" or (
-        method == "auto" and float(p) ** 2 * (2 * M + m) <= HSD_MAX_WORK
-    )
+    use_hsd = method == "hsd" or (method == "auto" and M + (p - m) <= HSD_MAX_ORDER)
+    A_sparse_eq = None if eq is None else scipy.sparse.csr_matrix(eq.A)
     split = None
     if use_hsd:
-        A_dense = (
-            None
-            if eq is None
-            else (
-                eq.A.toarray()
-                if scipy.sparse.issparse(eq.A)
-                else np.asarray(eq.A, dtype=np.float64)
-            )
-        )
-        split = _tight_by_hsd(G_all, h_all, A_dense, b_eq)
+        split = _tight_by_hsd(G_all, h_all, A_sparse_eq, b_eq)
     y_all: npt.NDArray[np.float64] | None = None
     nu: npt.NDArray[np.float64] | None = None
     if split is not None:
@@ -775,8 +782,7 @@ def find_implicit_equalities(
         used = "hsd"
         y_all = split.y / norms  # Row i of G_all is G_raw[i] / norms[i].
     else:
-        A_sparse = None if eq is None else scipy.sparse.csr_matrix(eq.A)
-        feasible, candidate = _tight_by_highs(G_all, h_all, A_sparse, b_eq, tol)
+        feasible, candidate = _tight_by_highs(G_all, h_all, A_sparse_eq, b_eq, tol)
         used = "highs"
     if not feasible:
         return ImplicitEqualityDiagnosis(

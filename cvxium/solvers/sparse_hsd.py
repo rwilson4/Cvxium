@@ -1,0 +1,673 @@
+"""Sparse homogeneous self-dual embedding for linear programs over the nonnegative orthant.
+
+``_HsdEmbedding`` forms its normal equations M = A W^2 A^T densely, at O(p^2 n) to
+assemble and O(p^3) to factor, so ``HsdSolver`` was limited to small programs (issue
+#90). For a program whose cones are all ``Nonneg``, W^2 = diag(x / s) is diagonal, and
+this module keeps A sparse and factors the normal equations in whichever space is
+cheaper for A's structure:
+- Columns equal up to a nonzero scale (the halves u, v of a free variable written
+  w = u - v, or duplicated columns) contribute one rank-one term a a^T between them,
+  so they are merged, with their weights combined.
+- Columns with a single nonzero (slacks) contribute a diagonal Δ to M.
+- Rows whose slack weight Δ_i is not small against their coupling (R D R^T)_ii are
+  eliminated through Δ_i, as in the Woodbury identity; the other rows (tight
+  constraints, whose Δ_i goes to zero, and rows without a slack) stay explicit. What
+  is factored is S_L = D^{-1} + R_L^T Δ_L^{-1} R_L, of order r, and the small dense
+  Schur complement C = Δ_T + R_T S_L^{-1} R_T^T of the tight rows. Plain Woodbury
+  (no tight rows) divides by Δ_i on every row and loses all accuracy once the
+  tight rows' Δ_i reach about 1e-15 of the largest; keeping them explicit avoids
+  that division. When few rows can be eliminated, M = Δ + R D R^T is factored
+  directly in the row space.
+The reduced matrix is factored by dense Cholesky when it is small or dense, and by
+SuperLU otherwise. Each Newton step's bordered system is refined against the true M,
+applied as A (d ∘ (A^T z)), so the Woodbury identity and any regularization cost no
+accuracy.
+
+The augmented (quasi-definite) system [-W^{-2}, A^T; A, 0] was measured and rejected:
+on a 27,000 × 5,000 standard-form feasibility problem one LDL^T factorization took 280
+seconds (QDLDL) against 0.5 seconds for the column-space normal equations, since a
+generic fill-reducing ordering does not find the elimination the structure offers.
+
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import numpy.typing as npt
+import scipy.linalg
+import scipy.sparse
+import scipy.sparse.linalg
+
+from ..problems.cone import Nonneg
+from .hsd_solver import _HsdEmbedding
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from ..problems.cone import Cone
+    from ..problems.problem import Problem
+
+
+DENSE_FACTOR_MAX: int = 4000
+"""Order up to which the reduced normal-equations matrix is factored densely."""
+
+DENSE_FACTOR_DENSITY: float = 0.1
+"""Fill fraction above which a larger reduced matrix is still factored densely."""
+
+LOOSE_RATIO: float = 1e-6
+"""A row is eliminated through its slack when Δ_i ≥ LOOSE_RATIO (R W R^T)_ii; the
+pivot Δ_i then amplifies rounding by at most 1 / LOOSE_RATIO. Rows below the ratio
+(tight constraints, whose slack weight Δ_i = x_i / s_i goes to zero) stay explicit."""
+
+REFINEMENT_STEPS: int = 4
+"""Most iterative-refinement steps per normal-equations solve."""
+
+REFINEMENT_RTOL: float = 1e-14
+"""Relative residual at which iterative refinement stops."""
+
+_REGULARIZATION_SHIFTS: tuple[float, ...] = (0.0, 1e-12, 1e-9, 1e-6)
+"""Diagonal shifts, relative to the largest diagonal entry, tried in turn when a
+factorization fails; refinement against the unshifted M removes their bias."""
+
+
+@dataclass(frozen=True, eq=False)
+class _ColumnStructure:
+    """The structure of A that the normal equations exploit, found once per program.
+
+    Fields
+    ------
+     group : npt.NDArray[np.intp]
+        For each column of A, the index of its merged column, or -1 for an empty
+        column.
+     scale2 : npt.NDArray[np.float64]
+        For each column j, α_j^2 where a_j = α_j u_{group[j]}, so its weight d_j
+        enters the merged column's weight as α_j^2 d_j.
+     num_merged : int
+        Number q of merged columns.
+     singleton : npt.NDArray[np.intp]
+        Merged columns with one nonzero.
+     singleton_row : npt.NDArray[np.intp]
+        The row of each singleton column's nonzero.
+     singleton_value2 : npt.NDArray[np.float64]
+        The square of each singleton column's nonzero.
+     rest : npt.NDArray[np.intp]
+        The other merged columns.
+     R : scipy.sparse.csc_matrix
+        The rest columns, of shape (p, r).
+
+    """
+
+    group: npt.NDArray[np.intp]
+    scale2: npt.NDArray[np.float64]
+    num_merged: int
+    singleton: npt.NDArray[np.intp]
+    singleton_row: npt.NDArray[np.intp]
+    singleton_value2: npt.NDArray[np.float64]
+    rest: npt.NDArray[np.intp]
+    R: scipy.sparse.csc_matrix
+
+    @staticmethod
+    def from_matrix(A: scipy.sparse.csr_matrix) -> _ColumnStructure:
+        """Analyze A: merge parallel columns and find the slack columns.
+
+        Parameters
+        ----------
+         A : scipy.sparse.csr_matrix
+            The equality matrix, of shape (p, n).
+
+        Returns
+        -------
+         structure : _ColumnStructure
+            The analysis.
+
+        """
+        p, n = A.shape
+        A_csc = scipy.sparse.csc_matrix(A, dtype=np.float64, copy=True)
+        A_csc.eliminate_zeros()
+        A_csc.sort_indices()
+        indptr, indices, data = A_csc.indptr, A_csc.indices, A_csc.data
+        group = np.full(n, -1, dtype=np.intp)
+        scale2 = np.zeros(n, dtype=np.float64)
+        representatives: list[int] = []
+        leads: dict[int, float] = {}
+        # Columns are keyed by a digest of their pattern and values scaled by the
+        # first nonzero; a column joins a group only after an exact comparison with
+        # the group's first column, so a digest collision cannot merge different
+        # columns.
+        keys: dict[tuple[bytes, int], int] = {}
+        for j in range(n):
+            start, end = int(indptr[j]), int(indptr[j + 1])
+            if start == end:
+                continue  # An empty column contributes nothing to A W^2 A^T.
+            rows = indices[start:end]
+            lead = float(data[start])
+            scaled = data[start:end] / lead
+            digest = hashlib.blake2b(rows.tobytes(), digest_size=16)
+            digest.update(scaled.tobytes())
+            key = (digest.digest(), 0)
+            while key in keys:
+                first = representatives[keys[key]]
+                f0, f1 = int(indptr[first]), int(indptr[first + 1])
+                if np.array_equal(indices[f0:f1], rows) and np.array_equal(
+                    data[f0:f1] / leads[first], scaled
+                ):
+                    break
+                key = (key[0], key[1] + 1)
+            if key not in keys:
+                keys[key] = len(representatives)
+                representatives.append(j)
+                leads[j] = lead
+            g = keys[key]
+            group[j] = g
+            scale2[j] = (lead / leads[representatives[g]]) ** 2
+        reps = np.asarray(representatives, dtype=np.intp)
+        U = A_csc[:, reps]
+        counts = np.diff(U.indptr)
+        singleton = np.flatnonzero(counts == 1).astype(np.intp)
+        rest = np.flatnonzero(counts > 1).astype(np.intp)
+        singleton_row = U.indices[U.indptr[singleton]].astype(np.intp)
+        singleton_value2 = U.data[U.indptr[singleton]] ** 2
+        return _ColumnStructure(
+            group=group,
+            scale2=scale2,
+            num_merged=int(reps.size),
+            singleton=singleton,
+            singleton_row=singleton_row,
+            singleton_value2=singleton_value2,
+            rest=rest,
+            R=scipy.sparse.csc_matrix(U[:, rest]),
+        )
+
+
+def _factor_spd(
+    matrix: scipy.sparse.spmatrix,
+) -> Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]:
+    """Factor a symmetric positive definite matrix and return its solve.
+
+    Factors densely by Cholesky when the matrix has order at most
+    ``DENSE_FACTOR_MAX`` or fill above ``DENSE_FACTOR_DENSITY``, and by SuperLU
+    (symmetric mode, minimum-degree ordering on A + A^T, diagonal pivots) otherwise.
+    When a factorization fails, as it does when the matrix is singular to working
+    precision (a rank-deficient A), it is retried with the diagonal shifts in
+    ``_REGULARIZATION_SHIFTS``; the caller's refinement against the unshifted matrix
+    removes the shift's bias.
+
+    Parameters
+    ----------
+     matrix : scipy.sparse.spmatrix
+        The matrix, of order k.
+
+    Returns
+    -------
+     solve : Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]
+        Applies the (possibly shifted) inverse to a vector or a (k, j) block.
+
+    Raises
+    ------
+     np.linalg.LinAlgError
+        When every shift fails.
+
+    """
+    k = int(matrix.shape[0])
+    diag = matrix.diagonal()
+    scale = max(1.0, float(np.max(np.abs(diag)))) if k else 1.0
+    dense = k <= DENSE_FACTOR_MAX or matrix.nnz > DENSE_FACTOR_DENSITY * k * k
+    dense_matrix = matrix.toarray() if dense else None
+    for shift in _REGULARIZATION_SHIFTS:
+        try:
+            if dense_matrix is not None:
+                shifted = dense_matrix + shift * scale * np.eye(k)
+                factor = scipy.linalg.cho_factor(shifted, lower=True)
+
+                def dense_solve(
+                    rhs: npt.NDArray[np.float64],
+                    factor: tuple[npt.NDArray[np.float64], bool] = factor,
+                ) -> npt.NDArray[np.float64]:
+                    return np.asarray(
+                        scipy.linalg.cho_solve(factor, rhs), dtype=np.float64
+                    )
+
+                return dense_solve
+            shifted_sparse = scipy.sparse.csc_matrix(
+                matrix + shift * scale * scipy.sparse.identity(k)
+            )
+            lu = scipy.sparse.linalg.splu(
+                shifted_sparse,
+                permc_spec="MMD_AT_PLUS_A",
+                diag_pivot_thresh=0.0,
+                options={"SymmetricMode": True},
+            )
+
+            def sparse_solve(
+                rhs: npt.NDArray[np.float64],
+                lu: Any = lu,
+            ) -> npt.NDArray[np.float64]:
+                return np.asarray(lu.solve(rhs), dtype=np.float64)
+
+            return sparse_solve
+        except (np.linalg.LinAlgError, RuntimeError):
+            continue
+    raise np.linalg.LinAlgError(
+        f"Normal equations of order {k} could not be factored, even with a diagonal "
+        f"shift of {_REGULARIZATION_SHIFTS[-1]:g} times their largest entry."
+    )
+
+
+class _NormalEquations:
+    """The factored normal equations M = A diag(d) A^T at one iterate.
+
+    Parameters
+    ----------
+     structure : _ColumnStructure
+        The analysis of A.
+     A : scipy.sparse.csr_matrix
+        The equality matrix, of shape (p, n).
+     d : npt.NDArray[np.float64]
+        The diagonal of W^2, of length n, all positive.
+
+    Raises
+    ------
+     np.linalg.LinAlgError
+        Propagated from ``_factor_spd``.
+
+    """
+
+    def __init__(
+        self,
+        structure: _ColumnStructure,
+        A: scipy.sparse.csr_matrix,
+        d: npt.NDArray[np.float64],
+    ) -> None:
+        self._A = A
+        self._d = d
+        p = int(A.shape[0])
+        valid = structure.group >= 0
+        # ``np.bincount`` returns int64 for empty input, so cast both sums.
+        w = np.bincount(
+            structure.group[valid],
+            weights=(structure.scale2 * d)[valid],
+            minlength=structure.num_merged,
+        ).astype(np.float64, copy=False)
+        delta = np.bincount(
+            structure.singleton_row,
+            weights=w[structure.singleton] * structure.singleton_value2,
+            minlength=p,
+        ).astype(np.float64, copy=False)
+        w_rest = w[structure.rest]
+        R = structure.R
+        self._approx: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]
+        # (R W R^T)_ii: how strongly each row couples through the merged columns.
+        coupling = np.asarray(R.multiply(R) @ w_rest).ravel()
+        loose = (delta > 0.0) & (delta >= LOOSE_RATIO * coupling)
+        L = np.flatnonzero(loose)
+        T = np.flatnonzero(~loose)
+        self.num_tight = int(T.size)
+        if L.size == 0 or T.size > min(p // 2, DENSE_FACTOR_MAX):
+            # Row space: few rows can be eliminated through their slacks.
+            M = scipy.sparse.diags(delta) + R @ (scipy.sparse.diags(w_rest) @ R.T)
+            self._approx = _factor_spd(scipy.sparse.csc_matrix(M))
+            self.space = "row"
+            return
+        self.space = "split"
+        R_csr = scipy.sparse.csr_matrix(R)
+        R_L = R_csr[L]
+        R_T = R_csr[T]
+        delta_L_inv = 1.0 / delta[L]
+        delta_T = delta[T]
+        r = int(R.shape[1])
+        if r == 0:
+            # No coupling columns: M is diagonal on L, and on T it is Δ_T alone.
+            solve_C = _factor_spd(scipy.sparse.diags(delta_T))
+
+            def diagonal(rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+                z = np.empty_like(rhs)
+                z[L] = _scale_rows(delta_L_inv, rhs[L])
+                if T.size:
+                    z[T] = solve_C(rhs[T])
+                return z
+
+            self._approx = diagonal
+            return
+        S_L = scipy.sparse.diags(1.0 / w_rest) + R_L.T @ (
+            scipy.sparse.diags(delta_L_inv) @ R_L
+        )
+        solve_S = _factor_spd(scipy.sparse.csc_matrix(S_L))
+        has_tight = T.size > 0
+        if has_tight:
+            X = solve_S(np.asarray(R_T.T.toarray()))  # S_L^{-1} R_T^T, (r, |T|)
+            C = np.diag(delta_T) + np.asarray(R_T @ X)
+            solve_C = _factor_spd(scipy.sparse.csc_matrix(0.5 * (C + C.T)))
+
+        def split(rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+            # With t = W R^T z, M z = rhs reads Δ z + R t = rhs, R^T z = W^{-1} t.
+            # Eliminating the loose rows, z_L = Δ_L^{-1} (rhs_L - R_L t), leaves
+            #   Δ_T z_T + R_T t = rhs_T,   S_L t = R_T^T z_T + R_L^T Δ_L^{-1} rhs_L,
+            # and eliminating t, C z_T = rhs_T - R_T S_L^{-1} R_L^T Δ_L^{-1} rhs_L.
+            g = np.asarray(R_L.T @ _scale_rows(delta_L_inv, rhs[L]))
+            h0 = solve_S(g)
+            z = np.empty_like(rhs)
+            if has_tight:
+                z_T = solve_C(rhs[T] - np.asarray(R_T @ h0))
+                t = h0 + solve_S(np.asarray(R_T.T @ z_T))
+                z[T] = z_T
+            else:
+                t = h0
+            z[L] = _scale_rows(delta_L_inv, rhs[L] - np.asarray(R_L @ t))
+            return z
+
+        self._approx = split
+
+    def approx_solve(self, rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Apply the factored inverse, without refinement.
+
+        Callers refine at the level of the whole system they solve: refining each
+        solve with M separately would correct each column differently along M's
+        near-null directions, which the bordered HSD system needs to see
+        consistently (see ``_SparseNonnegHsdEmbedding.kkt_solve``).
+
+        Parameters
+        ----------
+         rhs : npt.NDArray[np.float64]
+            Right-hand side, a vector of length p or a (p, j) block.
+
+        Returns
+        -------
+         z : npt.NDArray[np.float64]
+            The approximate solution, shaped like ``rhs``.
+
+        """
+        return self._approx(rhs)
+
+    def apply(self, z: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Apply the true M = A diag(d) A^T to a vector or block.
+
+        Parameters
+        ----------
+         z : npt.NDArray[np.float64]
+            Vector of length p, or a (p, j) block.
+
+        Returns
+        -------
+         Mz : npt.NDArray[np.float64]
+            The product.
+
+        """
+        return np.asarray(self._A @ _scale_rows(self._d, np.asarray(self._A.T @ z)))
+
+
+def _scale_rows(
+    scale: npt.NDArray[np.float64], block: npt.NDArray[np.float64]
+) -> npt.NDArray[np.float64]:
+    """Multiply the rows of a vector or block by ``scale``.
+
+    Parameters
+    ----------
+     scale : npt.NDArray[np.float64]
+        Row scales, of length k.
+     block : npt.NDArray[np.float64]
+        Vector of length k or (k, j) block.
+
+    Returns
+    -------
+     scaled : npt.NDArray[np.float64]
+        ``diag(scale) block``.
+
+    """
+    return scale * block if block.ndim == 1 else scale[:, None] * block
+
+
+class _SparseNonnegHsdEmbedding(_HsdEmbedding):
+    """HSD embedding of a nonnegative-orthant LP that keeps A sparse.
+
+    Inherits the embedding, residuals, step length and certificates from
+    ``_HsdEmbedding`` (which use A only through products, so they work on a sparse
+    A), and overrides how A is stored and how the Newton system is solved: the
+    normal equations are factored by eliminating the loose rows through their slacks
+    (``_NormalEquations``), and each Newton step is refined against the true
+    A W^2 A^T.
+    ``HsdSolver`` chooses this class when every cone is ``Nonneg`` and the equality
+    matrix is scipy sparse.
+
+    Parameters
+    ----------
+     problem : Problem
+        The program, with a ``LinearObjective``.
+     cones : list[Cone]
+        The cone blocks; every one must be ``Nonneg``, or the constructor raises
+        ``ValueError``.
+
+    """
+
+    def __init__(self, problem: Problem, cones: list[Cone]) -> None:
+        if not all(isinstance(cone, Nonneg) for cone in cones):
+            raise ValueError(
+                "_SparseNonnegHsdEmbedding requires every cone to be Nonneg; got "
+                + ", ".join(type(cone).__name__ for cone in cones)
+                + "."
+            )
+        super().__init__(problem=problem, cones=cones)
+        if not scipy.sparse.issparse(self._A):
+            self._A = scipy.sparse.csr_matrix(self._A, dtype=np.float64)
+        self._structure: _ColumnStructure = _ColumnStructure.from_matrix(self._A)
+
+    def _store_equality_matrix(self, A: Any) -> Any:
+        """Keep the equality matrix sparse, in CSR.
+
+        Parameters
+        ----------
+         A : Any
+            The equality matrix, dense or scipy sparse.
+
+        Returns
+        -------
+         A : scipy.sparse.csr_matrix
+            A as float64 CSR.
+
+        """
+        return scipy.sparse.csr_matrix(A, dtype=np.float64)
+
+    def _solve_bordered(
+        self,
+        d: npt.NDArray[np.float64],
+        u: npt.NDArray[np.float64],
+        v: npt.NDArray[np.float64],
+        omega: float,
+        rhs_y: npt.NDArray[np.float64],
+        rhs_tau: float,
+    ) -> tuple[npt.NDArray[np.float64], float]:
+        """Solve the bordered system for (Δy, Δτ), refined against the true M.
+
+        Solves
+           [ M     -u ] [ Δy ]   [ rhs_y   ]
+           [ v^T    ω ] [ Δτ ] = [ rhs_tau ]
+        with the factored M: z_2 = M^{-1} u once, then for each right-hand side
+        z_1 = M^{-1} rhs_y and
+           Δτ = (rhs_tau - v^T z_1) / (ω + v^T z_2),   Δy = z_1 + Δτ z_2.
+        Near convergence M is nearly singular along directions the border controls
+        (on a problem without a strict interior, along the Farkas certificate of its
+        implicit equalities), and z_1 and z_2 are large there but cancel in Δy as
+        long as both come from the same inverse. Refinement therefore acts on the
+        whole bordered system: the residual is formed with the true M and corrected
+        by the same procedure, up to ``REFINEMENT_STEPS`` times, keeping the best
+        solution seen.
+
+        Parameters
+        ----------
+         d : npt.NDArray[np.float64]
+            The diagonal of W^2.
+         u : npt.NDArray[np.float64]
+            The border column A W^2 c + b.
+         v : npt.NDArray[np.float64]
+            The border row b - A W^2 c.
+         omega : float
+            The corner c^T W^2 c + κ / τ.
+         rhs_y : npt.NDArray[np.float64]
+            Right-hand side of the first block row, of length p.
+         rhs_tau : float
+            Right-hand side of the last row.
+
+        Returns
+        -------
+         delta_y : npt.NDArray[np.float64]
+            Δy, of length p.
+         delta_tau : float
+            Δτ.
+
+        Raises
+        ------
+         np.linalg.LinAlgError
+            When M cannot be factored or the pivot ω + v^T z_2 vanishes.
+
+        """
+        p = self._num_eq
+        if p == 0:
+            if omega == 0.0:
+                raise np.linalg.LinAlgError("HSD bordered system is singular.")
+            return np.zeros(0), rhs_tau / omega
+        normal = _NormalEquations(self._structure, self._A, d)
+        z2 = normal.approx_solve(u)
+        pivot = omega + float(v @ z2)
+        if not np.isfinite(pivot) or pivot == 0.0:
+            raise np.linalg.LinAlgError(
+                f"HSD bordered system is singular (pivot {pivot!r})."
+            )
+
+        def step(
+            ry: npt.NDArray[np.float64], rt: float
+        ) -> tuple[npt.NDArray[np.float64], float]:
+            z1 = normal.approx_solve(ry)
+            dt = (rt - float(v @ z1)) / pivot
+            return z1 + dt * z2, dt
+
+        def residual(
+            dy: npt.NDArray[np.float64], dt: float
+        ) -> tuple[npt.NDArray[np.float64], float, float]:
+            ry = rhs_y - (normal.apply(dy) - u * dt)
+            rt = rhs_tau - (float(v @ dy) + omega * dt)
+            return ry, rt, float(np.hypot(np.linalg.norm(ry), rt))
+
+        rhs_norm = float(np.hypot(np.linalg.norm(rhs_y), rhs_tau))
+        if rhs_norm == 0.0:
+            return np.zeros(p), 0.0
+        delta_y, delta_tau = step(rhs_y, rhs_tau)
+        ry, rt, best = residual(delta_y, delta_tau)
+        for _ in range(REFINEMENT_STEPS):
+            if best <= REFINEMENT_RTOL * rhs_norm:
+                break
+            cy, ct = step(ry, rt)
+            candidate_y, candidate_t = delta_y + cy, delta_tau + ct
+            cry, crt, candidate_norm = residual(candidate_y, candidate_t)
+            if not candidate_norm < best:
+                break
+            delta_y, delta_tau, ry, rt, best = (
+                candidate_y,
+                candidate_t,
+                cry,
+                crt,
+                candidate_norm,
+            )
+        return delta_y, delta_tau
+
+    def kkt_solve(
+        self,
+        rhs_p: npt.NDArray[np.float64],
+        rhs_d: npt.NDArray[np.float64],
+        rhs_g: float,
+        rhs_xs: npt.NDArray[np.float64],
+        rhs_tk: float,
+    ) -> tuple[
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        float,
+        npt.NDArray[np.float64],
+        float,
+    ]:
+        """Solve the embedded Newton system with the sparse normal equations.
+
+        Solves the system of ``_HsdEmbedding.kkt_solve`` by the same reduction, with
+        M = A W^2 A^T applied and inverted through ``_NormalEquations``. The bordered
+        (p + 1) × (p + 1) system
+           [ M     -u ] [ Δy ]   [ rhs_y   ]
+           [ v^T    ω ] [ Δτ ] = [ rhs_tau ]
+        is solved by two solves with M, z_1 = M^{-1} rhs_y and z_2 = M^{-1} u, then
+           Δτ = (rhs_tau - v^T z_1) / (ω + v^T z_2),   Δy = z_1 + Δτ z_2.
+
+        Parameters
+        ----------
+         rhs_p : npt.NDArray[np.float64]
+            Right-hand side of the primal equation, of length p.
+         rhs_d : npt.NDArray[np.float64]
+            Right-hand side of the dual equation, of length n.
+         rhs_g : float
+            Right-hand side of the gap equation.
+         rhs_xs : npt.NDArray[np.float64]
+            Right-hand side of the scaled complementarity equation, of length n.
+         rhs_tk : float
+            Right-hand side of the τ κ equation.
+
+        Returns
+        -------
+         delta_x : npt.NDArray[np.float64]
+            Step Δx, of length n.
+         delta_y : npt.NDArray[np.float64]
+            Step Δy, of length p.
+         delta_tau : float
+            Step Δτ.
+         delta_s : npt.NDArray[np.float64]
+            Step Δs, of length n.
+         delta_kappa : float
+            Step Δκ.
+
+        Raises
+        ------
+         RuntimeError
+            When ``initial_iterate`` has not been called.
+         ConeBoundaryError
+            Propagated from ``Nonneg.prepare_w_squared`` when x or s is not strictly
+            positive.
+         np.linalg.LinAlgError
+            When the normal equations cannot be factored, or the bordered system's
+            pivot ω + v^T z_2 vanishes.
+
+        """
+        if self._x is None:
+            raise RuntimeError(
+                "Embedded state not initialized; call initial_iterate() first."
+            )
+        x = self._x
+        s = self._s
+        tau = self._tau
+        kappa = self._kappa
+        assert s is not None and tau is not None and kappa is not None
+        A = self._A
+        b = self._b
+        c = self._c
+
+        d = np.concatenate(
+            [
+                cone.prepare_w_squared(x[sl], s[sl]).w_sq  # type: ignore[attr-defined]
+                for cone, sl in zip(self._cones, self._cone_slices, strict=True)
+            ]
+        )
+        W2c = d * c
+        AW2c = np.asarray(A @ W2c).ravel()
+        u = AW2c + b
+        v = b - AW2c
+        omega = float(c @ W2c) + kappa / tau
+
+        p_term = rhs_d + rhs_xs
+        Wp = d * p_term
+        rhs_y = rhs_p - np.asarray(A @ Wp).ravel()
+        rhs_tau = rhs_g + float(c @ Wp) + rhs_tk / tau
+
+        delta_y, delta_tau = self._solve_bordered(d, u, v, omega, rhs_y, rhs_tau)
+
+        ATdy = np.asarray(A.T @ delta_y).ravel()
+        delta_x = d * (ATdy - c * delta_tau + p_term)
+        delta_s = -ATdy + c * delta_tau - rhs_d
+        delta_kappa = (rhs_tk - kappa * delta_tau) / tau
+        return delta_x, delta_y, delta_tau, delta_s, delta_kappa

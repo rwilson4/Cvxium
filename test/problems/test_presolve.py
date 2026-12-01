@@ -441,10 +441,10 @@ class FindImplicitEqualitiesTest(unittest.TestCase):
         self.assertIsNone(diagnosis.equality_multipliers)
 
     def test_auto_dispatches_on_size(self) -> None:
-        """Auto uses HSD on a small problem and HiGHS past ``HSD_MAX_WORK``."""
+        """Auto uses HSD on a small problem and HiGHS past ``HSD_MAX_ORDER``."""
         problem = self._cycle_problem()
         self.assertEqual(find_implicit_equalities(problem).method, "hsd")
-        with patch.object(presolve_module, "HSD_MAX_WORK", 0.0):
+        with patch.object(presolve_module, "HSD_MAX_ORDER", 0):
             self.assertEqual(find_implicit_equalities(problem).method, "highs")
 
     def test_hsd_falls_back_to_highs(self) -> None:
