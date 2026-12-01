@@ -47,13 +47,6 @@ import scipy.linalg
 import scipy.sparse
 
 from ..exceptions import ConeBoundaryError
-from ..linalg.systems import (
-    BlockDiagonalSystem,
-    DenseSystem,
-    DiagonalSystem,
-    MatrixSystem,
-    ZeroSystem,
-)
 from ..problems.cone import Nonneg
 from ..problems.objective import LinearObjective, QuadraticObjective
 from ..problems.result import (
@@ -73,6 +66,7 @@ from ..solvers.settings import (
     OuterSettings,
 )
 from ..solvers.solver import Solver
+from .hsd_standard_form import quadratic_matrix
 
 STALL_ITERATIONS: int = 5
 """Iterations without a new best max(gap, pres, dres) after which the loop stops and
@@ -93,7 +87,13 @@ class HsdSolver(Solver):
     Solves
        minimize c^T x   subject to   A x = b,   x ∈ K,
     where the ``Problem`` supplies c (through its ``LinearObjective``) and (A, b)
-    (through its equality constraints, if any), and the solver's cones define K. Builds
+    (through its equality constraints, if any), and the solver's cones define K. Without
+    cones it solves a problem stated with layers instead,
+       minimize f0(w)   subject to   affine inequality layers,   A w = b,
+    with f0 linear, quadratic ((1/2) w^T P w + c^T w) or absent: the problem is written in
+    standard form over the nonnegative orthant (``hsd_standard_form``: bounds shift the
+    variables, other rows gain slacks), solved, and the solution, the layers'
+    multipliers and any certificate are mapped back. Builds
     the homogeneous embedding (``_HsdEmbedding``), runs a path-following loop on it, and
     returns either the recovered solution or an infeasibility or unboundedness
     certificate. Throughout, n = ``problem.dimension`` and p is the number of equality
@@ -105,9 +105,12 @@ class HsdSolver(Solver):
 
     Parameters
     ----------
-     cones : list[Cone]
+     cones : list[Cone] | None
         The cone blocks of K, in the order their coordinates appear in x. Their
-        dimensions must sum to n, or ``solve`` raises ``ValueError``.
+        dimensions must sum to n, or ``solve`` raises ``ValueError``. ``None`` (the
+        default) solves the problem as stated with layers, as above. An
+        ``OptimizationSettings`` here is taken as ``settings``, so that
+        ``HsdSolver(settings)`` reads like the other solvers' constructors.
      settings : OptimizationSettings | None
         Solver settings; ``None`` uses the defaults. The solver reads
         ``outer.tolerance``, ``outer.tolerance_soft``, ``trace`` and
@@ -125,15 +128,25 @@ class HsdSolver(Solver):
 
     def __init__(
         self,
-        cones: list[Cone],
+        cones: list[Cone] | OptimizationSettings | None = None,
         settings: OptimizationSettings | None = None,
         embedding_class: type[_HsdEmbedding] | None = None,
     ) -> None:
+        # ``HsdSolver(settings)`` reads like the other solvers' constructors.
+        if isinstance(cones, OptimizationSettings):
+            if settings is not None:
+                raise TypeError("settings given twice.")
+            cones, settings = None, cones
         super().__init__(settings=settings)
-        self._cones: list[Cone] = list(cones)
+        self._cones: list[Cone] | None = None if cones is None else list(cones)
         self._embedding_class: type[_HsdEmbedding] | None = embedding_class
 
-    def _choose_embedding_class(self, problem: Problem) -> type[_HsdEmbedding]:
+    def _choose_embedding_class(
+        self,
+        problem: Problem,
+        cones: list[Cone] | None = None,
+        quadratic: bool = False,
+    ) -> type[_HsdEmbedding]:
         """Return the embedding class for a problem.
 
         An explicit ``embedding_class`` wins. Otherwise a problem whose cones are all
@@ -155,8 +168,10 @@ class HsdSolver(Solver):
         """
         if self._embedding_class is not None:
             return self._embedding_class
-        all_nonneg = all(isinstance(cone, Nonneg) for cone in self._cones)
-        quadratic = isinstance(problem.obj, QuadraticObjective)
+        cones = self._cones if cones is None else cones
+        assert cones is not None
+        all_nonneg = all(isinstance(cone, Nonneg) for cone in cones)
+        quadratic = quadratic or isinstance(problem.obj, QuadraticObjective)
         if all_nonneg and (
             quadratic
             or (problem.eq is not None and scipy.sparse.issparse(problem.eq.A))
@@ -173,7 +188,12 @@ class HsdSolver(Solver):
         x0: npt.NDArray[np.float64] | None = None,
         on_infeasible: OnInfeasible = "raise",
     ) -> SolveResult:
-        """Solve a linear conic program through the homogeneous self-dual embedding.
+        """Solve a program through the homogeneous self-dual embedding.
+
+        With cones, the problem is the conic program itself. Without them it is a
+        problem stated with layers, written in standard form first and mapped back
+        after (``hsd_standard_form._StandardForm``); the result then reads as a solve
+        of that problem, with the layers' multipliers.
 
         Builds the embedding, starts it at its canonical interior point, and iterates
         until the stopping test passes, a verified certificate appears, a Newton step
@@ -201,9 +221,13 @@ class HsdSolver(Solver):
         Parameters
         ----------
          problem : Problem
-            The program to solve. Its objective must be a ``LinearObjective``; its
-            equality constraints, if any, give (A, b). Its inequality layers are not
-            read.
+            The program to solve. With cones, its objective must be a
+            ``LinearObjective`` or ``QuadraticObjective`` (the latter only when every
+            cone is ``Nonneg``), its equality constraints, if any, give (A, b), and its
+            inequality layers are not read. Without cones, its objective is linear,
+            quadratic or absent, and its inequality layers must be affine
+            (``BoundsConstraintLayer``, ``LinearInequalityConstraintLayer`` and its
+            subclasses, ``ImbalanceConstraintLayer``).
          x0 : npt.NDArray[np.float64] | None
             Accepted for uniformity with the ``Solver`` interface and ignored.
          on_infeasible : OnInfeasible
@@ -227,8 +251,10 @@ class HsdSolver(Solver):
             When ``on_infeasible`` is ``"continue"``.
          ValueError
             Propagated from ``_HsdEmbedding`` when the cone dimensions do not sum to
-            ``problem.dimension`` or the objective is not a ``LinearObjective``, and
-            from the cone and matrix operations on a shape mismatch.
+            ``problem.dimension`` or the objective is not one the embedding accepts,
+            from ``_StandardForm.build`` when a layered problem has a layer it cannot
+            express or maximizes a curved quadratic, and from the cone and matrix
+            operations on a shape mismatch.
 
         Notes
         -----
@@ -245,8 +271,74 @@ class HsdSolver(Solver):
                 "BarrierSolver (the IPM engine) for the continue policy."
             )
         del x0  # HSD constructs its own start; see class docstring.
-        embedding = self._choose_embedding_class(problem)(
-            problem=problem, cones=self._cones
+        if self._cones is None:
+            return self._solve_layered(problem)
+        return self._solve_conic(problem, self._cones)
+
+    def _solve_layered(self, problem: Problem) -> SolveResult:
+        """Solve a problem stated with layers through its standard form.
+
+        Parameters
+        ----------
+         problem : Problem
+            The problem, with affine inequality layers and a linear, quadratic or
+            absent objective.
+
+        Returns
+        -------
+         result : SolveResult
+            The result in the problem's terms (``_StandardForm.restore``).
+
+        Raises
+        ------
+         ValueError
+            Propagated from ``_StandardForm.build`` when the problem has a layer or
+            objective the standard form cannot express.
+
+        """
+        # Imported here: ``problem`` imports the solvers' package lazily, and the
+        # standard form imports ``presolve``.
+        from ..problems.linear_constraints import EqualityConstraintLayer
+        from ..problems.problem import Problem
+        from .hsd_standard_form import _StandardForm
+
+        form = _StandardForm.build(problem)
+        n = int(form.A.shape[1])
+        standard = Problem.minimize(LinearObjective(c=form.c))
+        if form.A.shape[0]:
+            standard = standard.subject_to(eq=EqualityConstraintLayer(form.A, form.b))
+        return form.restore(self._solve_conic(standard, [Nonneg(n)], form.P))
+
+    def _solve_conic(
+        self,
+        problem: Problem,
+        cones: list[Cone],
+        quadratic: scipy.sparse.csr_matrix | None = None,
+    ) -> SolveResult:
+        """Solve a conic program in the embedding's form.
+
+        Parameters
+        ----------
+         problem : Problem
+            The program: its objective's c and its equality constraints.
+         cones : list[Cone]
+            The cone blocks of K.
+         quadratic : scipy.sparse.csr_matrix | None
+            A quadratic term P to add to a ``LinearObjective``, or ``None``.
+
+        Returns
+        -------
+         result : SolveResult
+            The recovered solution or certificate (see ``solve``).
+
+        """
+        embedding_class = self._choose_embedding_class(
+            problem, cones, quadratic is not None
+        )
+        embedding = (
+            embedding_class(problem=problem, cones=cones)
+            if quadratic is None
+            else embedding_class(problem=problem, cones=cones, quadratic=quadratic)
         )
         embedding.initial_iterate()
 
@@ -1020,6 +1112,7 @@ class _HsdEmbedding:
         self,
         problem: Problem,
         cones: list[Cone],
+        quadratic: scipy.sparse.csr_matrix | None = None,
     ) -> None:
         self._problem: Problem = problem
         self._cones: list[Cone] = cones
@@ -1046,8 +1139,19 @@ class _HsdEmbedding:
         # A QuadraticObjective (1/2) x^T P x + c^T x enters the embedding through P
         # (``_P``); only the sparse nonnegative-orthant embedding solves with it.
         self._P: scipy.sparse.csr_matrix | None = None
-        if isinstance(problem.obj, QuadraticObjective):
-            self._P = _quadratic_matrix(problem.obj.hessian_contribution(np.zeros(0)))
+        if quadratic is not None and quadratic.nnz:
+            if not isinstance(problem.obj, LinearObjective):
+                raise ValueError(
+                    "A quadratic term is added to a LinearObjective's c; got "
+                    f"{type(problem.obj).__name__}."
+                )
+            if not self._supports_quadratic:
+                raise ValueError(
+                    f"{type(self).__name__} does not support a quadratic objective."
+                )
+            self._P = scipy.sparse.csr_matrix(quadratic, dtype=np.float64)
+        elif isinstance(problem.obj, QuadraticObjective):
+            self._P = quadratic_matrix(problem.obj.hessian_contribution(np.zeros(0)))
             if self._P.nnz == 0:
                 self._P = None
             if not self._supports_quadratic:
@@ -1916,39 +2020,3 @@ class _HsdEmbedding:
         self._s += alpha * delta_s
         self._kappa += alpha * delta_kappa
         self._version += 1
-
-
-def _quadratic_matrix(system: MatrixSystem) -> scipy.sparse.csr_matrix:
-    """Return a quadratic objective's P as a sparse matrix.
-
-    Reads the structure directly for ``DenseSystem``, ``DiagonalSystem``,
-    ``ZeroSystem`` and ``BlockDiagonalSystem`` of them, and otherwise multiplies the
-    system against the identity.
-
-    Parameters
-    ----------
-     system : MatrixSystem
-        The objective's Hessian.
-
-    Returns
-    -------
-     P : scipy.sparse.csr_matrix
-        P, with explicit zeros removed.
-
-    """
-    if isinstance(system, ZeroSystem):
-        n = system.dimension
-        return scipy.sparse.csr_matrix((n, n), dtype=np.float64)
-    if isinstance(system, DiagonalSystem):
-        return scipy.sparse.diags(system.eta).tocsr()
-    if isinstance(system, DenseSystem):
-        P = scipy.sparse.csr_matrix(system._matrix)
-    elif isinstance(system, BlockDiagonalSystem):
-        P = scipy.sparse.block_diag(
-            [_quadratic_matrix(block) for block in system._blocks], format="csr"
-        )
-    else:
-        n = system.dimension
-        P = scipy.sparse.csr_matrix(system.multiply(np.eye(n)))
-    P.eliminate_zeros()
-    return P

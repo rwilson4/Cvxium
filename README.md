@@ -148,8 +148,9 @@ The same `Problem` can go to different solvers:
   11.7), carrying the inequality duals explicitly.
 - `NewtonSolver`: Newton's method, for problems with no inequality
   constraints.
-- `HsdSolver`: a homogeneous self-dual method for linear conic
-  programs over products of symmetric cones; needs no Phase I.
+- `HsdSolver`: a homogeneous self-dual method for LPs and QPs with
+  affine layers, and for linear conic programs over products of
+  symmetric cones; needs no Phase I.
 
 ```python
 from cvxium import PrimalDualSolver

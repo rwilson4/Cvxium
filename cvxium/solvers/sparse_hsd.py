@@ -1058,14 +1058,19 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
 
     _supports_quadratic = True
 
-    def __init__(self, problem: Problem, cones: list[Cone]) -> None:
+    def __init__(
+        self,
+        problem: Problem,
+        cones: list[Cone],
+        quadratic: scipy.sparse.csr_matrix | None = None,
+    ) -> None:
         if not all(isinstance(cone, Nonneg) for cone in cones):
             raise ValueError(
                 "_SparseNonnegHsdEmbedding requires every cone to be Nonneg; got "
                 + ", ".join(type(cone).__name__ for cone in cones)
                 + "."
             )
-        super().__init__(problem=problem, cones=cones)
+        super().__init__(problem=problem, cones=cones, quadratic=quadratic)
         if not scipy.sparse.issparse(self._A):
             self._A = scipy.sparse.csr_matrix(self._A, dtype=np.float64)
         self._support: npt.NDArray[np.intp] | None = None

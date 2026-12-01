@@ -446,6 +446,70 @@
   "test.solvers.test_equality_mehrotra.CentralPathDualsTest.test_matches_magnitudes_on_the_centering_direction": [
     8
   ],
+  "test.solvers.test_hsd_layered.LayeredCertificateTest.test_infeasible_gives_a_farkas_certificate": [
+    5
+  ],
+  "test.solvers.test_hsd_layered.LayeredCertificateTest.test_unbounded_gives_a_direction_in_w": [
+    5
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_feasibility_problem_reports_feasible": [
+    5
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_00": [
+    10,
+    10
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_01": [
+    20,
+    10
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_02": [
+    20,
+    11
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_03": [
+    15,
+    10
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_04": [
+    14,
+    12
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_05": [
+    17,
+    11
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_06": [
+    10,
+    11
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_07": [
+    16,
+    9
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_08": [
+    15,
+    10
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_09": [
+    11,
+    11
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_10": [
+    10,
+    10
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_11": [
+    21,
+    11
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_maximization": [
+    9,
+    8
+  ],
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_opposed_rows_go_through_the_presolve": [
+    8
+  ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_apex_pinned_socp_recovers_optimum": [
     5
   ],
@@ -1111,8 +1175,8 @@
     1
   ],
   "test.test_documentation.DocumentationExamplesTest.test_usage_guide_examples_run": {
-    "solves": 44,
-    "total": 2077,
+    "solves": 45,
+    "total": 2083,
     "max": 79
   }
 }
