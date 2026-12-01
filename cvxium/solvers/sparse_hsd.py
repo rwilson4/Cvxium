@@ -123,6 +123,8 @@ class _ColumnStructure:
      coupling_rows : npt.NDArray[np.intp]
         Rows touching more than ``COUPLING_ROW_LOW_COLUMNS`` low-degree columns,
         always kept explicit; empty when ``low`` is.
+     rest_columns : npt.NDArray[np.intp]
+        For each rest column, the column of A it represents.
 
     """
 
@@ -136,15 +138,23 @@ class _ColumnStructure:
     R: scipy.sparse.csc_matrix
     low: npt.NDArray[np.intp]
     coupling_rows: npt.NDArray[np.intp]
+    rest_columns: npt.NDArray[np.intp]
 
     @staticmethod
-    def from_matrix(A: scipy.sparse.csr_matrix) -> _ColumnStructure:
+    def from_matrix(
+        A: scipy.sparse.csr_matrix,
+        pinned: npt.NDArray[np.bool_] | None = None,
+    ) -> _ColumnStructure:
         """Analyze A: merge parallel columns and find the slack columns.
 
         Parameters
         ----------
          A : scipy.sparse.csr_matrix
             The equality matrix, of shape (p, n).
+         pinned : npt.NDArray[np.bool_] | None
+            Columns a quadratic objective couples (P's support). Their weight is
+            not diagonal, so they are never merged, never treated as slacks, and
+            never eliminated as low-degree columns: each is a rest column of its own.
 
         Returns
         -------
@@ -175,6 +185,8 @@ class _ColumnStructure:
             scaled = data[start:end] / lead
             digest = hashlib.blake2b(rows.tobytes(), digest_size=16)
             digest.update(scaled.tobytes())
+            if pinned is not None and pinned[j]:
+                digest.update(b"pinned" + j.to_bytes(8, "little"))
             key = (digest.digest(), 0)
             while key in keys:
                 first = representatives[keys[key]]
@@ -194,12 +206,13 @@ class _ColumnStructure:
         reps = np.asarray(representatives, dtype=np.intp)
         U = A_csc[:, reps]
         counts = np.diff(U.indptr)
-        singleton = np.flatnonzero(counts == 1).astype(np.intp)
-        rest = np.flatnonzero(counts > 1).astype(np.intp)
+        rep_pinned = np.zeros(reps.size, dtype=bool) if pinned is None else pinned[reps]
+        singleton = np.flatnonzero((counts == 1) & ~rep_pinned).astype(np.intp)
+        rest = np.flatnonzero((counts > 1) | rep_pinned).astype(np.intp)
         singleton_row = U.indices[U.indptr[singleton]].astype(np.intp)
         singleton_value2 = U.data[U.indptr[singleton]] ** 2
         R = scipy.sparse.csc_matrix(U[:, rest])
-        low, coupling_rows = _low_degree_split(R)
+        low, coupling_rows = _low_degree_split(R, rep_pinned[rest])
         return _ColumnStructure(
             group=group,
             scale2=scale2,
@@ -211,11 +224,13 @@ class _ColumnStructure:
             R=R,
             low=low,
             coupling_rows=coupling_rows,
+            rest_columns=reps[rest],
         )
 
 
 def _low_degree_split(
     R: scipy.sparse.csc_matrix,
+    pinned: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]:
     """Find the low-degree columns of R and the rows that couple many of them.
 
@@ -232,6 +247,8 @@ def _low_degree_split(
     ----------
      R : scipy.sparse.csc_matrix
         The rest columns, of shape (p, r).
+     pinned : npt.NDArray[np.bool_] | None
+        Rest columns a quadratic objective couples; never low-degree.
 
     Returns
     -------
@@ -244,7 +261,10 @@ def _low_degree_split(
     none = np.empty(0, dtype=np.intp)
     r = int(R.shape[1])
     degree = np.diff(R.indptr)
-    low = np.flatnonzero(degree <= LOW_DEGREE_MAX).astype(np.intp)
+    is_low = degree <= LOW_DEGREE_MAX
+    if pinned is not None:
+        is_low &= ~pinned
+    low = np.flatnonzero(is_low).astype(np.intp)
     if low.size < max(32, r // 10) or low.size == r:
         return none, none
     per_row = np.diff(scipy.sparse.csr_matrix(R[:, low]).indptr)
@@ -413,6 +433,11 @@ class _NormalEquations:
         The equality matrix, of shape (p, n).
      d : npt.NDArray[np.float64]
         The diagonal of W^2, of length n, all positive.
+     quadratic : _QuadraticWeight | None
+        With a quadratic objective, the column weight is K^{-1}, K = W^{-2} + P,
+        rather than W^2, so M = A K^{-1} A^T. P lives on rest columns only (see
+        ``_ColumnStructure.from_matrix``), so in the formulas below the rest
+        columns' weight diag(1 / w) becomes diag(1 / w) + P_R.
 
     Raises
     ------
@@ -426,9 +451,11 @@ class _NormalEquations:
         structure: _ColumnStructure,
         A: scipy.sparse.csr_matrix,
         d: npt.NDArray[np.float64],
+        quadratic: _QuadraticWeight | None = None,
     ) -> None:
         self._A = A
         self._d = d
+        self._quadratic = quadratic
         p = int(A.shape[0])
         valid = structure.group >= 0
         # ``np.bincount`` returns int64 for empty input, so cast both sums.
@@ -452,8 +479,19 @@ class _NormalEquations:
         L = np.flatnonzero(loose)
         T = np.flatnonzero(~loose)
         self.num_tight = int(T.size)
+        P_R = None if quadratic is None else quadratic.restricted(structure)
         if L.size == 0 or T.size > min(p // 2, DENSE_FACTOR_MAX):
             # Row space: few rows can be eliminated through their slacks.
+            if P_R is not None:
+                K_R = scipy.sparse.diags(1.0 / w_rest) + P_R
+                solve_K = _factor_spd(scipy.sparse.csc_matrix(K_R))
+                RK = np.asarray(R @ solve_K(np.asarray(R.T.toarray())))
+                M_dense = np.diag(delta) + RK
+                self._approx = _factor_spd(
+                    scipy.sparse.csc_matrix(0.5 * (M_dense + M_dense.T))
+                )
+                self.space = "row"
+                return
             M = scipy.sparse.diags(delta) + R @ (scipy.sparse.diags(w_rest) @ R.T)
             self._approx = _factor_spd(scipy.sparse.csc_matrix(M))
             self.space = "row"
@@ -481,6 +519,8 @@ class _NormalEquations:
         S_L = scipy.sparse.diags(1.0 / w_rest) + R_L.T @ (
             scipy.sparse.diags(delta_L_inv) @ R_L
         )
+        if P_R is not None:
+            S_L = S_L + P_R
         S_L_csc = scipy.sparse.csc_matrix(S_L)
         solve_S = (
             _factor_spd_partitioned(S_L_csc, structure.low)
@@ -547,7 +587,82 @@ class _NormalEquations:
             The product.
 
         """
-        return np.asarray(self._A @ _scale_rows(self._d, np.asarray(self._A.T @ z)))
+        ATz = np.asarray(self._A.T @ z)
+        if self._quadratic is not None:
+            return np.asarray(self._A @ self._quadratic.solve(ATz))
+        return np.asarray(self._A @ _scale_rows(self._d, ATz))
+
+
+class _QuadraticWeight:
+    """The column weight K = W^{-2} + P of a QP at one iterate, factored.
+
+    K is diagonal off P's support S, so K^{-1} is d = diag(W^2) there and
+    (diag(1 / d_S) + P_SS)^{-1} on S, one dense Cholesky of order |S|.
+
+    Parameters
+    ----------
+     P : scipy.sparse.csr_matrix
+        The quadratic objective's matrix, of order n.
+     support : npt.NDArray[np.intp]
+        P's support S: the columns its nonzeros touch.
+     d : npt.NDArray[np.float64]
+        The diagonal of W^2, of length n.
+
+    Raises
+    ------
+     np.linalg.LinAlgError
+        Propagated from ``_factor_spd``.
+
+    """
+
+    def __init__(
+        self,
+        P: scipy.sparse.csr_matrix,
+        support: npt.NDArray[np.intp],
+        d: npt.NDArray[np.float64],
+    ) -> None:
+        self.P = P
+        self.support = support
+        self.d = d
+        P_SS = scipy.sparse.csr_matrix(P[support][:, support])
+        self._solve_S = _factor_spd(
+            scipy.sparse.csc_matrix(scipy.sparse.diags(1.0 / d[support]) + P_SS)
+        )
+
+    def solve(self, v: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Apply K^{-1} to a vector of length n or an (n, j) block.
+
+        Parameters
+        ----------
+         v : npt.NDArray[np.float64]
+            The vector or block.
+
+        Returns
+        -------
+         z : npt.NDArray[np.float64]
+            K^{-1} v.
+
+        """
+        z = _scale_rows(self.d, v)
+        z[self.support] = self._solve_S(v[self.support])
+        return z
+
+    def restricted(self, structure: _ColumnStructure) -> scipy.sparse.csr_matrix:
+        """Return P on the rest columns, in their order.
+
+        Parameters
+        ----------
+         structure : _ColumnStructure
+            The analysis of A, built with P's support pinned.
+
+        Returns
+        -------
+         P_R : scipy.sparse.csr_matrix
+            P restricted to the rest columns, of order r.
+
+        """
+        cols = structure.rest_columns
+        return scipy.sparse.csr_matrix(self.P[cols][:, cols])
 
 
 def _scale_rows(
@@ -591,6 +706,10 @@ class _IterateFactors:
         M^{-1} u, unrefined.
      pivot : float
         The bordered system's pivot ω + v^T z_2.
+     c_hat : npt.NDArray[np.float64]
+        The gap row's gradient c + 2 P x / τ (c without a quadratic objective).
+     quadratic : _QuadraticWeight | None
+        The factored column weight K, or ``None`` without a quadratic objective.
 
     """
 
@@ -601,6 +720,26 @@ class _IterateFactors:
     normal: _NormalEquations | None
     z2: npt.NDArray[np.float64]
     pivot: float
+    c_hat: npt.NDArray[np.float64]
+    quadratic: _QuadraticWeight | None
+
+    def solve_k(self, v: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Apply the column weight K^{-1} (W^2 without a quadratic objective).
+
+        Parameters
+        ----------
+         v : npt.NDArray[np.float64]
+            Vector of length n.
+
+        Returns
+        -------
+         z : npt.NDArray[np.float64]
+            K^{-1} v.
+
+        """
+        if self.quadratic is None:
+            return self.d * v
+        return self.quadratic.solve(v)
 
 
 class _SparseNonnegHsdEmbedding(_HsdEmbedding):
@@ -625,6 +764,8 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
 
     """
 
+    _supports_quadratic = True
+
     def __init__(self, problem: Problem, cones: list[Cone]) -> None:
         if not all(isinstance(cone, Nonneg) for cone in cones):
             raise ValueError(
@@ -635,7 +776,19 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         super().__init__(problem=problem, cones=cones)
         if not scipy.sparse.issparse(self._A):
             self._A = scipy.sparse.csr_matrix(self._A, dtype=np.float64)
-        self._structure: _ColumnStructure = _ColumnStructure.from_matrix(self._A)
+        self._support: npt.NDArray[np.intp] | None = None
+        pinned: npt.NDArray[np.bool_] | None = None
+        if self._P is not None:
+            self._P = scipy.sparse.csr_matrix(self._P)
+            P_coo = self._P.tocoo()
+            self._support = np.unique(np.concatenate([P_coo.row, P_coo.col])).astype(
+                np.intp
+            )
+            pinned = np.zeros(problem.dimension, dtype=bool)
+            pinned[self._support] = True
+        self._structure: _ColumnStructure = _ColumnStructure.from_matrix(
+            self._A, pinned
+        )
 
     def _store_equality_matrix(self, A: Any) -> Any:
         """Keep the equality matrix sparse, in CSR.
@@ -693,14 +846,25 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
                 for cone, sl in zip(self._cones, self._cone_slices, strict=True)
             ]
         )
-        W2c = d * c
-        AW2c = np.asarray(A @ W2c).ravel()
-        u = AW2c + b
-        v = b - AW2c
-        omega = float(c @ W2c) + kappa / tau
+        quadratic: _QuadraticWeight | None = None
+        c_hat = c
+        corner = 0.0
+        if self._P is not None:
+            assert self._support is not None
+            quadratic = _QuadraticWeight(self._P, self._support, d)
+            Px = np.asarray(self._P @ x).ravel()
+            # Linearizing the gap row's x^T P x / τ adds 2 P x / τ to its gradient
+            # in x and -x^T P x / τ^2 in τ (the latter moved to the left side).
+            c_hat = c + (2.0 / tau) * Px
+            corner = float(x @ Px) / tau**2
+        Kc = d * c if quadratic is None else quadratic.solve(c)
+        Kc_hat = Kc if quadratic is None else quadratic.solve(c_hat)
+        u = np.asarray(A @ Kc).ravel() + b
+        v = b - np.asarray(A @ Kc_hat).ravel()
+        omega = float(c_hat @ Kc) + kappa / tau + corner
         normal: _NormalEquations | None = None
         if self._num_eq > 0:
-            normal = _NormalEquations(self._structure, A, d)
+            normal = _NormalEquations(self._structure, A, d, quadratic)
             z2 = normal.approx_solve(u)
         else:
             z2 = np.zeros(0)
@@ -710,7 +874,15 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
                 f"HSD bordered system is singular (pivot {pivot!r})."
             )
         factors = _IterateFactors(
-            d=d, u=u, v=v, omega=omega, normal=normal, z2=z2, pivot=pivot
+            d=d,
+            u=u,
+            v=v,
+            omega=omega,
+            normal=normal,
+            z2=z2,
+            pivot=pivot,
+            c_hat=c_hat,
+            quadratic=quadratic,
         )
         self._kkt_cache = (self._version, factors)
         return factors
@@ -870,17 +1042,21 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         c = self._c
 
         factors = self._iterate_factors()
-        d = factors.d
 
+        # With a quadratic objective, equation (II) gains P Δx and (III) gains the
+        # linearized x^T P x / τ, so W^{-2} is replaced by K = W^{-2} + P and the
+        # gap row's c by c_hat (``_iterate_factors``).
         p_term = rhs_d + rhs_xs
-        Wp = d * p_term
+        Wp = factors.solve_k(p_term)
         rhs_y = rhs_p - np.asarray(A @ Wp).ravel()
-        rhs_tau = rhs_g + float(c @ Wp) + rhs_tk / tau
+        rhs_tau = rhs_g + float(factors.c_hat @ Wp) + rhs_tk / tau
 
         delta_y, delta_tau = self._solve_bordered(factors, rhs_y, rhs_tau)
 
         ATdy = np.asarray(A.T @ delta_y).ravel()
-        delta_x = d * (ATdy - c * delta_tau + p_term)
+        delta_x = factors.solve_k(ATdy - c * delta_tau + p_term)
         delta_s = -ATdy + c * delta_tau - rhs_d
+        if self._P is not None:
+            delta_s = delta_s + np.asarray(self._P @ delta_x).ravel()
         delta_kappa = (rhs_tk - kappa * delta_tau) / tau
         return delta_x, delta_y, delta_tau, delta_s, delta_kappa

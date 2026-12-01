@@ -307,8 +307,10 @@ class LowDegreeEliminationTest(unittest.TestCase):
         structures: list[_ColumnStructure] = []
         original = _ColumnStructure.from_matrix
 
-        def spy(A: scipy.sparse.csr_matrix) -> _ColumnStructure:
-            structure = original(A)
+        def spy(
+            A: scipy.sparse.csr_matrix, pinned: npt.NDArray[np.bool_] | None = None
+        ) -> _ColumnStructure:
+            structure = original(A, pinned)
             structures.append(structure)
             return structure
 

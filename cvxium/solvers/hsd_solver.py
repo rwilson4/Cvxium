@@ -47,8 +47,15 @@ import scipy.linalg
 import scipy.sparse
 
 from ..exceptions import ConeBoundaryError
+from ..linalg.systems import (
+    BlockDiagonalSystem,
+    DenseSystem,
+    DiagonalSystem,
+    MatrixSystem,
+    ZeroSystem,
+)
 from ..problems.cone import Nonneg
-from ..problems.objective import LinearObjective
+from ..problems.objective import LinearObjective, QuadraticObjective
 from ..problems.result import (
     HsdDiagnostics,
     InfeasibilityCertificate,
@@ -142,10 +149,11 @@ class HsdSolver(Solver):
         """
         if self._embedding_class is not None:
             return self._embedding_class
-        if (
-            problem.eq is not None
-            and scipy.sparse.issparse(problem.eq.A)
-            and all(isinstance(cone, Nonneg) for cone in self._cones)
+        all_nonneg = all(isinstance(cone, Nonneg) for cone in self._cones)
+        quadratic = isinstance(problem.obj, QuadraticObjective)
+        if all_nonneg and (
+            quadratic
+            or (problem.eq is not None and scipy.sparse.issparse(problem.eq.A))
         ):
             # Imported lazily: ``sparse_hsd`` subclasses ``_HsdEmbedding``.
             from .sparse_hsd import _SparseNonnegHsdEmbedding
@@ -520,10 +528,11 @@ class HsdSolver(Solver):
             return float("inf"), float("inf"), float("inf")
         tau = embedding._tau or 0.0
         assert embedding._x is not None and embedding._y is not None
+        half_quad = 0.5 * embedding.quadratic_form() / tau
         objective_scale = 1.0 + (
             max(
-                abs(float(embedding._c @ embedding._x)),
-                abs(float(embedding._b @ embedding._y)),
+                abs(float(embedding._c @ embedding._x) + half_quad),
+                abs(float(embedding._b @ embedding._y) - half_quad),
             )
             / tau
         )
@@ -809,11 +818,17 @@ class HsdSolver(Solver):
             solution = x_emb.copy()
             equality_mults = y_emb.copy()
             inequality_mults = s_emb.copy()
-        objective_value = float(c_vec @ solution)
+        # With a quadratic term the dual is the Wolfe dual b^T y - (1/2) x^T P x.
+        half_quad = (
+            0.0
+            if embedding._P is None
+            else 0.5 * float(solution @ (embedding._P @ solution))
+        )
+        objective_value = float(c_vec @ solution) + half_quad
         # ``b^T y`` is the LP-style dual objective. On a converged run the
         # convergence test measured the recovered point, so y / tau is
         # reliable; on any other run it is informational.
-        dual_value = float(b_vec @ equality_mults)
+        dual_value = float(b_vec @ equality_mults) - half_quad
         suboptimality = mu  # Embedded gap; the quantity the loop checked.
 
         nits = len(tau_history) - 1
@@ -908,6 +923,9 @@ class _HsdEmbedding:
 
     """
 
+    _supports_quadratic: bool = False
+    """Whether ``kkt_solve`` handles a quadratic objective's P."""
+
     def __init__(
         self,
         problem: Problem,
@@ -935,11 +953,23 @@ class _HsdEmbedding:
         # arises. Using ``gradient(zeros)`` works for ``LinearObjective``
         # (returns ``c``) and would silently misuse ``QuadraticObjective``
         # at ``w = 0`` -- explicit subclass check pins the contract.
-        if not isinstance(problem.obj, LinearObjective):
+        # A QuadraticObjective (1/2) x^T P x + c^T x enters the embedding through P
+        # (``_P``); only the sparse nonnegative-orthant embedding solves with it.
+        self._P: scipy.sparse.csr_matrix | None = None
+        if isinstance(problem.obj, QuadraticObjective):
+            self._P = _quadratic_matrix(problem.obj.hessian_contribution(np.zeros(0)))
+            if self._P.nnz == 0:
+                self._P = None
+            if not self._supports_quadratic:
+                raise ValueError(
+                    f"{type(self).__name__} requires a LinearObjective; a "
+                    "QuadraticObjective needs every cone to be Nonneg, where "
+                    "HsdSolver uses the sparse nonnegative-orthant embedding."
+                )
+        elif not isinstance(problem.obj, LinearObjective):
             raise ValueError(
-                "HSD requires a LinearObjective (canonical form min c^T x); "
-                f"got {type(problem.obj).__name__}. Reformulating "
-                "QuadraticObjective into SOCP form is a future enhancement."
+                "HSD requires a LinearObjective or a QuadraticObjective; got "
+                f"{type(problem.obj).__name__}."
             )
         self._c: npt.NDArray[np.float64] = np.asarray(
             problem.obj.gradient(np.zeros(problem.dimension)),
@@ -1063,6 +1093,10 @@ class _HsdEmbedding:
         r_p = -self._A @ x + self._b * tau
         r_d = self._A.T @ y + s - self._c * tau
         r_g = -float(self._b @ y) + float(self._c @ x) + kappa
+        if self._P is not None:
+            Px = np.asarray(self._P @ x).ravel()
+            r_d = r_d - Px
+            r_g += float(x @ Px) / tau
         # Per-cone Jordan products, stacked back into the embedding-space layout.
         r_xs = np.empty_like(x)
         for cone, sl in zip(self._cones, self._cone_slices, strict=False):
@@ -1289,6 +1323,19 @@ class _HsdEmbedding:
         if np.any(np.diag(lu) == 0.0):
             raise np.linalg.LinAlgError("HSD reduced system is singular.")
         return u, v, (lu, piv)
+
+    def quadratic_form(self) -> float:
+        """Return x^T P x at the embedded iterate, 0 without a quadratic objective.
+
+        Returns
+        -------
+         xPx : float
+            The quadratic form.
+
+        """
+        if self._P is None or self._x is None:
+            return 0.0
+        return float(self._x @ (self._P @ self._x))
 
     def complementarity_gap(self) -> float:
         """Compute the normalized complementarity gap μ at the current iterate.
@@ -1666,6 +1713,10 @@ class _HsdEmbedding:
             verify_tol is None
             or float(np.linalg.norm(self._A @ x)) <= verify_tol * (-c_dot_x)
         )
+        if dual_ok and self._P is not None:
+            # A recession direction of a QP must also leave the quadratic flat.
+            Px_norm = float(np.linalg.norm(self._P @ x))
+            dual_ok = Px_norm <= (verify_tol or cert_eps) * (-c_dot_x)
         if primal_ok:
             return (
                 y.copy(),
@@ -1741,3 +1792,39 @@ class _HsdEmbedding:
         self._s += alpha * delta_s
         self._kappa += alpha * delta_kappa
         self._version += 1
+
+
+def _quadratic_matrix(system: MatrixSystem) -> scipy.sparse.csr_matrix:
+    """Return a quadratic objective's P as a sparse matrix.
+
+    Reads the structure directly for ``DenseSystem``, ``DiagonalSystem``,
+    ``ZeroSystem`` and ``BlockDiagonalSystem`` of them, and otherwise multiplies the
+    system against the identity.
+
+    Parameters
+    ----------
+     system : MatrixSystem
+        The objective's Hessian.
+
+    Returns
+    -------
+     P : scipy.sparse.csr_matrix
+        P, with explicit zeros removed.
+
+    """
+    if isinstance(system, ZeroSystem):
+        n = system.dimension
+        return scipy.sparse.csr_matrix((n, n), dtype=np.float64)
+    if isinstance(system, DiagonalSystem):
+        return scipy.sparse.diags(system.eta).tocsr()
+    if isinstance(system, DenseSystem):
+        P = scipy.sparse.csr_matrix(system._matrix)
+    elif isinstance(system, BlockDiagonalSystem):
+        P = scipy.sparse.block_diag(
+            [_quadratic_matrix(block) for block in system._blocks], format="csr"
+        )
+    else:
+        n = system.dimension
+        P = scipy.sparse.csr_matrix(system.multiply(np.eye(n)))
+    P.eliminate_zeros()
+    return P
