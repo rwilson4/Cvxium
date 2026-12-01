@@ -699,8 +699,10 @@ the problem you wrote. Pass `presolve=False` to skip it; calling
 returns the reduced problem and the moved rows if you want to inspect
 them. An equality implied by a combination of rows (x ≤ y ≤ z ≤ x) is
 not a pair, and the marginal error then points at
-`find_implicit_equalities`, which names every tight inequality. With
-up to 10,000 variables it uses one sparse `HsdSolver` solve, which needs
+`find_implicit_equalities`, which names every tight inequality. When at
+most 10,000 variables appear in more than a few rows each (variables in
+only a few rows, such as epigraph slacks, are eliminated cheaply), it
+uses one sparse `HsdSolver` solve, which needs
 no strictly feasible start and also returns multipliers certifying each
 tight row (`diagnosis.multipliers`); larger problems go to a short
 sequence of HiGHS linear programs, whose sparse simplex does not form

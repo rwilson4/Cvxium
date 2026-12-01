@@ -8,15 +8,23 @@ import numpy.typing as npt
 import scipy.sparse
 from parameterized import parameterized
 
+from cvxium.problems import presolve as presolve_module
 from cvxium.problems.cone import Nonneg, SecondOrderCone
-from cvxium.problems.linear_constraints import EqualityConstraintLayer
+from cvxium.problems.linear_constraints import (
+    BoundsConstraintLayer,
+    EqualityConstraintLayer,
+    LinearInequalityConstraintLayer,
+)
 from cvxium.problems.objective import LinearObjective
+from cvxium.problems.presolve import find_implicit_equalities
 from cvxium.problems.problem import Problem
 from cvxium.problems.result import SolveResult, SolveStatus
 from cvxium.solvers import sparse_hsd
 from cvxium.solvers.hsd_solver import HsdSolver, _HsdEmbedding
 from cvxium.solvers.sparse_hsd import (
     _ColumnStructure,
+    _factor_spd_partitioned,
+    _low_degree_split,
     _NormalEquations,
     _SparseNonnegHsdEmbedding,
 )
@@ -203,6 +211,139 @@ class FactorReuseTest(unittest.TestCase):
             result = HsdSolver(cones=[Nonneg(A.shape[1])]).solve(problem)
         self.assertEqual(result.status, SolveStatus.OPTIMAL)
         self.assertEqual(build.call_count, result.n_iterations)
+
+
+def _core_and_low_columns(
+    rng: np.random.Generator, rows: int, core: int, low: int
+) -> scipy.sparse.csc_matrix:
+    """R with ``core`` columns of 20 nonzeros, and ``low`` columns with two each: one
+    in a row of their own and one in row 0 (a budget row coupling them all)."""
+    core_part = scipy.sparse.random(
+        rows, core, density=20 / rows, random_state=rng, data_rvs=rng.standard_normal
+    )
+    own = scipy.sparse.csc_matrix(
+        (np.ones(low), (1 + np.arange(low) % (rows - 1), np.arange(low))),
+        shape=(rows, low),
+    )
+    budget = scipy.sparse.csc_matrix(
+        (np.ones(low), (np.zeros(low, dtype=int), np.arange(low))), shape=(rows, low)
+    )
+    return scipy.sparse.csc_matrix(scipy.sparse.hstack([core_part, own + budget]))
+
+
+class LowDegreeEliminationTest(unittest.TestCase):
+    """Issue #95: low-degree columns are eliminated before the dense core."""
+
+    def test_finds_low_columns_and_their_coupling_row(self) -> None:
+        """The two-nonzero columns are low-degree, and row 0 couples them all."""
+        rng = np.random.default_rng(0)
+        R = _core_and_low_columns(rng, rows=300, core=40, low=200)
+        low, coupling = _low_degree_split(R)
+        np.testing.assert_array_equal(low, 40 + np.arange(200))
+        np.testing.assert_array_equal(coupling, [0])
+
+    def test_skips_when_low_columns_are_few(self) -> None:
+        """A handful of low-degree columns is not worth a split."""
+        rng = np.random.default_rng(1)
+        R = _core_and_low_columns(rng, rows=300, core=200, low=5)
+        low, coupling = _low_degree_split(R)
+        self.assertEqual(low.size, 0)
+        self.assertEqual(coupling.size, 0)
+
+    def test_skips_when_too_many_rows_couple(self) -> None:
+        """Past COUPLING_ROWS_MAX coupling rows the split is abandoned."""
+        rng = np.random.default_rng(2)
+        R = _core_and_low_columns(rng, rows=300, core=40, low=200)
+        with patch.object(sparse_hsd, "COUPLING_ROWS_MAX", 0):
+            low, _ = _low_degree_split(R)
+        self.assertEqual(low.size, 0)
+
+    def test_partitioned_factor_matches_a_dense_solve(self) -> None:
+        """Block elimination solves S z = rhs, with a diagonal and with a coupled
+        low block."""
+        rng = np.random.default_rng(3)
+        k, low = 60, np.arange(20, 60)
+        for coupled in (False, True):
+            with self.subTest(coupled=coupled):
+                B = rng.standard_normal((k, k))
+                S = B @ B.T + k * np.eye(k)
+                if not coupled:
+                    S[np.ix_(low, low)] = np.diag(np.diag(S)[low])
+                solve = _factor_spd_partitioned(scipy.sparse.csc_matrix(S), low)
+                rhs = rng.standard_normal((k, 2))
+                np.testing.assert_allclose(S @ solve(rhs), rhs, atol=1e-9)
+
+    def test_diagnosis_with_epigraph_slacks(self) -> None:
+        """A radiotherapy-shaped problem (dense beamlet rows, one slack per penalty
+        row, a budget over the slacks, one opposed pair): the sparse HSD uses the
+        split, keeps the budget row explicit, and names the same rows as HiGHS."""
+        rng = np.random.default_rng(4)
+        n_beam, n_slack, n_dose = 25, 300, 60
+        n = n_beam + n_slack
+        dose = np.hstack(
+            [rng.uniform(0.0, 1.0, (n_dose, n_beam)), np.zeros((n_dose, n_slack))]
+        )
+        penalty = np.hstack(
+            [
+                rng.uniform(0.0, 1.0, (n_slack, n_beam))
+                * (rng.uniform(size=(n_slack, n_beam)) < 0.2),
+                -np.eye(n_slack),
+            ]
+        )
+        budget = np.r_[np.zeros(n_beam), np.ones(n_slack)][None, :]
+        fixed = rng.uniform(0.0, 1.0, n_beam)
+        pair = np.vstack(
+            [np.r_[fixed, np.zeros(n_slack)], -np.r_[fixed, np.zeros(n_slack)]]
+        )
+        x0 = np.r_[rng.uniform(0.1, 1.0, n_beam), rng.uniform(1.0, 2.0, n_slack)]
+        G = np.vstack([dose, penalty, budget, pair])
+        h = G @ x0 + np.r_[np.full(n_dose + n_slack + 1, 0.5), 0.0, 0.0]
+        problem = Problem.subject_to(
+            ineq=[
+                BoundsConstraintLayer(lb=np.zeros(n)),
+                LinearInequalityConstraintLayer(scipy.sparse.csr_matrix(G), cu=h),
+            ]
+        )
+        structures: list[_ColumnStructure] = []
+        original = _ColumnStructure.from_matrix
+
+        def spy(A: scipy.sparse.csr_matrix) -> _ColumnStructure:
+            structure = original(A)
+            structures.append(structure)
+            return structure
+
+        with patch.object(_ColumnStructure, "from_matrix", staticmethod(spy)):
+            hsd = find_implicit_equalities(problem, method="hsd")
+        highs = find_implicit_equalities(problem, method="highs")
+        self.assertEqual(hsd.method, "hsd")
+        self.assertGreaterEqual(structures[0].low.size, n_slack)
+        budget_row = n + n_dose + n_slack  # bound rows come first
+        self.assertIn(budget_row, structures[0].coupling_rows.tolist())
+        pair_rows = [n_dose + n_slack + 1, n_dose + n_slack + 2]
+        np.testing.assert_array_equal(hsd.rows[1], pair_rows)
+        np.testing.assert_array_equal(highs.rows[1], pair_rows)
+
+
+class DenseOrderDispatchTest(unittest.TestCase):
+    """find_implicit_equalities sizes HSD by its dense core, not by M (#95)."""
+
+    def test_low_degree_variables_do_not_count(self) -> None:
+        """200 two-row slacks beside 40 dense columns leave a core of 40, so
+        "auto" takes HSD under a threshold of 100 although M = 240."""
+        rng = np.random.default_rng(5)
+        R = _core_and_low_columns(rng, rows=300, core=40, low=200)
+        G = scipy.sparse.csr_matrix(R)
+        h = np.asarray(G @ rng.uniform(0.5, 1.0, 240)).ravel() + 1.0
+        self.assertEqual(presolve_module._hsd_dense_order(G, None), 40)
+        problem = Problem.subject_to(ineq=[LinearInequalityConstraintLayer(G, cu=h)])
+        with patch.object(presolve_module, "HSD_MAX_ORDER", 100):
+            self.assertEqual(find_implicit_equalities(problem).method, "hsd")
+        dense = scipy.sparse.csr_matrix(rng.standard_normal((300, 240)))
+        dense_problem = Problem.subject_to(
+            ineq=[LinearInequalityConstraintLayer(dense, cu=np.ones(300))]
+        )
+        with patch.object(presolve_module, "HSD_MAX_ORDER", 100):
+            self.assertEqual(find_implicit_equalities(dense_problem).method, "highs")
 
 
 class DispatchTest(unittest.TestCase):
