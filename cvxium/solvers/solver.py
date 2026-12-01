@@ -1440,22 +1440,34 @@ def _add_empty_interior_hint(
     if _SPECIFIC_HINT_MARKER in error.message:
         return  # Already carries a specific diagnosis.
     found: list[str] = []
+    fixed: list[str] = []  # layers the presolve cannot rebuild
     for index, layer in enumerate(problem.ineq):
         if isinstance(layer, LinearInequalityConstraintLayer):
-            found.extend(
-                f"layer {index} rows {e.rows.tolist()}"
-                for e in layer.implicit_equalities()
-            )
+            equalities = layer.implicit_equalities()
+            found.extend(f"layer {index} rows {e.rows.tolist()}" for e in equalities)
+            if equalities and not layer.can_restrict_rows():
+                fixed.append(f"layer {index} ({type(layer).__name__})")
     if not found:
         if _EMPTY_INTERIOR_HINT not in error.message:
             error.message = f"{error.message} {_EMPTY_INTERIOR_HINT}"
         return
     shown = "; ".join(found[:5]) + ("; ..." if len(found) > 5 else "")
+    if fixed:
+        remedy = (
+            f"The presolve in Problem.solve cannot move them out of {', '.join(fixed)}, "
+            "which does not implement restricted_to_rows: implement it (rebuild the "
+            "layer on the rows it is given), or move the rows to the "
+            "EqualityConstraintLayer yourself."
+        )
+    else:
+        remedy = (
+            "Problem.solve moves them to the equality constraint (cvxium.presolve); "
+            "calling solver.solve directly does not."
+        )
     specific = (
         f"The inequality layers contain {_SPECIFIC_HINT_MARKER} "
         f"pin a^T w, such as opposed pairs g^T w <= h, -g^T w <= -h): {shown}. "
-        "They leave the feasible set with no strict interior. Problem.solve moves them "
-        "to the equality constraint (cvxium.presolve); solver.solve does not."
+        f"They leave the feasible set with no strict interior. {remedy}"
     )
     base = error.message.replace(f" {_EMPTY_INTERIOR_HINT}", "")
     error.message = f"{base} {specific}"
