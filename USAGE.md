@@ -699,11 +699,12 @@ the problem you wrote. Pass `presolve=False` to skip it; calling
 returns the reduced problem and the moved rows if you want to inspect
 them. An equality implied by a combination of rows (x ≤ y ≤ z ≤ x) is
 not a pair, and the marginal error then points at
-`find_implicit_equalities`, which names every tight inequality. On
-problems small enough for its dense normal equations it uses one
-`HsdSolver` solve, which needs no strictly feasible start and also
-returns multipliers certifying each tight row (`diagnosis.multipliers`);
-larger problems go to a short sequence of HiGHS linear programs:
+`find_implicit_equalities`, which names every tight inequality. With
+up to 2000 variables it uses one sparse `HsdSolver` solve, which needs
+no strictly feasible start and also returns multipliers certifying each
+tight row (`diagnosis.multipliers`); larger problems go to a short
+sequence of HiGHS linear programs, which is faster there but certifies
+nothing. Pass `method="hsd"` to get the certificate at any size:
 
 ```python
 from cvxium import LinearInequalityConstraintLayer, find_implicit_equalities
@@ -1222,7 +1223,14 @@ over a product of symmetric cones, by the homogeneous self-dual method
 start, and reports infeasibility or unboundedness through the result's
 status and certificate rather than by raising. The `Problem` supplies c
 (a `LinearObjective`) and the equalities; the solver's `cones` argument
-supplies K. `solve_second_order_cone_program` handles the common
+supplies K. For a linear program (every cone `Nonneg`), pass the
+equality matrix as a scipy sparse matrix: the solver then keeps it
+sparse, merges columns that differ only in scale (the halves u, v of a
+free variable written w = u - v), folds slack columns into a diagonal,
+and factors its normal equations at the order of the remaining columns
+rather than the number of rows. A dense A gets the dense normal
+equations, which are only practical for a few thousand rows.
+`solve_second_order_cone_program` handles the common
 special case of one second-order cone constraint with bounds and
 equalities:
 

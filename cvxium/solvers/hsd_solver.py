@@ -38,12 +38,14 @@ Interior-Point Method for Conic Quadratic Optimization, Mathematical Programming
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import numpy.typing as npt
+import scipy.sparse
 
 from ..exceptions import ConeBoundaryError
+from ..problems.cone import Nonneg
 from ..problems.objective import LinearObjective
 from ..problems.result import (
     HsdDiagnostics,
@@ -97,9 +99,12 @@ class HsdSolver(Solver):
         ``observability.label``. The iteration cap (100) and the centering parameter
         (0.1) are fixed in ``solve``.
      embedding_class : type[_HsdEmbedding] | None
-        The embedding class to instantiate; ``None`` uses ``_HsdEmbedding``. A subclass
-        can override ``residuals`` and ``kkt_solve`` with a structure-exploiting kernel,
-        as ``second_order_cone_programs`` does.
+        The embedding class to instantiate. ``None`` chooses per problem: the sparse
+        nonnegative-orthant embedding (``sparse_hsd._SparseNonnegHsdEmbedding``) when
+        every cone is ``Nonneg`` and the equality matrix is scipy sparse, and the dense
+        ``_HsdEmbedding`` otherwise. A subclass can override ``residuals`` and
+        ``kkt_solve`` with a structure-exploiting kernel, as
+        ``second_order_cone_programs`` does.
 
     """
 
@@ -111,9 +116,40 @@ class HsdSolver(Solver):
     ) -> None:
         super().__init__(settings=settings)
         self._cones: list[Cone] = list(cones)
-        self._embedding_class: type[_HsdEmbedding] = (
-            embedding_class if embedding_class is not None else _HsdEmbedding
-        )
+        self._embedding_class: type[_HsdEmbedding] | None = embedding_class
+
+    def _choose_embedding_class(self, problem: Problem) -> type[_HsdEmbedding]:
+        """Return the embedding class for a problem.
+
+        An explicit ``embedding_class`` wins. Otherwise a problem whose cones are all
+        ``Nonneg`` and whose equality matrix is scipy sparse gets the sparse embedding,
+        which never densifies A and factors its normal equations in the cheaper of the
+        row and column spaces (issue #90); everything else gets the dense
+        ``_HsdEmbedding``.
+
+        Parameters
+        ----------
+         problem : Problem
+            The program to solve.
+
+        Returns
+        -------
+         embedding_class : type[_HsdEmbedding]
+            The class to instantiate.
+
+        """
+        if self._embedding_class is not None:
+            return self._embedding_class
+        if (
+            problem.eq is not None
+            and scipy.sparse.issparse(problem.eq.A)
+            and all(isinstance(cone, Nonneg) for cone in self._cones)
+        ):
+            # Imported lazily: ``sparse_hsd`` subclasses ``_HsdEmbedding``.
+            from .sparse_hsd import _SparseNonnegHsdEmbedding
+
+            return _SparseNonnegHsdEmbedding
+        return _HsdEmbedding
 
     def solve(
         self,
@@ -124,12 +160,14 @@ class HsdSolver(Solver):
         """Solve a linear conic program through the homogeneous self-dual embedding.
 
         Builds the embedding, starts it at its canonical interior point, and iterates
-        until the stopping test passes, a Newton step fails, or 100 iterations elapse.
-        Convergence requires three measures, all on the embedded iterate, to fall below
-        ``outer.tolerance``:
-        - the relative primal residual ‖r_p‖ / (1 + ‖b‖),
-        - the relative dual residual ‖r_d‖ / (1 + ‖c‖),
-        - the complementarity gap μ (see ``_HsdEmbedding.complementarity_gap``).
+        until the stopping test passes, a verified certificate appears, a Newton step
+        fails, or 100 iterations elapse. Convergence requires three measures of the
+        recovered point (x, y, s) / τ to fall below ``outer.tolerance``
+        (``_recovered_metrics``):
+        - the relative primal residual ‖r_p‖ / (τ (1 + ‖b‖)),
+        - the relative dual residual ‖r_d‖ / (τ (1 + ‖c‖)),
+        - the complementarity gap, relative to the recovered objectives' size,
+        with τ capped at 1 in the divisions.
 
         Dividing by τ recovers the solution and the equality and inequality multipliers,
            x / τ,   y / τ,   s / τ,
@@ -183,7 +221,9 @@ class HsdSolver(Solver):
                 "BarrierSolver (the IPM engine) for the continue policy."
             )
         del x0  # HSD constructs its own start; see class docstring.
-        embedding = self._embedding_class(problem=problem, cones=self._cones)
+        embedding = self._choose_embedding_class(problem)(
+            problem=problem, cones=self._cones
+        )
         embedding.initial_iterate()
 
         # OptimizationSettings has no outer-iteration cap; use a generous
@@ -894,9 +934,7 @@ class _HsdEmbedding:
         )
         # Cache equality system (A, b) or empty placeholders.
         if problem.eq is not None:
-            self._A: npt.NDArray[np.float64] = np.asarray(
-                problem.eq.A, dtype=np.float64
-            )
+            self._A: Any = self._store_equality_matrix(problem.eq.A)
             self._b: npt.NDArray[np.float64] = np.asarray(
                 problem.eq.b, dtype=np.float64
             )
@@ -910,6 +948,29 @@ class _HsdEmbedding:
         self._tau: float | None = None
         self._s: npt.NDArray[np.float64] | None = None
         self._kappa: float | None = None
+
+    def _store_equality_matrix(self, A: Any) -> Any:
+        """Return the equality matrix in the form this embedding computes with.
+
+        The dense embedding forms its normal equations from dense column blocks, so it
+        densifies a sparse A (``np.asarray`` alone would wrap a scipy sparse matrix in
+        a 0-d object array). A subclass that keeps A sparse overrides this.
+
+        Parameters
+        ----------
+         A : Any
+            The equality matrix from the problem, dense or scipy sparse, of shape
+            (p, n).
+
+        Returns
+        -------
+         A : Any
+            A dense float64 array of shape (p, n).
+
+        """
+        if scipy.sparse.issparse(A):
+            return np.asarray(A.toarray(), dtype=np.float64)
+        return np.asarray(A, dtype=np.float64)
 
     def initial_iterate(self) -> None:
         """Set the iterate to the canonical strictly interior starting point.
