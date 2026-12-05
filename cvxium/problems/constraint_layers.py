@@ -372,6 +372,86 @@ class ConstraintLayer(ABC):
         """
         ...
 
+    supports_slack_form: bool = False
+    """Whether ``PrimalDualSolver`` may carry this layer's rows in slack form.
+
+    In slack form the solver keeps a slack s_i > 0 for each row, with f_i(w) + s_i = 0
+    as a residual it drives to zero, instead of keeping f_i(w) < 0 at every iterate.
+    On a curved constraint that keeps the boundary's geometry from truncating every
+    step (issue #80). A layer that sets this to True implements
+    ``slack_hessian_contribution`` and, when f_i has a restricted domain,
+    ``slack_max_step``. The default False keeps a layer on the strictly feasible
+    path; affine layers need nothing else, since there f_i(w) + s_i stays zero along
+    every step.
+    """
+
+    def slack_hessian_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return the weighted Hessian contribution of the rows in slack form.
+
+        Returns
+           ∑ λ_i ∇^2 f_i + ∑ (λ_i / s_i) ∇f_i ∇f_i^T,
+        which is ``hessian_contribution`` with each -f_i in the outer-product weight
+        replaced by the row's slack s_i. Unlike ``hessian_contribution``, it must not
+        require f_i(w) < 0: in slack form w need not be strictly feasible.
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, of length M; need not be feasible.
+         lmbda : npt.NDArray[np.float64]
+            Per-constraint weights λ, of length m, positive.
+         slack : npt.NDArray[np.float64]
+            The rows' slacks s, of length m, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            The weighted contribution.
+
+        Raises
+        ------
+         NotImplementedError
+            For a layer that does not support the slack form.
+
+        """
+        del w, lmbda, slack
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support the slack form "
+            "(supports_slack_form is False)."
+        )
+
+    def slack_max_step(
+        self,
+        w: npt.NDArray[np.float64],
+        dw: npt.NDArray[np.float64],
+    ) -> float:
+        """Return the largest step along dw that keeps w in the domain of every f_i.
+
+        In slack form w may leave the feasible set, so the only geometry that bounds a
+        step is the domain where the constraint functions are defined. The default,
+        inf, is right for constraints defined on all of R^M (a norm or a quadratic).
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, in the domain, of length M.
+         dw : npt.NDArray[np.float64]
+            Step direction, of length M.
+
+        Returns
+        -------
+         alpha : float
+            The largest step keeping w + α dw in the domain; inf by default.
+
+        """
+        del w, dw
+        return float("inf")
+
     def barrier_objective(
         self,
         w: npt.NDArray[np.float64],

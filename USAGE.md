@@ -457,6 +457,14 @@ writing once the layer is correct:
   returns its band's center on the equality manifold.
 - For direct layers: `barrier_parameter_hint`, a floor on the initial
   barrier parameter for the direct-form Phase I.
+- For a curved layer: `supports_slack_form = True` with
+  `slack_hessian_contribution(w, lmbda, slack)`, which returns
+  sum_i λ_i ∇²f_i + (λ_i / s_i) ∇f_i ∇f_i^T and must accept an
+  infeasible w. `PrimalDualSolver` then carries the layer's rows with
+  slacks of their own (section 5a). This is unrelated to slack-form
+  Phase I (section 4a). If f leaves its domain along a ray, also
+  override `slack_max_step(w, dw)`, the largest step that keeps f
+  finite.
 
 ### 4c. Example: a squared-imbalance layer
 
@@ -633,15 +641,22 @@ QP of the guide (8,665 variables, 39,992 inequality rows counting
 bounds), `BarrierSolver` takes 146 Newton steps after Phase I, about
 ten centering steps of 8 to 16 each, where `PrimalDualSolver` takes 26
 iterations, and no choice of t0 (section 6) or barrier multiplier
-closes the gap (issue #67). With a curved
-inequality (a norm or squared-norm ball, the squared imbalance here, a
-quadratic or Hessian inequality layer), prefer `BarrierSolver`, and
-check a `PrimalDualSolver` result's status: the primal-dual method
-keeps its iterate strictly feasible, and on such a constraint it can
-reach the boundary before its duals converge, then stall at its
-iteration cap with an inaccurate answer (issue #80; on random
-ball-constrained QPs this happens about one time in four). The solve
-below succeeds.
+closes the gap (issue #67).
+
+Curved inequalities need a word. `PrimalDualSolver` keeps its iterate
+strictly feasible on most rows, and on a curved constraint that can
+pin it to the boundary before its duals converge, so it stalls at its
+iteration cap with an inaccurate answer (issue #80). The library's
+curved layers (`NormConstraintLayer`, `SquaredNormConstraintLayer`,
+`ObjectiveConstraintLayer`) avoid this: the primal-dual method gives
+each of their rows a slack of its own and drives f_i(w) + s_i = 0 as
+a residual. The iterate may then cross the boundary on the way, and
+at the end it is pulled back to strict feasibility. On #80's
+ball-constrained QPs this takes about ten iterations and never fails.
+A custom curved layer, such as the squared imbalance here, stays on
+the strictly feasible path unless it opts in (section 4b). With
+such a layer, prefer `BarrierSolver`, or check a `PrimalDualSolver`
+result's status. The solve below succeeds.
 
 ```python
 pd_result = problem.solve(solver=PrimalDualSolver())
