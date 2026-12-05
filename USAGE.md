@@ -627,7 +627,13 @@ The same `Problem` goes to any solver that supports its shape:
 `BarrierSolver` is the most general and the best-instrumented default
 (only it supports `on_infeasible="continue"`, section 5c). On problems
 with only linear inequalities neither interior-point method dominates
-the other, so time both on the problem at hand. With a curved
+the other, so time both on the problem at hand; with many
+constraints, expect the primal-dual method to win. On the radiotherapy
+QP of the guide (8,665 variables, 39,992 inequality rows counting
+bounds), `BarrierSolver` takes 146 Newton steps after Phase I, about
+ten centering steps of 8 to 16 each, where `PrimalDualSolver` takes 26
+iterations, and no choice of t0 (section 6) or barrier multiplier
+closes the gap (issue #67). With a curved
 inequality (a norm or squared-norm ball, the squared imbalance here, a
 quadratic or Hessian inequality layer), prefer `BarrierSolver`, and
 check a `PrimalDualSolver` result's status: the primal-dual method
