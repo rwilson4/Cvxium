@@ -1161,7 +1161,8 @@
   "test.test_documentation.DocumentationExamplesTest.test_radiotherapy_qps_guide_examples_run": [
     18,
     18,
-    18
+    18,
+    14
   ],
   "test.test_documentation.DocumentationExamplesTest.test_readme_examples_run": [
     0,
