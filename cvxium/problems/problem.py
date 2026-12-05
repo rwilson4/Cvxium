@@ -50,6 +50,8 @@ from ..solvers.phase1 import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ..linalg.systems import MatrixSystem
     from ..problems.result import SolveResult
     from ..solvers.solver import Solver
@@ -547,6 +549,7 @@ class Problem:
         point: ObjectivePoint,
         objective_scale: float,
         lmbda: npt.NDArray[np.float64],
+        slacks: Sequence[npt.NDArray[np.float64] | None] | None = None,
     ) -> MatrixSystem:
         """Assemble the weighted Hessian of the Newton system as a ``MatrixSystem``.
 
@@ -580,6 +583,12 @@ class Problem:
             Per-constraint weights, of length ``num_inequality_constraints()``, stacked
             in constraint order across the layers (-1 / f for barrier, the dual
             variables for primal-dual).
+         slacks : Sequence[npt.NDArray[np.float64] | None] | None
+            One entry per inequality layer: the slacks of a layer the primal-dual
+            method carries in slack form, whose contribution is then
+            ``ConstraintLayer.slack_hessian_contribution`` (-f_i replaced by s_i), or
+            ``None`` for the usual ``hessian_contribution``. ``None`` (the default)
+            means every layer is in the usual form.
 
         Returns
         -------
@@ -598,9 +607,15 @@ class Problem:
             point.hessian_contribution().scaled(objective_scale)
         ]
         offset = 0
-        for layer in self.ineq:
+        for k, layer in enumerate(self.ineq):
             n_c = layer.num_constraints(M)
-            systems.append(layer.hessian_contribution(x, lmbda[offset : offset + n_c]))
+            weights = lmbda[offset : offset + n_c]
+            slack = None if slacks is None else slacks[k]
+            systems.append(
+                layer.hessian_contribution(x, weights)
+                if slack is None
+                else layer.slack_hessian_contribution(x, weights, slack)
+            )
             offset += n_c
         return reduce(lambda left, right: left.plus(right), systems)
 

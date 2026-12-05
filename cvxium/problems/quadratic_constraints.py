@@ -327,6 +327,44 @@ class NormConstraintLayer(DirectConstraintLayer):
         d[-1] = -4.0 * lam / f
         return ZeroSystem(len(w)).low_rank_update(kappa, d)
 
+    supports_slack_form = True
+
+    def slack_hessian_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return the slack-form contribution 2 λ B^T B + (4 λ / s) (B^T v) (B^T v)^T.
+
+        The ``hessian_contribution`` update with the slack s in place of -f, so w need
+        not be feasible: the factor κ = [B^T | B^T v] and the weights
+        (2 λ, ..., 2 λ, 4 λ / s), all positive.
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, of length M; need not be feasible.
+         lmbda : npt.NDArray[np.float64]
+            The weight λ, of length 1, positive.
+         slack : npt.NDArray[np.float64]
+            The slack s, of length 1, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            The weighted contribution.
+
+        """
+        v = self.B @ w - self.c
+        lam = float(lmbda[0])
+        BTv = self.B.T @ v
+        kappa = np.hstack([self.B.T, BTv.reshape(-1, 1)])
+        d = np.empty(self.q + 1)
+        d[: self.q] = 2.0 * lam
+        d[-1] = 4.0 * lam / float(slack[0])
+        return ZeroSystem(len(w)).low_rank_update(kappa, d)
+
     def hessian_curvature(
         self,
         w: npt.NDArray[np.float64],
@@ -796,6 +834,41 @@ class SquaredNormConstraintLayer(DirectConstraintLayer):
             w.reshape(-1, 1), np.array([-4.0 * lam / c_scalar])
         )
 
+    supports_slack_form = True
+
+    def slack_hessian_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return the slack-form contribution 2 λ I + (4 λ / s) w w^T.
+
+        The ``hessian_contribution`` system with the slack s in place of -c, so w need
+        not be feasible.
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, of length M; need not be feasible.
+         lmbda : npt.NDArray[np.float64]
+            The weight λ, of length 1, positive.
+         slack : npt.NDArray[np.float64]
+            The slack s, of length 1, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            The weighted contribution.
+
+        """
+        lam = float(lmbda[0])
+        eta = np.full(w.shape[0], 2.0 * lam)
+        eta_inverse = np.full(w.shape[0], 1.0 / (2.0 * lam))
+        return DiagonalSystem(eta, eta_inverse).low_rank_update(
+            w.reshape(-1, 1), np.array([4.0 * lam / float(slack[0])])
+        )
+
     def hessian_curvature(
         self,
         w: npt.NDArray[np.float64],
@@ -1052,6 +1125,64 @@ class ObjectiveConstraintLayer(DirectConstraintLayer):
             .scaled(lam)
             .low_rank_update(grad, np.array([-lam / f_c]))
         )
+
+    supports_slack_form = True
+
+    def slack_hessian_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return the slack-form contribution λ ∇^2 f + (λ / s) ∇f ∇f^T.
+
+        The ``hessian_contribution`` system with the slack s in place of -f_c, so w
+        need not satisfy the bound; it must lie in the wrapped objective's domain.
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, in the domain of f, of length M.
+         lmbda : npt.NDArray[np.float64]
+            The weight λ, of length 1, positive.
+         slack : npt.NDArray[np.float64]
+            The slack s, of length 1, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            The weighted contribution.
+
+        """
+        lam = float(lmbda[0])
+        grad = self._f.gradient(w)
+        return (
+            self._f.hessian_contribution(w)
+            .scaled(lam)
+            .low_rank_update(grad, np.array([lam / float(slack[0])]))
+        )
+
+    def slack_max_step(
+        self,
+        w: npt.NDArray[np.float64],
+        dw: npt.NDArray[np.float64],
+    ) -> float:
+        """Return the wrapped objective's domain bound, ``btls_keep_in_domain``.
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, in the domain of f, of length M.
+         dw : npt.NDArray[np.float64]
+            Step direction, of length M.
+
+        Returns
+        -------
+         alpha : float
+            The largest step keeping w + α dw in the domain of f.
+
+        """
+        return self._f.btls_keep_in_domain(w, dw)
 
     def hessian_curvature(
         self,

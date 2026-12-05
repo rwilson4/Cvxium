@@ -528,13 +528,21 @@ class MpcStepTest(unittest.TestCase):
         assert step is None
 
 
+class _StrictlyFeasibleSquaredNorm(SquaredNormConstraintLayer):
+    """``SquaredNormConstraintLayer`` kept on the strictly feasible path."""
+
+    supports_slack_form = False
+
+
 def test_mpc_damping_returns_to_zero() -> None:
     """The gain ratio releases damping after a curved constraint forces a retry."""
+    # The library's curved layers take the slack form (issue #80), where the boundary
+    # no longer truncates the step; a layer without it still exercises the damping.
     problem = Problem(
         obj=QuadraticObjective(
             c=np.array([-10.0]), hessian_contribution=DiagonalSystem(np.ones(1))
         ),
-        ineq=[SquaredNormConstraintLayer(phi=1.0, dimension=1)],
+        ineq=[_StrictlyFeasibleSquaredNorm(phi=1.0, dimension=1)],
     )
     trace = ListTrace()
     settings = OptimizationSettings(
@@ -2097,7 +2105,7 @@ def test_damped_retry_reuses_the_undamped_hessian() -> None:
         obj=QuadraticObjective(
             c=np.array([-10.0]), hessian_contribution=DiagonalSystem(np.ones(1))
         ),
-        ineq=[SquaredNormConstraintLayer(phi=1.0, dimension=1)],
+        ineq=[_StrictlyFeasibleSquaredNorm(phi=1.0, dimension=1)],
     )
     trace = ListTrace()
     settings = OptimizationSettings(

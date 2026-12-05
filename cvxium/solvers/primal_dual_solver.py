@@ -299,6 +299,9 @@ class _PdStepInfo:
         was accepted).
      delta_nu : npt.NDArray[np.float64]
         Equality-multiplier direction, of length p (empty without equalities).
+     delta_s : npt.NDArray[np.float64] | None
+        Direction of the row slacks z, of length m, when some rows are in slack form
+        (``_SoftStep``); ``None`` otherwise.
      mehrotra_delta_x : npt.NDArray[np.float64] | None
         The Mehrotra corrector's primal direction at the accepted damping, before any
         fallback replaced it; the recession test reads it. ``None`` means
@@ -320,11 +323,319 @@ class _PdStepInfo:
     delta_nu: npt.NDArray[np.float64] = field(default_factory=lambda: np.zeros(0))
     mehrotra_delta_x: npt.NDArray[np.float64] | None = None
     kind: Literal["mehrotra", "scaled", "centering"] = "mehrotra"
+    delta_s: npt.NDArray[np.float64] | None = None
 
     @property
     def ray_candidate(self) -> npt.NDArray[np.float64]:
         """The direction the recession test reads: the Mehrotra direction."""
         return self.delta_x if self.mehrotra_delta_x is None else self.mehrotra_delta_x
+
+
+# Largest fraction-to-boundary factor once slack-form rows are present. A soft row's
+# slack moves linearly, z + s Δz, so the Mehrotra factor's approach to 1 would set it
+# to rounding-scale zero in one step, far ahead of its residual f(x) + z.
+_SOFT_BOUNDARY_FACTOR_MAX = 0.995
+
+# κ of ``_SoftStep.target``: a soft row's complementarity target is at least
+# κ λ_i |f_i(x) + z_i|, which keeps its slack near κ times its residual.
+_SOFT_TARGET_FACTOR = 0.1
+
+# Growth cap of ``_SoftStep.admissible``: a step may not raise the soft rows'
+# residual ‖f(x) + z‖ past this multiple of max(‖f(x) + z‖, ‖z‖) at the iterate.
+_SOFT_RESIDUAL_GROWTH = 3.0
+
+
+class _SlackRows:
+    """Which inequality rows the primal-dual loop carries in slack form (issue #80).
+
+    A row of a layer with ``supports_slack_form`` keeps a slack s_i > 0 of its own,
+    with f_i(x) + s_i = 0 a residual the iteration drives to zero, instead of the
+    primal iterate keeping f_i(x) < 0. On a curved constraint the strictly feasible
+    path lets the boundary's geometry truncate every step, which pins the iterate to
+    the boundary with λ short of λ* (#80); in slack form the curvature shows up in the
+    residual instead. Every other row stays on the strictly feasible path. A Phase I
+    problem (an objective with a feasibility threshold) carries none: it must return
+    a strictly feasible point.
+
+    Parameters
+    ----------
+     problem : Problem
+        The problem, with an objective.
+
+    """
+
+    def __init__(self, problem: Problem) -> None:
+        M = problem.dimension
+        enabled = none_throws(problem.obj).feasibility_threshold is None
+        self.slices: list[slice | None] = []
+        masks: list[npt.NDArray[np.bool_]] = []
+        offset = 0
+        for layer in problem.ineq:
+            n_c = layer.num_constraints(M)
+            soft = enabled and layer.supports_slack_form
+            self.slices.append(slice(offset, offset + n_c) if soft else None)
+            masks.append(np.full(n_c, soft))
+            offset += n_c
+        self.mask: npt.NDArray[np.bool_] = (
+            np.concatenate(masks) if masks else np.zeros(0, dtype=bool)
+        )
+        self.active = bool(np.any(self.mask))
+        self._layers = list(problem.ineq)
+
+    def per_layer(
+        self, z: npt.NDArray[np.float64]
+    ) -> list[npt.NDArray[np.float64] | None]:
+        """Split the row slacks into ``build_hessian_system``'s per-layer form.
+
+        Parameters
+        ----------
+         z : npt.NDArray[np.float64]
+            Row slacks, of length m.
+
+        Returns
+        -------
+         slacks : list[npt.NDArray[np.float64] | None]
+            Each soft layer's slice of z; ``None`` for a layer on the usual path.
+
+        """
+        return [None if sl is None else z[sl] for sl in self.slices]
+
+    def domain_step(
+        self, x: npt.NDArray[np.float64], dx: npt.NDArray[np.float64]
+    ) -> float:
+        """Return the largest step keeping x in the domain of every soft layer.
+
+        Parameters
+        ----------
+         x : npt.NDArray[np.float64]
+            Primal iterate, of length M.
+         dx : npt.NDArray[np.float64]
+            Primal direction, of length M.
+
+        Returns
+        -------
+         alpha : float
+            The smallest ``slack_max_step`` over the soft layers; inf when none bounds
+            the step.
+
+        """
+        return min(
+            (
+                layer.slack_max_step(x, dx)
+                for layer, sl in zip(self._layers, self.slices, strict=True)
+                if sl is not None
+            ),
+            default=math.inf,
+        )
+
+
+@dataclass(frozen=True)
+class _SoftStep:
+    """The slack-form rows at one iterate, for the step computation.
+
+    With z the row slacks (z_i = -f_i(x) on a row on the strictly feasible path, the
+    carried s_i on a soft row) and r_p the primal residual (f_i(x) + s_i on a soft row,
+    zero elsewhere), the Newton step solves
+       H Δx + G^T Δλ (+ A^T Δν) = -r_dual,
+       Δz = -G Δx - r_p,
+       λ ∘ Δz + z ∘ Δλ = -r_cent.
+    The step code is written for strictly feasible rows, in f = -z. It serves both
+    kinds unchanged when it is given f = -z and its centering right-hand side carries
+    λ ∘ r_p (``solve_rhs``), and when its slack direction is Δz = -G Δx - r_p
+    (``delta_z``). A trial point's slacks advance linearly on the soft rows and are
+    re-evaluated on the others (``trial``). Every soft-row slack and multiplier stays
+    positive by the fraction-to-boundary rule; only the other rows need f(x) < 0.
+
+    Fields
+    ------
+     rows : _SlackRows
+        Which rows are soft.
+     z : npt.NDArray[np.float64]
+        Row slacks at the iterate, of length m, positive.
+     r_p : npt.NDArray[np.float64]
+        Primal residual f(x) + z on the soft rows, zero elsewhere, of length m.
+
+    """
+
+    rows: _SlackRows
+    z: npt.NDArray[np.float64]
+    r_p: npt.NDArray[np.float64]
+
+    @classmethod
+    def at(
+        cls,
+        rows: _SlackRows,
+        f: npt.NDArray[np.float64],
+        carried: npt.NDArray[np.float64],
+    ) -> _SoftStep:
+        """Build the slack state from the constraint values and the carried slacks.
+
+        Parameters
+        ----------
+         rows : _SlackRows
+            Which rows are soft.
+         f : npt.NDArray[np.float64]
+            Constraint values at the iterate, of length m.
+         carried : npt.NDArray[np.float64]
+            Row slacks carried from the last step, of length m; read on the soft rows.
+
+        Returns
+        -------
+         soft : _SoftStep
+            The slack state.
+
+        """
+        z = np.where(rows.mask, carried, -f)
+        return cls(rows=rows, z=z, r_p=np.where(rows.mask, f + z, 0.0))
+
+    def solve_rhs(
+        self, lmbda: npt.NDArray[np.float64], e_cent: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        """Return the centering right-hand side the step code's elimination needs.
+
+        Parameters
+        ----------
+         lmbda : npt.NDArray[np.float64]
+            Inequality duals λ, of length m.
+         e_cent : npt.NDArray[np.float64]
+            The target of λ ∘ Δz + z ∘ Δλ, of length m.
+
+        Returns
+        -------
+         e_cent : npt.NDArray[np.float64]
+            ``e_cent`` plus λ ∘ r_p.
+
+        """
+        return e_cent + lmbda * self.r_p
+
+    def target(
+        self, lmbda: npt.NDArray[np.float64], sigma_mu: float, mu: float
+    ) -> npt.NDArray[np.float64] | float:
+        """Return the corrector's complementarity target, floored on the soft rows.
+
+        Mehrotra's target σ μ lets a soft row's slack fall far below its residual:
+        the affine step drives it to the boundary while f(x) + z is still large, and
+        once z_i ≪ |r_p,i| the elimination by z_i loses Δλ_i to cancellation. On a
+        soft row the target is raised to
+           min(μ, κ λ_i |r_p,i|),   κ = ``_SOFT_TARGET_FACTOR``,
+        which holds z_i near κ |r_p,i| and vanishes with the residual.
+
+        Parameters
+        ----------
+         lmbda : npt.NDArray[np.float64]
+            Inequality duals λ, of length m.
+         sigma_mu : float
+            Mehrotra's target σ μ.
+         mu : float
+            The gap per row μ.
+
+        Returns
+        -------
+         target : npt.NDArray[np.float64] | float
+            The per-row target, of length m.
+
+        """
+        floor = np.minimum(mu, _SOFT_TARGET_FACTOR * lmbda * np.abs(self.r_p))
+        return np.where(self.rows.mask, np.maximum(sigma_mu, floor), sigma_mu)
+
+    def delta_z(self, g_dx: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Return the slack direction Δz = -G Δx - r_p, given G Δx.
+
+        Parameters
+        ----------
+         g_dx : npt.NDArray[np.float64]
+            The product G Δx, of length m.
+
+        Returns
+        -------
+         dz : npt.NDArray[np.float64]
+            The slack direction, of length m.
+
+        """
+        return -g_dx - self.r_p
+
+    def trial(
+        self,
+        problem: Problem,
+        x: npt.NDArray[np.float64],
+        dx: npt.NDArray[np.float64],
+        dz: npt.NDArray[np.float64],
+        step: float,
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Return the constraint values and row slacks at a trial step.
+
+        Parameters
+        ----------
+         problem : Problem
+            The problem whose layers supply f.
+         x : npt.NDArray[np.float64]
+            Primal iterate, of length M.
+         dx : npt.NDArray[np.float64]
+            Primal direction, of length M.
+         dz : npt.NDArray[np.float64]
+            Slack direction, of length m.
+         step : float
+            Trial step length.
+
+        Returns
+        -------
+         f : npt.NDArray[np.float64]
+            Constraint values at x + step dx, of length m.
+         z : npt.NDArray[np.float64]
+            Row slacks there: z + step dz on the soft rows, -f elsewhere.
+
+        """
+        f = _PrimalDualKernel.concat_constraints(problem, x + step * dx)
+        return f, np.where(self.rows.mask, self.z + step * dz, -f)
+
+    def admissible(
+        self, f: npt.NDArray[np.float64], z: npt.NDArray[np.float64]
+    ) -> bool:
+        """Test a trial point: every slack positive, and the hard rows f < 0.
+
+        Parameters
+        ----------
+         f : npt.NDArray[np.float64]
+            Constraint values at the trial point, of length m.
+         z : npt.NDArray[np.float64]
+            Row slacks at the trial point, of length m.
+
+        Returns
+        -------
+         ok : bool
+            True when the trial point may be taken.
+
+        """
+        if not (
+            np.all(np.isfinite(f)) and np.all(z > 0) and np.all(f[~self.rows.mask] < 0)
+        ):
+            return False
+        cap = _SOFT_RESIDUAL_GROWTH * max(
+            float(np.linalg.norm(self.r_p)),
+            float(np.linalg.norm(self.z[self.rows.mask])),
+        )
+        return self.residual_sq(f, z) <= cap * cap
+
+    def residual_sq(
+        self, f: npt.NDArray[np.float64], z: npt.NDArray[np.float64]
+    ) -> float:
+        """Return ‖r_p‖^2 at a trial point, the soft rows' share of the KKT residual.
+
+        Parameters
+        ----------
+         f : npt.NDArray[np.float64]
+            Constraint values at the trial point, of length m.
+         z : npt.NDArray[np.float64]
+            Row slacks at the trial point, of length m.
+
+        Returns
+        -------
+         r_sq : float
+            The squared norm of f + z over the soft rows.
+
+        """
+        r = (f + z)[self.rows.mask]
+        return float(np.dot(r, r))
 
 
 def _clamp_dual_after_update(
@@ -489,6 +800,152 @@ def _pd_scales(
         return gap, dual, 1.0
     row_scale = np.asarray(abs(A) @ np.abs(x), dtype=np.float64)
     return gap, dual, _primal_scale(outer, b, row_scale)
+
+
+def _soft_scale(outer: OuterSettings, soft: _SoftStep) -> float:
+    """Return the scale of the slack-form rows' residual test.
+
+    1 under the default absolute ``objective_scale`` (``None``); otherwise
+    max(1, ‖z‖_∞) over the soft rows, the size of the constraint values the residual
+    f(x) + z is measured against.
+
+    Parameters
+    ----------
+     outer : OuterSettings
+        The settings carrying ``objective_scale``.
+     soft : _SoftStep
+        The slack-form rows at the iterate.
+
+    Returns
+    -------
+     scale : float
+        The residual scale, at least 1.
+
+    """
+    if outer.objective_scale is None:
+        return 1.0
+    return max(1.0, float(np.max(soft.z[soft.rows.mask], initial=0.0)))
+
+
+class _FeasibleAnchor:
+    """The latest strictly feasible iterate, the far end of the final pull-back.
+
+    The slack-form rows (``_SlackRows``) end with f_i(x) = r_i - z_i, where the
+    residual r_i is below the tolerance but of either sign, so an active curved row
+    can finish a rounding-scale distance outside its constraint. For θ in (0, 1] the
+    point
+       x_θ = (1 - θ) x + θ x_F
+    satisfies f_i(x_θ) ≤ (1 - θ) f_i(x) + θ f_i(x_F) by convexity, which is negative
+    once θ > f_i(x) / (f_i(x) - f_i(x_F)) on every violated row; convexity of f0
+    bounds what the move costs by θ (f0(x_F) - f0(x)). The loops count that bound in
+    their gap test (``cost``), so a converged iterate pays at most the tolerance for
+    its strict feasibility (``pull_back``).
+
+    Parameters
+    ----------
+     problem : Problem
+        The problem, with an objective.
+     x : npt.NDArray[np.float64]
+        A strictly feasible point, of length M.
+
+    """
+
+    def __init__(self, problem: Problem, x: npt.NDArray[np.float64]) -> None:
+        self._problem = problem
+        self.x = x
+        self._f = _PrimalDualKernel.concat_constraints(problem, x)
+        self._f0: float | None = None
+
+    def offer(self, x: npt.NDArray[np.float64], f: npt.NDArray[np.float64]) -> None:
+        """Keep an iterate as the anchor when it is strictly feasible.
+
+        Parameters
+        ----------
+         x : npt.NDArray[np.float64]
+            The iterate, of length M.
+         f : npt.NDArray[np.float64]
+            Constraint values at ``x``, of length m.
+
+        """
+        if np.all(f < 0):
+            self.x, self._f, self._f0 = x, f, None
+
+    def _theta(self, f: npt.NDArray[np.float64]) -> float:
+        """Return 1.1 times the smallest θ that clears every violated row; 0 if none.
+
+        Parameters
+        ----------
+         f : npt.NDArray[np.float64]
+            Constraint values at the point to pull back, of length m.
+
+        Returns
+        -------
+         theta : float
+            The starting θ, in [0, 1].
+
+        """
+        violated = ~(f < 0)
+        if not np.any(violated):
+            return 0.0
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ratios = f[violated] / (f[violated] - self._f[violated])
+        if not np.all(np.isfinite(ratios)):
+            return 1.0
+        return min(max(1.1 * float(np.max(ratios)), float(np.finfo(float).eps)), 1.0)
+
+    def cost(self, x: npt.NDArray[np.float64], f: npt.NDArray[np.float64]) -> float:
+        """Bound what pulling ``x`` back would cost in objective.
+
+        Parameters
+        ----------
+         x : npt.NDArray[np.float64]
+            The iterate, of length M.
+         f : npt.NDArray[np.float64]
+            Constraint values at ``x``, of length m.
+
+        Returns
+        -------
+         cost : float
+            θ max(0, f0(x_F) - f0(x)); zero when ``x`` is strictly feasible.
+
+        """
+        theta = self._theta(f)
+        if theta == 0.0:
+            return 0.0
+        obj = none_throws(self._problem.obj)
+        if self._f0 is None:
+            self._f0 = float(obj.evaluate(self.x))
+        return theta * max(0.0, self._f0 - float(obj.evaluate(x)))
+
+    def pull_back(self, x: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Move ``x`` toward the anchor until it is strictly feasible.
+
+        Starts from ``_theta`` and doubles θ, against rounding, until x_θ is
+        strictly feasible.
+
+        Parameters
+        ----------
+         x : npt.NDArray[np.float64]
+            The final iterate, of length M.
+
+        Returns
+        -------
+         x : npt.NDArray[np.float64]
+            ``x`` when already strictly feasible; otherwise the first strictly feasible
+            x_θ found, and the anchor itself if no shorter move is.
+
+        """
+        f = _PrimalDualKernel.concat_constraints(self._problem, x)
+        theta = self._theta(f)
+        if theta == 0.0:
+            return x
+        while theta < 1.0:
+            candidate = (1.0 - theta) * x + theta * self.x
+            f_candidate = _PrimalDualKernel.concat_constraints(self._problem, candidate)
+            if np.all(f_candidate < 0):
+                return candidate
+            theta = min(2.0 * theta, 1.0)
+        return self.x.copy()
 
 
 def _certify_pd_status(
@@ -1003,6 +1460,12 @@ class PrimalDualSolver(Solver):
         )
         # Levenberg damping, carried across iterations; 0 = exact Newton step.
         damping = 0.0
+        # Slack-form rows (#80): their slacks start at -f(x0), as x0 is strictly
+        # feasible. The latest strictly feasible iterate is the far end of the
+        # final pull-back.
+        rows = _SlackRows(problem)
+        carried = -_PrimalDualKernel.concat_constraints(problem, x)
+        anchor = _FeasibleAnchor(problem, x)
 
         surrogate_gaps: list[float] = []
         step_sizes: list[float] = []
@@ -1050,25 +1513,54 @@ class PrimalDualSolver(Solver):
                 # status=2 exit across all three solver paths.
                 trace.on_early_stop(nit + 1)
                 break
-            f = _PrimalDualKernel.concat_constraints(problem, x)
+            f_true = _PrimalDualKernel.concat_constraints(problem, x)
+            # On slack-form rows the step code sees f = -z, the carried slacks, and
+            # their residual f(x) + z is the primal residual; elsewhere f is f(x).
+            soft = _SoftStep.at(rows, f_true, carried) if rows.active else None
+            f = f_true if soft is None else -soft.z
+            if soft is not None:
+                anchor.offer(x, f_true)
             r_dual = self._compute_r_dual(problem, x, lmbda)
 
             eta = float(-np.dot(f, lmbda))
+            # A soft row's residual r_p is in constraint units: λ^T |r_p| is its share
+            # of the gap the dual value certifies, -λ^T f(x) = λ^T z - λ^T r_p, and
+            # the final pull-back to strict feasibility costs up to anchor.cost.
+            gap = (
+                eta
+                if soft is None
+                else eta
+                + float(np.dot(lmbda, np.abs(soft.r_p)))
+                + anchor.cost(x, f_true)
+            )
             dual_norm = float(np.linalg.norm(r_dual))
-            residual_norm = float(np.sqrt(dual_norm * dual_norm + eta * eta))
+            pri_norm = 0.0 if soft is None else float(np.linalg.norm(soft.r_p))
+            residual_norm = float(
+                np.sqrt(dual_norm * dual_norm + eta * eta + pri_norm * pri_norm)
+            )
             surrogate_gaps.append(eta)
             dual_residual_norms.append(dual_norm)
-            primal_residual_norms.append(0.0)  # no equality constraints
+            primal_residual_norms.append(pri_norm)
             gap_scale, dual_scale, _ = _pd_scales(settings.outer, problem, x)
+            pri_scale = 1.0 if soft is None else _soft_scale(settings.outer, soft)
 
             if eta <= 0.0:
-                status = 0 if dual_norm < outer_tol * dual_scale else 1
+                status = (
+                    0
+                    if dual_norm < outer_tol * dual_scale
+                    and pri_norm < outer_tol * pri_scale
+                    else 1
+                )
                 message = (
                     f"Iteration stopped at non-positive surrogate gap ({eta:.3e})."
                 )
                 break
 
-            if eta < outer_tol * gap_scale and dual_norm < outer_tol * dual_scale:
+            if (
+                gap < outer_tol * gap_scale
+                and dual_norm < outer_tol * dual_scale
+                and pri_norm < outer_tol * pri_scale
+            ):
                 status = 0
                 message = (
                     f"converged: surrogate gap {eta:.3e} and ||r_dual|| "
@@ -1082,7 +1574,10 @@ class PrimalDualSolver(Solver):
             # than the last, which is not the same thing once dual feasibility
             # starts drifting back up.
             if stall.observe(
-                max(eta / gap_scale, dual_norm / dual_scale), nit, x, lmbda
+                max(gap / gap_scale, dual_norm / dual_scale, pri_norm / pri_scale),
+                nit,
+                x,
+                lmbda,
             ):
                 status = 1
                 message = (
@@ -1130,6 +1625,7 @@ class PrimalDualSolver(Solver):
                     tau_min=tau_min,
                     damping=damping,
                     lm=lm,
+                    soft=soft,
                 )
             except NewtonStepError as e:
                 # Near a degenerate optimum the Newton system can break down
@@ -1156,7 +1652,7 @@ class PrimalDualSolver(Solver):
                     adapter,
                     x,
                     info.ray_candidate,
-                    float(np.max(f, initial=0.0)),
+                    float(np.max(f_true, initial=0.0)),
                     outer_tol,
                 )
                 if direction is not None:
@@ -1166,6 +1662,8 @@ class PrimalDualSolver(Solver):
                     )
                     break
             step_sizes.append(info.step)
+            if soft is not None:
+                carried = soft.z + info.step * none_throws(info.delta_s)
             x = x + info.step * info.delta_x
             lmbda = _clamp_dual_after_update(lmbda + info.step * info.delta_lmbda)
             # Post-step KKT residual (at the same ``t``) for the line-search view.
@@ -1180,7 +1678,7 @@ class PrimalDualSolver(Solver):
                 nit=nit,
                 eta=eta,
                 dual_norm=dual_norm,
-                pri_norm=0.0,
+                pri_norm=pri_norm,
                 residual_norm=residual_norm,
                 t=t,
                 step=info.step,
@@ -1235,6 +1733,10 @@ class PrimalDualSolver(Solver):
                 status=SolveStatus.FEASIBLE,
             )
 
+        # A slack-form row can end a rounding-scale step outside its constraint;
+        # move x toward the strictly feasible start until every row holds.
+        if rows.active and direction is None:
+            x = anchor.pull_back(x)
         # Surrogate-gap proxy at the solution (r_dual and r_primal not re-evaluated).
         f_final = _PrimalDualKernel.concat_constraints(problem, x)
         eta_final = float(-np.dot(f_final, lmbda))
@@ -1419,6 +1921,7 @@ class PrimalDualSolver(Solver):
         x: npt.NDArray[np.float64],
         lmbda: npt.NDArray[np.float64],
         f: npt.NDArray[np.float64],
+        soft: _SoftStep | None = None,
     ) -> MatrixSystem:
         """Assemble the undamped modified Hessian H_pd at an iterate.
 
@@ -1438,7 +1941,10 @@ class PrimalDualSolver(Solver):
          lmbda : npt.NDArray[np.float64]
             Inequality duals λ, of length m.
          f : npt.NDArray[np.float64]
-            Constraint values at ``x``, of length m.
+            Constraint values at ``x``, of length m; with ``soft``, -z.
+         soft : _SoftStep | None
+            The slack-form rows, whose weights are λ_i / s_i (see ``_SlackRows``);
+            ``None`` when every row is on the strictly feasible path.
 
         Returns
         -------
@@ -1453,7 +1959,11 @@ class PrimalDualSolver(Solver):
         """
         _PrimalDualKernel.validate_pd_iterate(lmbda, f)
         return problem.build_hessian_system(
-            x, none_throws(problem.obj).at(x), 1.0, lmbda
+            x,
+            none_throws(problem.obj).at(x),
+            1.0,
+            lmbda,
+            slacks=None if soft is None else soft.rows.per_layer(soft.z),
         )
 
     @staticmethod
@@ -1661,6 +2171,7 @@ class PrimalDualSolver(Solver):
         gamma: float,
         beta: float,
         min_step: float,
+        soft: _SoftStep | None = None,
     ) -> float | None:
         """Choose a fraction-to-boundary step that keeps every constraint negative.
 
@@ -1699,6 +2210,11 @@ class PrimalDualSolver(Solver):
             Shrink factor of the search.
          min_step : float
             Step below which the search stops shrinking.
+         soft : _SoftStep | None
+            The slack-form rows, with ``f`` = -z. Their slacks move along
+            Δz = -G dx - r_p, the step is also capped at γ times the soft layers'
+            domain step, and a trial point is taken when every slack is positive and
+            only the other rows have f < 0 (``_SoftStep.admissible``).
 
         Returns
         -------
@@ -1715,18 +2231,34 @@ class PrimalDualSolver(Solver):
         Wright, Stephen J., Primal-Dual Interior-Point Methods, SIAM, 1997.
 
         """
-        ds = -_PrimalDualKernel.g_times(problem, x, dx)  # change in slacks s = -f
+        g_dx = _PrimalDualKernel.g_times(problem, x, dx)
+        ds = -g_dx if soft is None else soft.delta_z(g_dx)  # change in slacks s = -f
+        if soft is not None:
+            gamma = min(gamma, _SOFT_BOUNDARY_FACTOR_MAX)
         step = gamma * min(
             fraction_to_boundary(-f, ds),
             fraction_to_boundary(lmbda, dlam),
         )
+        if soft is not None:
+            step = min(step, gamma * soft.rows.domain_step(x, dx))
+
+        def admissible(alpha: float) -> bool:
+            if soft is None:
+                return bool(
+                    np.all(
+                        _PrimalDualKernel.concat_constraints(problem, x + alpha * dx)
+                        < 0
+                    )
+                )
+            return soft.admissible(*soft.trial(problem, x, dx, ds, alpha))
+
         while step > min_step:
-            if np.all(_PrimalDualKernel.concat_constraints(problem, x + step * dx) < 0):
+            if admissible(step):
                 return step
             step *= beta
         # Final check at the floored step (loop-exhausted) or the sub-min_step
         # gamma cap (loop skipped): accept it if feasible, else give up (None).
-        if np.all(_PrimalDualKernel.concat_constraints(problem, x + step * dx) < 0):
+        if admissible(step):
             return step
         return None
 
@@ -1797,6 +2329,7 @@ class PrimalDualSolver(Solver):
         tau_min: float,
         damping: float,
         lm: LevenbergSettings,
+        soft: _SoftStep | None = None,
     ) -> _PdStepInfo:
         """Take one safeguarded Mehrotra step on a problem without equalities.
 
@@ -1837,6 +2370,9 @@ class PrimalDualSolver(Solver):
             Damping carried from the previous iteration.
          lm : LevenbergSettings
             The damping schedule.
+         soft : _SoftStep | None
+            The slack-form rows (``_SlackRows``); ``f`` is then -z. ``None`` when every
+            row is on the strictly feasible path.
 
         Returns
         -------
@@ -1865,7 +2401,7 @@ class PrimalDualSolver(Solver):
             ],
         ]:
             if not undamped:
-                undamped.append(self._pd_hessian(problem, x, lmbda, f))
+                undamped.append(self._pd_hessian(problem, x, lmbda, f, soft))
             reduced = self._build_pd_solve(
                 problem, x, lmbda, f, current, hessian=undamped[0]
             )
@@ -1879,6 +2415,8 @@ class PrimalDualSolver(Solver):
                 npt.NDArray[np.float64],
                 npt.NDArray[np.float64],
             ]:
+                if soft is not None:
+                    e_cent = soft.solve_rhs(lmbda, e_cent)
                 delta_x, delta_lmbda = self._direction_from_rcent(
                     problem, x, lmbda, f, -e_dual, -e_cent, reduced
                 )
@@ -1907,6 +2445,7 @@ class PrimalDualSolver(Solver):
             damping=damping,
             lm=lm,
             singular_scale=_SINGULAR_DAMPING,
+            soft=soft,
         )
 
     def _safeguarded_mehrotra_step(
@@ -1946,6 +2485,7 @@ class PrimalDualSolver(Solver):
         damping: float,
         lm: LevenbergSettings,
         singular_scale: float,
+        soft: _SoftStep | None = None,
     ) -> _PdStepInfo:
         """Take one Mehrotra predictor-corrector step, safeguarded and damped.
 
@@ -2040,6 +2580,11 @@ class PrimalDualSolver(Solver):
             The damping schedule.
          singular_scale : float
             Factor on the initial damping after a failed factorization from zero.
+         soft : _SoftStep | None
+            The slack-form rows (``_SlackRows``), with ``f`` = -z: their residual r_p
+            joins r_pri in the ratio test and the centering fallback, and their
+            slacks, not f, bound the step. ``None`` when every row is on the strictly
+            feasible path.
 
         Returns
         -------
@@ -2068,10 +2613,12 @@ class PrimalDualSolver(Solver):
         _PrimalDualKernel.validate_pd_iterate(lmbda, f)
         gamma = mehrotra_boundary_factor(eta, lmbda.size, tau_min)
         x_scale = max(1.0, float(np.linalg.norm(x)))
+        r_soft_sq = 0.0 if soft is None else float(np.dot(soft.r_p, soft.r_p))
         r_norm0 = math.sqrt(
             float(
                 np.dot(r_dual, r_dual) + np.dot(r_cent, r_cent) + np.dot(r_pri, r_pri)
             )
+            + r_soft_sq
         )
         m = max(lmbda.size, 1)
         s = -f
@@ -2084,6 +2631,10 @@ class PrimalDualSolver(Solver):
         ) -> float:
             if step is None:
                 return math.inf
+            if soft is not None:
+                dz = soft.delta_z(_PrimalDualKernel.g_times(problem, x, delta_x))
+                _, z_trial = soft.trial(problem, x, delta_x, dz, step)
+                return float(np.dot(z_trial, lmbda + step * delta_lmbda))
             f_trial = _PrimalDualKernel.concat_constraints(problem, x + step * delta_x)
             return float(-np.dot(f_trial, lmbda + step * delta_lmbda))
 
@@ -2092,13 +2643,19 @@ class PrimalDualSolver(Solver):
             delta_x: npt.NDArray[np.float64],
             delta_lmbda: npt.NDArray[np.float64],
         ) -> bool:
+            if soft is not None:
+                # In slack form the gap may rise while the residual falls (the first
+                # step off a feasible start trades f(x) + z for the objective), so
+                # only an inadmissible step falls back.
+                return step is None
             return not trial_gap(step, delta_x, delta_lmbda) <= eta
 
         for attempt in range(lm.max_attempts):
             try:
                 solve = build(damping)
                 dx_aff, dlam_aff, _ = solve(-r_dual, lmbda * f, -r_pri)
-                ds_aff = -_PrimalDualKernel.g_times(problem, x, dx_aff)
+                g_dx_aff = _PrimalDualKernel.g_times(problem, x, dx_aff)
+                ds_aff = -g_dx_aff if soft is None else soft.delta_z(g_dx_aff)
                 a_pri = fraction_to_boundary(s, ds_aff)
                 a_dual = fraction_to_boundary(lmbda, dlam_aff)
                 mu_aff = (
@@ -2106,7 +2663,10 @@ class PrimalDualSolver(Solver):
                 )
                 sigma = min(max((mu_aff / mu) ** 3 if mu > 0.0 else 0.0, 0.0), 1.0)
                 cross = dlam_aff * ds_aff
-                r_cent_cor = -lmbda * f - sigma * mu + cross
+                target = (
+                    sigma * mu if soft is None else soft.target(lmbda, sigma * mu, mu)
+                )
+                r_cent_cor = -lmbda * f - target + cross
                 delta_x, delta_lmbda, delta_nu = solve(-r_dual, -r_cent_cor, -r_pri)
             except NewtonStepError:
                 damping = (
@@ -2127,15 +2687,24 @@ class PrimalDualSolver(Solver):
             mehrotra_dx = delta_x
             kind: Literal["mehrotra", "scaled", "centering"] = "mehrotra"
             step = self._feasible_step(
-                problem, x, f, delta_x, lmbda, delta_lmbda, gamma, beta, min_step
+                problem, x, f, delta_x, lmbda, delta_lmbda, gamma, beta, min_step, soft
             )
             a_aff = min(a_pri, a_dual)
             if rejected(step, delta_x, delta_lmbda) and a_aff < 1.0:
                 kind = "scaled"
-                r_cent_cor = -lmbda * f - sigma * mu + a_aff * cross
+                r_cent_cor = -lmbda * f - target + a_aff * cross
                 delta_x, delta_lmbda, delta_nu = solve(-r_dual, -r_cent_cor, -r_pri)
                 step = self._feasible_step(
-                    problem, x, f, delta_x, lmbda, delta_lmbda, gamma, beta, min_step
+                    problem,
+                    x,
+                    f,
+                    delta_x,
+                    lmbda,
+                    delta_lmbda,
+                    gamma,
+                    beta,
+                    min_step,
+                    soft,
                 )
             if rejected(step, delta_x, delta_lmbda):
                 kind = "centering"
@@ -2165,6 +2734,7 @@ class PrimalDualSolver(Solver):
                         beta=beta,
                         min_step=min_step,
                         tau_min=tau_min,
+                        soft=soft,
                     )
                 except NewtonStepError:
                     step = None
@@ -2173,6 +2743,11 @@ class PrimalDualSolver(Solver):
                     problem, x, lmbda, f, r_dual, r_cent, damping, x_scale, lm
                 )
                 continue
+            delta_s = (
+                None
+                if soft is None
+                else soft.delta_z(_PrimalDualKernel.g_times(problem, x, delta_x))
+            )
             rho: float | None = None
             next_damping = 0.0
             if damping > 0.0:
@@ -2184,6 +2759,11 @@ class PrimalDualSolver(Solver):
                     a_eq,
                     b_eq,
                     t,
+                    slacks=(
+                        None
+                        if soft is None
+                        else (soft.rows, soft.z + step * none_throws(delta_s))
+                    ),
                 )
                 # Gain ratio against the *damped* linear model (issue #23): the damped
                 # step leaves (1 - s) r_dual - s δ Δx in the dual block, the step's own
@@ -2197,7 +2777,7 @@ class PrimalDualSolver(Solver):
                         np.dot(r_dual_model, r_dual_model)
                         + np.dot(r_cent_model, r_cent_model)
                     )
-                    + (1.0 - step) ** 2 * float(np.dot(r_pri, r_pri))
+                    + (1.0 - step) ** 2 * (float(np.dot(r_pri, r_pri)) + r_soft_sq)
                 )
                 predicted = r_norm0 - r_norm_model
                 rho = (r_norm0 - r_norm_new) / predicted if predicted > 0.0 else 0.0
@@ -2214,6 +2794,7 @@ class PrimalDualSolver(Solver):
                 delta_nu=delta_nu,
                 mehrotra_delta_x=mehrotra_dx,
                 kind=kind,
+                delta_s=delta_s,
             )
 
         raise NewtonStepError(
@@ -2411,6 +2992,10 @@ class PrimalDualSolver(Solver):
         )
         # Levenberg damping, carried across iterations; 0 = exact Newton step.
         damping = 0.0
+        # Slack-form rows (#80), as in ``_run``.
+        rows = _SlackRows(problem)
+        carried = -_PrimalDualKernel.concat_constraints(problem, x)
+        anchor = _FeasibleAnchor(problem, x)
 
         surrogate_gaps: list[float] = []
         step_sizes: list[float] = []
@@ -2454,7 +3039,11 @@ class PrimalDualSolver(Solver):
                 # PrimalDualSolver._run) for cross-path observability parity.
                 trace.on_early_stop(nit + 1)
                 break
-            f = _PrimalDualKernel.concat_constraints(problem, x)
+            f_true = _PrimalDualKernel.concat_constraints(problem, x)
+            soft = _SoftStep.at(rows, f_true, carried) if rows.active else None
+            f = f_true if soft is None else -soft.z
+            if soft is not None:
+                anchor.offer(x, f_true)
             grad_residual_inequality = _PrimalDualKernel.gradient_residual(
                 problem, x, lmbda
             )
@@ -2467,8 +3056,21 @@ class PrimalDualSolver(Solver):
             r_pri = A_eq @ x - b_eq
 
             eta = float(-np.dot(f, lmbda))
+            # A soft row's residual r_p is in constraint units: λ^T |r_p| is its share
+            # of the gap the dual value certifies, -λ^T f(x) = λ^T z - λ^T r_p, and
+            # the final pull-back to strict feasibility costs up to anchor.cost.
+            gap = (
+                eta
+                if soft is None
+                else eta
+                + float(np.dot(lmbda, np.abs(soft.r_p)))
+                + anchor.cost(x, f_true)
+            )
             dual_norm = float(np.linalg.norm(r_dual))
-            pri_norm = float(np.linalg.norm(r_pri))
+            # The slack-form rows' residual f(x) + z joins the equality residual.
+            pri_norm = float(
+                np.linalg.norm(r_pri if soft is None else np.r_[r_pri, soft.r_p])
+            )
             residual_norm = float(
                 np.sqrt(dual_norm * dual_norm + eta * eta + pri_norm * pri_norm)
             )
@@ -2492,7 +3094,7 @@ class PrimalDualSolver(Solver):
                 break
 
             if (
-                eta < outer_tol * gap_scale
+                gap < outer_tol * gap_scale
                 and dual_norm < outer_tol * dual_scale
                 and pri_norm < outer_tol * pri_scale
             ):
@@ -2502,7 +3104,7 @@ class PrimalDualSolver(Solver):
             # Same stall guard as the inequality-only path (see ``_StallWatch``),
             # over the three quantities this loop must drive down together.
             if stall.observe(
-                max(eta / gap_scale, dual_norm / dual_scale, pri_norm / pri_scale),
+                max(gap / gap_scale, dual_norm / dual_scale, pri_norm / pri_scale),
                 nit,
                 x,
                 lmbda,
@@ -2545,6 +3147,7 @@ class PrimalDualSolver(Solver):
                     tau_min=tau_min,
                     damping=damping,
                     lm=lm,
+                    soft=soft,
                 )
             except NewtonStepError as e:
                 # Same fallback as the inequality-only path (see ``_run``).
@@ -2566,7 +3169,7 @@ class PrimalDualSolver(Solver):
                     adapter,
                     x,
                     info.ray_candidate,
-                    max(float(np.max(f, initial=0.0)), pri_norm),
+                    max(float(np.max(f_true, initial=0.0)), pri_norm),
                     outer_tol,
                 )
                 if direction is not None:
@@ -2578,6 +3181,8 @@ class PrimalDualSolver(Solver):
             damping = info.next_damping
             step = info.step
             step_sizes.append(step)
+            if soft is not None:
+                carried = soft.z + step * none_throws(info.delta_s)
             x = x + step * info.delta_x
             lmbda = _clamp_dual_after_update(lmbda + step * info.delta_lmbda)
             nu = nu + step * info.delta_nu
@@ -2632,6 +3237,9 @@ class PrimalDualSolver(Solver):
                 status=SolveStatus.FEASIBLE,
             )
 
+        # Pull a slack-form row's rounding-scale violation back inside (see ``_run``).
+        if rows.active and direction is None:
+            x = anchor.pull_back(x)
         # Surrogate-gap proxy at the solution (r_dual and r_primal not re-evaluated).
         f_final = _PrimalDualKernel.concat_constraints(problem, x)
         eta_final = float(-np.dot(f_final, lmbda))
@@ -2922,6 +3530,7 @@ class PrimalDualSolver(Solver):
         beta: float,
         min_step: float,
         tau_min: float,
+        soft: _SoftStep | None = None,
     ) -> float:
         """Choose a step by the residual line search, r_pri included when p > 0.
 
@@ -2980,6 +3589,11 @@ class PrimalDualSolver(Solver):
             Step below which the search stops shrinking.
          tau_min : float
             Floor τ_min of the Mehrotra boundary factor.
+         soft : _SoftStep | None
+            The slack-form rows. Stage 1 also caps the step at the same fraction of the
+            boundary on their slacks and of the soft layers' domain step, stage 2 tests
+            ``_SoftStep.admissible`` in place of f < 0, and stage 3 counts their
+            residual f + z alongside r_pri, with r_cent = λ ∘ z - 1 / t.
 
         Returns
         -------
@@ -3000,11 +3614,36 @@ class PrimalDualSolver(Solver):
         """
         # Stage 1: Mehrotra fraction-to-boundary cap on dual positivity.
         s = mehrotra_step_cap(lmbda, delta_lmbda, eta, tau_min)
+        dz: npt.NDArray[np.float64] | None = None
+        if soft is not None:
+            dz = soft.delta_z(_PrimalDualKernel.g_times(problem, x, delta_x))
+            gamma = min(
+                mehrotra_boundary_factor(eta, lmbda.size, tau_min),
+                _SOFT_BOUNDARY_FACTOR_MAX,
+            )
+            s = min(
+                gamma * fraction_to_boundary(lmbda, delta_lmbda),
+                gamma * fraction_to_boundary(soft.z, dz),
+                gamma * soft.rows.domain_step(x, delta_x),
+            )
+
+        def admissible(s_trial: float) -> bool:
+            if soft is None:
+                return bool(
+                    np.all(
+                        _PrimalDualKernel.concat_constraints(
+                            problem, x + s_trial * delta_x
+                        )
+                        < 0
+                    )
+                )
+            return soft.admissible(
+                *soft.trial(problem, x, delta_x, none_throws(dz), s_trial)
+            )
 
         # Stage 2: primal-feasibility shrink on inequality.
         while s > min_step:
-            f_trial = _PrimalDualKernel.concat_constraints(problem, x + s * delta_x)
-            if np.all(f_trial < 0):
+            if admissible(s):
                 break
             s *= beta
         if s <= min_step:
@@ -3012,8 +3651,7 @@ class PrimalDualSolver(Solver):
             # iterate is actually feasible before returning, so the silent-NaN
             # propagation through ``pd_weights = lmbda / (-f)`` is caught at
             # the cause site rather than far downstream.
-            f_trial = _PrimalDualKernel.concat_constraints(problem, x + s * delta_x)
-            if not np.all(f_trial < 0):
+            if not admissible(s):
                 raise NewtonStepError(
                     f"BTLS could not maintain primal feasibility at "
                     f"s={s:.3e} (min_step={min_step:.3e}); the trial iterate "
@@ -3030,7 +3668,10 @@ class PrimalDualSolver(Solver):
         # ``LineSearch.find_step``'s ``SevereCurvatureError``.
         r_norm = float(
             np.sqrt(
-                np.dot(r_dual, r_dual) + np.dot(r_cent, r_cent) + np.dot(r_pri, r_pri)
+                np.dot(r_dual, r_dual)
+                + np.dot(r_cent, r_cent)
+                + np.dot(r_pri, r_pri)
+                + (0.0 if soft is None else np.dot(soft.r_p, soft.r_p))
             )
         )
 
@@ -3053,24 +3694,36 @@ class PrimalDualSolver(Solver):
             x_trial = x + s_trial * delta_x
             lmbda_trial = lmbda + s_trial * delta_lmbda
             nu_trial = nu + s_trial * delta_nu
-            f_trial = _PrimalDualKernel.concat_constraints(problem, x_trial)
-            # Stage 2 found a strictly feasible step, and by convexity so is every
-            # shorter one -- but not in floating point, at an iterate within rounding
-            # of a bound (x_j ~ 1e-16 against x_j >= 0). Reject such a trial here.
-            if not np.all(f_trial < 0):
-                return math.inf
+            r_soft_sq = 0.0
+            if soft is None:
+                f_trial = _PrimalDualKernel.concat_constraints(problem, x_trial)
+                # Stage 2 found a strictly feasible step, and by convexity so is every
+                # shorter one -- but not in floating point, at an iterate within
+                # rounding of a bound (x_j ~ 1e-16 against x_j >= 0). Reject such a
+                # trial here.
+                if not np.all(f_trial < 0):
+                    return math.inf
+                r_cent_trial = -lmbda_trial * f_trial - 1.0 / t
+            else:
+                f_trial, z_trial = soft.trial(
+                    problem, x, delta_x, none_throws(dz), s_trial
+                )
+                if not soft.admissible(f_trial, z_trial):
+                    return math.inf
+                r_cent_trial = lmbda_trial * z_trial - 1.0 / t
+                r_soft_sq = soft.residual_sq(f_trial, z_trial)
             r_dual_trial = (
                 none_throws(problem.obj).gradient(x_trial)
                 + _PrimalDualKernel.gradient_residual(problem, x_trial, lmbda_trial)
                 + A_eq.T @ nu_trial
             )
-            r_cent_trial = -lmbda_trial * f_trial - 1.0 / t
             r_pri_trial = A_eq @ x_trial - b_eq
             return float(
                 np.sqrt(
                     np.dot(r_dual_trial, r_dual_trial)
                     + np.dot(r_cent_trial, r_cent_trial)
                     + np.dot(r_pri_trial, r_pri_trial)
+                    + r_soft_sq
                 )
             )
 
@@ -3083,9 +3736,7 @@ class PrimalDualSolver(Solver):
             if merit.evaluate(x, s) <= merit.accept_threshold(s):
                 return s
             s *= beta
-        if not np.all(
-            _PrimalDualKernel.concat_constraints(problem, x + s * delta_x) < 0
-        ):
+        if not admissible(s):
             raise NewtonStepError(
                 f"BTLS could not maintain primal feasibility at s={s:.3e}; the "
                 "residual search shrank the step onto a bound within rounding."
@@ -3101,6 +3752,7 @@ class PrimalDualSolver(Solver):
         a_eq: npt.NDArray[np.float64],
         b_eq: npt.NDArray[np.float64],
         t: float,
+        slacks: tuple[_SlackRows, npt.NDArray[np.float64]] | None = None,
     ) -> float:
         """Compute the KKT residual norm ‖(r_dual, r_cent, r_pri)‖ at a fixed t.
 
@@ -3120,6 +3772,10 @@ class PrimalDualSolver(Solver):
             Equality right-hand side b, of length p.
          t : float
             Barrier parameter defining r_cent = -λ ∘ f - 1 / t.
+         slacks : tuple[_SlackRows, npt.NDArray[np.float64]] | None
+            The slack-form rows and the row slacks at x, read on those rows. With
+            them, r_cent = λ ∘ z - 1 / t (z = -f on the other rows) and the soft rows'
+            residual f + z joins r_pri.
 
         Returns
         -------
@@ -3133,11 +3789,22 @@ class PrimalDualSolver(Solver):
             + _PrimalDualKernel.gradient_residual(problem, x, lmbda)
             + a_eq.T @ nu
         )
-        r_cent = -lmbda * f - 1.0 / t
+        r_soft_sq = 0.0
+        if slacks is None:
+            r_cent = -lmbda * f - 1.0 / t
+        else:
+            rows, z_carried = slacks
+            z = np.where(rows.mask, z_carried, -f)
+            r_cent = lmbda * z - 1.0 / t
+            r_soft = (f + z)[rows.mask]
+            r_soft_sq = float(np.dot(r_soft, r_soft))
         r_pri = a_eq @ x - b_eq
         return float(
             np.sqrt(
-                np.dot(r_dual, r_dual) + np.dot(r_cent, r_cent) + np.dot(r_pri, r_pri)
+                np.dot(r_dual, r_dual)
+                + np.dot(r_cent, r_cent)
+                + np.dot(r_pri, r_pri)
+                + r_soft_sq
             )
         )
 
@@ -3162,6 +3829,7 @@ class PrimalDualSolver(Solver):
         tau_min: float,
         damping: float,
         lm: LevenbergSettings,
+        soft: _SoftStep | None = None,
     ) -> _PdStepInfo:
         """Take one safeguarded Mehrotra step on a problem with equality constraints.
 
@@ -3208,6 +3876,9 @@ class PrimalDualSolver(Solver):
             Damping carried from the previous iteration.
          lm : LevenbergSettings
             The damping schedule.
+         soft : _SoftStep | None
+            The slack-form rows (``_SlackRows``); ``f`` is then -z. ``None`` when every
+            row is on the strictly feasible path.
 
         Returns
         -------
@@ -3234,10 +3905,25 @@ class PrimalDualSolver(Solver):
             ],
         ]:
             if not undamped:
-                undamped.append(self._pd_hessian(problem, x, lmbda, f))
-            return self._build_pd_solve_equality(
+                undamped.append(self._pd_hessian(problem, x, lmbda, f, soft))
+            solve = self._build_pd_solve_equality(
                 problem, x, lmbda, f, current, hessian=undamped[0]
             )
+            if soft is None:
+                return solve
+
+            def soft_solve(
+                e_dual: npt.NDArray[np.float64],
+                e_cent: npt.NDArray[np.float64],
+                e_pri: npt.NDArray[np.float64],
+            ) -> tuple[
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+            ]:
+                return solve(e_dual, soft.solve_rhs(lmbda, e_cent), e_pri)
+
+            return soft_solve
 
         return self._safeguarded_mehrotra_step(
             problem,
@@ -3260,4 +3946,5 @@ class PrimalDualSolver(Solver):
             damping=damping,
             lm=lm,
             singular_scale=1.0,
+            soft=soft,
         )

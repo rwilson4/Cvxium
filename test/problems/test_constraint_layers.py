@@ -1523,3 +1523,52 @@ class ObjectiveConstraintLayerMathTest(unittest.TestCase):
         self.assertGreaterEqual(float(layer.constraints(w_far)[0]), 0.0)
         with self.assertRaises(ValueError):
             layer.hessian_contribution(w_far, np.array([1.0]))
+
+
+class SlackFormContributionTest(unittest.TestCase):
+    """``slack_hessian_contribution`` is λ ∇^2 f + (λ / s) ∇f ∇f^T, at any w (#80).
+
+    The slack form lets the primal-dual iterate leave the feasible set, so the
+    contribution is checked at a point outside it, where ``hessian_contribution``
+    refuses.
+    """
+
+    @staticmethod
+    def _layers() -> list[tuple[str, ConstraintLayer, npt.NDArray[np.float64]]]:
+        rng = np.random.default_rng(7)
+        M = 5
+        B = rng.standard_normal((3, M))
+        c = rng.standard_normal(3)
+        R = rng.standard_normal((M, M))
+        Q = R @ R.T + np.eye(M)
+        f = QuadraticObjective(
+            c=rng.standard_normal(M), hessian_contribution=DenseSystem(Q)
+        )
+        return [
+            ("norm", NormConstraintLayer(B=B, c=c, phi=0.1), 2.0 * np.ones(M)),
+            (
+                "squared_norm",
+                SquaredNormConstraintLayer(phi=0.5, dimension=M),
+                np.ones(M),
+            ),
+            ("objective", ObjectiveConstraintLayer(f, upper_bound=-100.0), np.ones(M)),
+        ]
+
+    def test_matches_the_dense_formula_outside_the_feasible_set(self) -> None:
+        lam, s = np.array([0.7]), np.array([1e-3])
+        for name, layer, w in self._layers():
+            with self.subTest(layer=name):
+                self.assertTrue(layer.supports_slack_form)
+                self.assertGreater(float(layer.constraints(w)[0]), 0.0)  # infeasible
+                M = w.size
+                grad = layer.grad_constraints(w)[0]
+                curvature = layer.hessian_curvature(w, lam).multiply(np.eye(M))
+                expected = curvature + (lam[0] / s[0]) * np.outer(grad, grad)
+                got = layer.slack_hessian_contribution(w, lam, s).multiply(np.eye(M))
+                np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12)
+
+    def test_affine_layers_stay_on_the_strictly_feasible_path(self) -> None:
+        layer = BoundsConstraintLayer(lb=0.0, ub=1.0, dimension=3)
+        self.assertFalse(layer.supports_slack_form)
+        with self.assertRaises(NotImplementedError):
+            layer.slack_hessian_contribution(np.zeros(3), np.ones(6), np.ones(6))
