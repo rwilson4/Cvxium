@@ -98,8 +98,12 @@ original model before Cvxium returns `UNBOUNDED`.
 
 ## Conic problems
 
-`HsdSolver` works with a linear objective $c^Tx$, affine equalities
-$Ax=b$, and membership in a product of cones $K$. It looks for
+`HsdSolver` with cones works with a linear objective $c^Tx$, affine
+equalities $Ax=b$, and membership in a product of cones $K$. (Without
+cones it solves an LP or QP stated with affine layers through such a
+form, over the nonnegative orthant, and reports the direction in the
+problem's own variables; check it against the layers as $Gd \le 0$,
+$Ad=0$, and an improving objective.) It looks for
 certificates through a homogeneous self-dual embedding. An improving
 direction satisfies $d\in K$, $Ad=0$, and $c^Td<0$. From any feasible
 point, this direction preserves feasibility and drives the objective

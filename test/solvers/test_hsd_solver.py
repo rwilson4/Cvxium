@@ -880,8 +880,9 @@ class TauCollapseTest(unittest.TestCase):
             self.assertAlmostEqual(rel_pres, float(np.linalg.norm(r_p)) / 2.0 * factor)
             self.assertAlmostEqual(rel_dres, float(np.linalg.norm(r_d)) / 2.0 * factor)
             objective_scale = 1.0 + max(abs(2.0), abs(0.3)) / tau  # c'x, b'y
+            # The total complementarity, n + 1 = 4 times the average.
             self.assertAlmostEqual(
-                mu, embedding.complementarity_gap() * factor**2 / objective_scale
+                mu, 4.0 * embedding.complementarity_gap() * factor**2 / objective_scale
             )
 
 

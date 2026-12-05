@@ -622,7 +622,7 @@ The same `Problem` goes to any solver that supports its shape:
 | `BarrierSolver`    | barrier method (Boyd and Vandenberghe, 2004, section 11.3), nested centering steps     |
 | `PrimalDualSolver` | primal-dual interior-point method (section 11.7), carrying the duals explicitly        |
 | `NewtonSolver`     | Newton's method, for problems with no inequality constraints                           |
-| `HsdSolver`        | homogeneous self-dual method for linear conic programs (section 11); needs no Phase I  |
+| `HsdSolver`        | homogeneous self-dual method for LPs and QPs with affine layers, and conic programs (section 11); needs no Phase I |
 
 `BarrierSolver` is the most general and the best-instrumented default
 (only it supports `on_infeasible="continue"`, section 5c). On problems
@@ -1219,9 +1219,50 @@ is harder to impose as a constraint as the primary.
 
 ## 11. Conic and saddle-point problems
 
-### 11a. Linear conic programs
+### 11a. Linear and quadratic programs, and conic programs
 
-`HsdSolver` solves
+Without a `cones` argument, `HsdSolver` solves a problem stated with
+layers, like the other solvers, provided its objective is linear,
+quadratic, or absent and its inequality layers are affine
+(`BoundsConstraintLayer`, `LinearInequalityConstraintLayer` and its
+subclasses, `ImbalanceConstraintLayer`). It writes the problem over the
+nonnegative orthant (bounds shift the variables, other rows gain
+slacks), solves it, and maps the solution, the layers' multipliers and
+any certificate back, so `result.inequality_multipliers` and
+`result.equality_multipliers` read as for `PrimalDualSolver`. It needs
+no Phase I: on large QPs, where Phase I costs as much as the main solve,
+that makes it the faster choice (RadOptLIB's rt-qp-0062: 35 s against
+71 s for `PrimalDualSolver` with the same layers, issue #66). An
+infeasible or unbounded problem comes back with status `INFEASIBLE` or
+`UNBOUNDED` and a certificate, rather than an exception: Farkas
+multipliers for the layers' rows in `certificate.dual_witness`, or an
+improving direction in the problem's variables in
+`certificate.primal_witness`.
+
+```python
+from cvxium import (
+    BoundsConstraintLayer,
+    DenseSystem,
+    HsdSolver,
+    LinearInequalityConstraintLayer,
+    Problem,
+    QuadraticObjective,
+)
+
+# minimize ||w - 1||^2 / 2 subject to 0 <= w <= 0.8 and w_0 + w_1 <= 1.
+qp = Problem.minimize(
+    QuadraticObjective(c=-np.ones(3), hessian_contribution=DenseSystem(np.eye(3)))
+).subject_to(
+    ineq=[
+        BoundsConstraintLayer(lb=np.zeros(3), ub=np.full(3, 0.8)),
+        LinearInequalityConstraintLayer(np.array([[1.0, 1.0, 0.0]]), cu=np.array([1.0])),
+    ]
+)
+qp_result = qp.solve(solver=HsdSolver())
+np.testing.assert_allclose(qp_result.solution, [0.5, 0.5, 0.8], atol=1e-5)
+```
+
+With `cones`, `HsdSolver` solves
 ```text
 minimize c^T x   subject to   A x = b,   x in K = K_1 x ... x K_q,
 ```

@@ -48,7 +48,7 @@ import scipy.sparse
 
 from ..exceptions import ConeBoundaryError
 from ..problems.cone import Nonneg
-from ..problems.objective import LinearObjective
+from ..problems.objective import LinearObjective, QuadraticObjective
 from ..problems.result import (
     HsdDiagnostics,
     InfeasibilityCertificate,
@@ -58,12 +58,19 @@ from ..problems.result import (
 )
 from ..solvers.optimization import (
     _duals_from,
+    _gap_scale,
     _legacy_solve_status,
 )
 from ..solvers.settings import (
     OptimizationSettings,
+    OuterSettings,
 )
 from ..solvers.solver import Solver
+from .hsd_standard_form import quadratic_matrix
+
+STALL_ITERATIONS: int = 5
+"""Iterations without a new best max(gap, pres, dres) after which the loop stops and
+returns its best iterate, once that iterate meets ``outer.tolerance_soft``."""
 
 if TYPE_CHECKING:
     from ..diagnostics.trace import Trace
@@ -80,7 +87,13 @@ class HsdSolver(Solver):
     Solves
        minimize c^T x   subject to   A x = b,   x ∈ K,
     where the ``Problem`` supplies c (through its ``LinearObjective``) and (A, b)
-    (through its equality constraints, if any), and the solver's cones define K. Builds
+    (through its equality constraints, if any), and the solver's cones define K. Without
+    cones it solves a problem stated with layers instead,
+       minimize f0(w)   subject to   affine inequality layers,   A w = b,
+    with f0 linear, quadratic ((1/2) w^T P w + c^T w) or absent: the problem is written in
+    standard form over the nonnegative orthant (``hsd_standard_form``: bounds shift the
+    variables, other rows gain slacks), solved, and the solution, the layers'
+    multipliers and any certificate are mapped back. Builds
     the homogeneous embedding (``_HsdEmbedding``), runs a path-following loop on it, and
     returns either the recovered solution or an infeasibility or unboundedness
     certificate. Throughout, n = ``problem.dimension`` and p is the number of equality
@@ -92,9 +105,12 @@ class HsdSolver(Solver):
 
     Parameters
     ----------
-     cones : list[Cone]
+     cones : list[Cone] | None
         The cone blocks of K, in the order their coordinates appear in x. Their
-        dimensions must sum to n, or ``solve`` raises ``ValueError``.
+        dimensions must sum to n, or ``solve`` raises ``ValueError``. ``None`` (the
+        default) solves the problem as stated with layers, as above. An
+        ``OptimizationSettings`` here is taken as ``settings``, so that
+        ``HsdSolver(settings)`` reads like the other solvers' constructors.
      settings : OptimizationSettings | None
         Solver settings; ``None`` uses the defaults. The solver reads
         ``outer.tolerance``, ``outer.tolerance_soft``, ``trace`` and
@@ -112,15 +128,25 @@ class HsdSolver(Solver):
 
     def __init__(
         self,
-        cones: list[Cone],
+        cones: list[Cone] | OptimizationSettings | None = None,
         settings: OptimizationSettings | None = None,
         embedding_class: type[_HsdEmbedding] | None = None,
     ) -> None:
+        # ``HsdSolver(settings)`` reads like the other solvers' constructors.
+        if isinstance(cones, OptimizationSettings):
+            if settings is not None:
+                raise TypeError("settings given twice.")
+            cones, settings = None, cones
         super().__init__(settings=settings)
-        self._cones: list[Cone] = list(cones)
+        self._cones: list[Cone] | None = None if cones is None else list(cones)
         self._embedding_class: type[_HsdEmbedding] | None = embedding_class
 
-    def _choose_embedding_class(self, problem: Problem) -> type[_HsdEmbedding]:
+    def _choose_embedding_class(
+        self,
+        problem: Problem,
+        cones: list[Cone] | None = None,
+        quadratic: bool = False,
+    ) -> type[_HsdEmbedding]:
         """Return the embedding class for a problem.
 
         An explicit ``embedding_class`` wins. Otherwise a problem whose cones are all
@@ -142,10 +168,13 @@ class HsdSolver(Solver):
         """
         if self._embedding_class is not None:
             return self._embedding_class
-        if (
-            problem.eq is not None
-            and scipy.sparse.issparse(problem.eq.A)
-            and all(isinstance(cone, Nonneg) for cone in self._cones)
+        cones = self._cones if cones is None else cones
+        assert cones is not None
+        all_nonneg = all(isinstance(cone, Nonneg) for cone in cones)
+        quadratic = quadratic or isinstance(problem.obj, QuadraticObjective)
+        if all_nonneg and (
+            quadratic
+            or (problem.eq is not None and scipy.sparse.issparse(problem.eq.A))
         ):
             # Imported lazily: ``sparse_hsd`` subclasses ``_HsdEmbedding``.
             from .sparse_hsd import _SparseNonnegHsdEmbedding
@@ -159,17 +188,30 @@ class HsdSolver(Solver):
         x0: npt.NDArray[np.float64] | None = None,
         on_infeasible: OnInfeasible = "raise",
     ) -> SolveResult:
-        """Solve a linear conic program through the homogeneous self-dual embedding.
+        """Solve a program through the homogeneous self-dual embedding.
+
+        With cones, the problem is the conic program itself. Without them it is a
+        problem stated with layers, written in standard form first and mapped back
+        after (``hsd_standard_form._StandardForm``); the result then reads as a solve
+        of that problem, with the layers' multipliers.
 
         Builds the embedding, starts it at its canonical interior point, and iterates
         until the stopping test passes, a verified certificate appears, a Newton step
-        fails, or 100 iterations elapse. Convergence requires three measures of the
-        recovered point (x, y, s) / τ to fall below ``outer.tolerance``
-        (``_recovered_metrics``):
+        fails, the iterates stall, or 100 iterations elapse. Convergence requires
+        three measures of the recovered point (x, y, s) / τ to fall below
+        ``outer.tolerance`` (``_recovered_metrics``):
         - the relative primal residual ‖r_p‖ / (τ (1 + ‖b‖)),
         - the relative dual residual ‖r_d‖ / (τ (1 + ‖c‖)),
-        - the complementarity gap, relative to the recovered objectives' size,
-        with τ capped at 1 in the divisions.
+        - the total complementarity gap (x^T s + τ κ) / τ^2, against the scale
+          ``outer.objective_scale`` selects, as ``PrimalDualSolver`` tests its total
+          surrogate gap; by default (``None``) 1 + max(|p|, |d|) for the recovered
+          primal and dual objectives p and d, rather than ``PrimalDualSolver``'s
+          absolute gap,
+        with τ capped at 1 in the divisions. The loop keeps the iterate with the
+        smallest of max(gap, pres, dres). When it stops without converging, by a
+        stall (``STALL_ITERATIONS`` iterations without a new best), a failed step or
+        the iteration cap, and that best iterate meets ``outer.tolerance_soft`` and
+        is better than the final one, the best iterate is returned instead.
 
         Dividing by τ recovers the solution and the equality and inequality multipliers,
            x / τ,   y / τ,   s / τ,
@@ -179,9 +221,13 @@ class HsdSolver(Solver):
         Parameters
         ----------
          problem : Problem
-            The program to solve. Its objective must be a ``LinearObjective``; its
-            equality constraints, if any, give (A, b). Its inequality layers are not
-            read.
+            The program to solve. With cones, its objective must be a
+            ``LinearObjective`` or ``QuadraticObjective`` (the latter only when every
+            cone is ``Nonneg``), its equality constraints, if any, give (A, b), and its
+            inequality layers are not read. Without cones, its objective is linear,
+            quadratic or absent, and its inequality layers must be affine
+            (``BoundsConstraintLayer``, ``LinearInequalityConstraintLayer`` and its
+            subclasses, ``ImbalanceConstraintLayer``).
          x0 : npt.NDArray[np.float64] | None
             Accepted for uniformity with the ``Solver`` interface and ignored.
          on_infeasible : OnInfeasible
@@ -205,8 +251,10 @@ class HsdSolver(Solver):
             When ``on_infeasible`` is ``"continue"``.
          ValueError
             Propagated from ``_HsdEmbedding`` when the cone dimensions do not sum to
-            ``problem.dimension`` or the objective is not a ``LinearObjective``, and
-            from the cone and matrix operations on a shape mismatch.
+            ``problem.dimension`` or the objective is not one the embedding accepts,
+            from ``_StandardForm.build`` when a layered problem has a layer it cannot
+            express or maximizes a curved quadratic, and from the cone and matrix
+            operations on a shape mismatch.
 
         Notes
         -----
@@ -223,8 +271,74 @@ class HsdSolver(Solver):
                 "BarrierSolver (the IPM engine) for the continue policy."
             )
         del x0  # HSD constructs its own start; see class docstring.
-        embedding = self._choose_embedding_class(problem)(
-            problem=problem, cones=self._cones
+        if self._cones is None:
+            return self._solve_layered(problem)
+        return self._solve_conic(problem, self._cones)
+
+    def _solve_layered(self, problem: Problem) -> SolveResult:
+        """Solve a problem stated with layers through its standard form.
+
+        Parameters
+        ----------
+         problem : Problem
+            The problem, with affine inequality layers and a linear, quadratic or
+            absent objective.
+
+        Returns
+        -------
+         result : SolveResult
+            The result in the problem's terms (``_StandardForm.restore``).
+
+        Raises
+        ------
+         ValueError
+            Propagated from ``_StandardForm.build`` when the problem has a layer or
+            objective the standard form cannot express.
+
+        """
+        # Imported here: ``problem`` imports the solvers' package lazily, and the
+        # standard form imports ``presolve``.
+        from ..problems.linear_constraints import EqualityConstraintLayer
+        from ..problems.problem import Problem
+        from .hsd_standard_form import _StandardForm
+
+        form = _StandardForm.build(problem)
+        n = int(form.A.shape[1])
+        standard = Problem.minimize(LinearObjective(c=form.c))
+        if form.A.shape[0]:
+            standard = standard.subject_to(eq=EqualityConstraintLayer(form.A, form.b))
+        return form.restore(self._solve_conic(standard, [Nonneg(n)], form.P))
+
+    def _solve_conic(
+        self,
+        problem: Problem,
+        cones: list[Cone],
+        quadratic: scipy.sparse.csr_matrix | None = None,
+    ) -> SolveResult:
+        """Solve a conic program in the embedding's form.
+
+        Parameters
+        ----------
+         problem : Problem
+            The program: its objective's c and its equality constraints.
+         cones : list[Cone]
+            The cone blocks of K.
+         quadratic : scipy.sparse.csr_matrix | None
+            A quadratic term P to add to a ``LinearObjective``, or ``None``.
+
+        Returns
+        -------
+         result : SolveResult
+            The recovered solution or certificate (see ``solve``).
+
+        """
+        embedding_class = self._choose_embedding_class(
+            problem, cones, quadratic is not None
+        )
+        embedding = (
+            embedding_class(problem=problem, cones=cones)
+            if quadratic is None
+            else embedding_class(problem=problem, cones=cones, quadratic=quadratic)
         )
         embedding.initial_iterate()
 
@@ -255,6 +369,7 @@ class HsdSolver(Solver):
             outer_tol=settings.outer.tolerance,
             soft_tol=settings.outer.tolerance_soft,
             trace=trace,
+            outer=settings.outer,
         )
         trace.on_hsd_done(
             solver=solver_name,
@@ -280,6 +395,7 @@ class HsdSolver(Solver):
         outer_tol: float,
         soft_tol: float,
         trace: Trace,
+        outer: OuterSettings | None = None,
     ) -> tuple[
         float,
         Literal[0, 1, 2],
@@ -295,12 +411,17 @@ class HsdSolver(Solver):
         0 when all three are below ``outer_tol``. Otherwise, when κ dominates τ and the
         iterate carries a certificate that satisfies its equations to ``outer_tol``
         (``detect_infeasibility``), it stops with status 2, leaving the certificate for
-        ``_build_result`` to report. Otherwise it takes one Newton step
+        ``_build_result`` to report. Otherwise, when ``STALL_ITERATIONS`` iterations
+        have passed without a new best max(gap, pres, dres) and the best meets
+        ``soft_tol``, it stops. Otherwise it takes one Newton step
         (``_take_newton_step``). A ``ConeBoundaryError``
         or ``np.linalg.LinAlgError`` from the step ends the loop with status 1 when the
         pre-step iterate met ``soft_tol``, and with status 2 otherwise; the iterate is
         left at its pre-step value. ``_promote_terminal_status`` then settles the final
-        status.
+        status. Last, a run that did not converge falls back to its best iterate when
+        that iterate meets ``soft_tol`` and beats the final one: status 0 when it
+        meets ``outer_tol``, else 1. A best iterate that misses ``soft_tol`` is not
+        restored, so the final iterate stays available for the certificate check.
 
         Parameters
         ----------
@@ -314,6 +435,8 @@ class HsdSolver(Solver):
             Soft tolerance on the same measures.
          trace : Trace
             Receives one event per completed iteration.
+         outer : OuterSettings | None
+            Forwarded to ``_recovered_metrics`` for the gap's scale.
 
         Returns
         -------
@@ -360,13 +483,31 @@ class HsdSolver(Solver):
         # (no ``converged_hard`` break, no ``LinAlgError``). Gates the
         # post-loop recompute on the advanced iterate.
         exhausted_iters = True
+        best_merit = float("inf")
+        best_metrics = (float("inf"), float("inf"), float("inf"))
+        best_snapshot: tuple[Any, ...] | None = None
+        best_nit = 0
+        since_best = 0
 
         for nit in range(max_iters):
             iter_start = time.time()
             r_p, r_d, r_g, _r_xs, _r_tk = embedding.residuals()
             mu, rel_pres, rel_dres = self._recovered_metrics(
-                embedding, r_p, r_d, b_scale, c_scale
+                embedding, r_p, r_d, b_scale, c_scale, outer
             )
+            # Track the best iterate by its worst measure. Near the floor of the
+            # normal equations' accuracy the residuals can grow again while the gap
+            # keeps falling (RadOptLIB rt-qp-0062 as a QP, past iteration 22), so the
+            # loop keeps the best iterate to fall back on.
+            merit = max(mu, rel_pres, rel_dres)
+            if merit < best_merit:
+                best_merit = merit
+                best_metrics = (mu, rel_pres, rel_dres)
+                best_snapshot = embedding.snapshot()
+                best_nit = nit
+                since_best = 0
+            else:
+                since_best += 1
 
             converged_hard = (
                 mu < outer_tol and rel_pres < outer_tol and rel_dres < outer_tol
@@ -392,6 +533,18 @@ class HsdSolver(Solver):
                 status = 2
                 message = cert_message
                 converged_soft = False
+                exhausted_iters = False
+                break
+            # Stalled: no new best for ``STALL_ITERATIONS`` iterations, and the best
+            # already meets the soft tolerance. Requiring the latter keeps the loop
+            # going on an infeasible problem, whose recovered measures grow as τ
+            # collapses on the way to a certificate.
+            if since_best >= STALL_ITERATIONS and best_merit < soft_tol:
+                status = 2
+                message = (
+                    "HSD stalled: no improvement in max(gap, pres, dres) over "
+                    f"{STALL_ITERATIONS} iterations."
+                )
                 exhausted_iters = False
                 break
             try:
@@ -464,8 +617,26 @@ class HsdSolver(Solver):
                 soft_tol=soft_tol,
                 b_scale=b_scale,
                 c_scale=c_scale,
+                outer=outer,
             )
         )
+        # Fall back to the best iterate when the run did not converge and the best
+        # meets the soft tolerance but the final iterate is worse. A best iterate
+        # that misses the soft tolerance is not restored, so the final iterate stays
+        # available for ``_build_result``'s certificate check.
+        if (
+            status != 0
+            and best_snapshot is not None
+            and best_merit < soft_tol
+            and best_merit < max(mu, rel_pres, rel_dres)
+        ):
+            embedding.restore(best_snapshot)
+            mu, rel_pres, rel_dres = best_metrics
+            status = 0 if best_merit < outer_tol else 1
+            message = (
+                f"{message} Returning the best iterate, from iteration {best_nit} "
+                f"(mu={mu:.2e}, pres={rel_pres:.2e}, dres={rel_dres:.2e})."
+            )
         return mu, status, message, tau_history, kappa_history, gap_history
 
     @staticmethod
@@ -475,6 +646,7 @@ class HsdSolver(Solver):
         r_d: npt.NDArray[np.float64],
         b_scale: float,
         c_scale: float,
+        outer: OuterSettings | None = None,
     ) -> tuple[float, float, float]:
         """Return the convergence measures of the recovered point (x, y, s) / τ.
 
@@ -483,14 +655,18 @@ class HsdSolver(Solver):
         staying positive) they reach any tolerance while the recovered point x / τ
         misses A x = b by ‖r_p‖ / τ (issue #91). Dividing by τ measures the point the
         result reports:
-           μ / (τ_c^2 (1 + max(|c^T x|, |b^T y|) / τ)),
+           (x^T s + τ κ) / (τ_c^2 S),
            ‖r_p‖ / (τ_c (1 + ‖b‖)),   ‖r_d‖ / (τ_c (1 + ‖c‖)),
         with τ_c = min(τ, 1). The cap keeps the residual tests no looser than the
-        embedded ones when τ grows past 1. The gap is relative to the size of the
-        recovered objectives, as the residuals are relative to ‖b‖ and ‖c‖: μ is a
-        per-coordinate x^T s, which grows with the solution, so an absolute test
-        stalls on a program whose optimal value is large (it held only while τ
-        collapsed with it).
+        embedded ones when τ grows past 1. The gap is the embedding's total
+        complementarity, so that ``outer.tolerance`` bounds the same quantity as in
+        ``PrimalDualSolver`` (before issue #66 it was the average over the n + 1
+        coordinates, n + 1 times looser). Its scale S is ``_gap_scale``'s for an
+        explicit ``outer.objective_scale``, evaluated at the recovered point with
+        the recovered primal objective p = (c^T x + x^T P x / (2 τ)) / τ; by default
+        it is 1 + max(|p|, |d|), with d = (b^T y - x^T P x / (2 τ)) / τ the
+        recovered dual objective, relative like the residuals: an absolute test
+        stalls on a program whose optimal value is large.
 
         Parameters
         ----------
@@ -504,11 +680,14 @@ class HsdSolver(Solver):
             Primal residual scale 1 + ‖b‖.
          c_scale : float
             Dual residual scale 1 + ‖c‖.
+         outer : OuterSettings | None
+            The settings whose ``objective_scale`` sets the gap's scale; ``None``
+            for the default scale.
 
         Returns
         -------
          mu : float
-            Relative complementarity gap of the recovered point.
+            Relative total complementarity gap of the recovered point.
          rel_pres : float
             Relative primal residual of the recovered point.
          rel_dres : float
@@ -520,14 +699,23 @@ class HsdSolver(Solver):
             return float("inf"), float("inf"), float("inf")
         tau = embedding._tau or 0.0
         assert embedding._x is not None and embedding._y is not None
-        objective_scale = 1.0 + (
-            max(
-                abs(float(embedding._c @ embedding._x)),
-                abs(float(embedding._b @ embedding._y)),
-            )
-            / tau
-        )
-        mu = embedding.complementarity_gap() / (tau_c**2 * objective_scale)
+        half_quad = 0.5 * embedding.quadratic_form() / tau
+        primal = (float(embedding._c @ embedding._x) + half_quad) / tau
+        dual = (float(embedding._b @ embedding._y) - half_quad) / tau
+        if outer is None or outer.objective_scale is None:
+            objective_scale = 1.0 + max(abs(primal), abs(dual))
+        else:
+            x_rec = embedding._x / tau
+            gradient = embedding._c.copy()
+            if embedding._P is not None:
+                gradient = gradient + np.asarray(embedding._P @ x_rec).ravel()
+            objective_scale = _gap_scale(outer, primal, gradient, x_rec)
+        # The total complementarity x^T s + τ κ of the embedding, not its average
+        # over the n + 1 coordinates: PrimalDualSolver tests its total surrogate gap,
+        # and before issue #66 an HSD tolerance allowed n + 1 times the gap a
+        # PrimalDualSolver tolerance did (4e4 times on rt-qp-0062).
+        total_gap = embedding.complementarity_gap() * (embedding._problem.dimension + 1)
+        mu = total_gap / (tau_c**2 * objective_scale)
         rel_pres = float(np.linalg.norm(r_p)) / (tau_c * b_scale)
         rel_dres = float(np.linalg.norm(r_d)) / (tau_c * c_scale)
         return mu, rel_pres, rel_dres
@@ -627,6 +815,7 @@ class HsdSolver(Solver):
         soft_tol: float,
         b_scale: float,
         c_scale: float,
+        outer: OuterSettings | None = None,
     ) -> tuple[Literal[0, 1, 2], str, float, float, float, bool]:
         """Recompute the final metrics after a full run and settle the status.
 
@@ -663,6 +852,8 @@ class HsdSolver(Solver):
             Primal residual scale 1 + ‖b‖.
          c_scale : float
             Dual residual scale 1 + ‖c‖.
+         outer : OuterSettings | None
+            Forwarded to ``_recovered_metrics`` for the gap's scale.
 
         Returns
         -------
@@ -683,7 +874,7 @@ class HsdSolver(Solver):
         if exhausted_iters:
             r_p_final, r_d_final, _, _, _ = embedding.residuals()
             mu, rel_pres, rel_dres = HsdSolver._recovered_metrics(
-                embedding, r_p_final, r_d_final, b_scale, c_scale
+                embedding, r_p_final, r_d_final, b_scale, c_scale, outer
             )
             converged_hard = (
                 mu < outer_tol and rel_pres < outer_tol and rel_dres < outer_tol
@@ -809,11 +1000,17 @@ class HsdSolver(Solver):
             solution = x_emb.copy()
             equality_mults = y_emb.copy()
             inequality_mults = s_emb.copy()
-        objective_value = float(c_vec @ solution)
+        # With a quadratic term the dual is the Wolfe dual b^T y - (1/2) x^T P x.
+        half_quad = (
+            0.0
+            if embedding._P is None
+            else 0.5 * float(solution @ (embedding._P @ solution))
+        )
+        objective_value = float(c_vec @ solution) + half_quad
         # ``b^T y`` is the LP-style dual objective. On a converged run the
         # convergence test measured the recovered point, so y / tau is
         # reliable; on any other run it is informational.
-        dual_value = float(b_vec @ equality_mults)
+        dual_value = float(b_vec @ equality_mults) - half_quad
         suboptimality = mu  # Embedded gap; the quantity the loop checked.
 
         nits = len(tau_history) - 1
@@ -908,10 +1105,14 @@ class _HsdEmbedding:
 
     """
 
+    _supports_quadratic: bool = False
+    """Whether ``kkt_solve`` handles a quadratic objective's P."""
+
     def __init__(
         self,
         problem: Problem,
         cones: list[Cone],
+        quadratic: scipy.sparse.csr_matrix | None = None,
     ) -> None:
         self._problem: Problem = problem
         self._cones: list[Cone] = cones
@@ -935,11 +1136,34 @@ class _HsdEmbedding:
         # arises. Using ``gradient(zeros)`` works for ``LinearObjective``
         # (returns ``c``) and would silently misuse ``QuadraticObjective``
         # at ``w = 0`` -- explicit subclass check pins the contract.
-        if not isinstance(problem.obj, LinearObjective):
+        # A QuadraticObjective (1/2) x^T P x + c^T x enters the embedding through P
+        # (``_P``); only the sparse nonnegative-orthant embedding solves with it.
+        self._P: scipy.sparse.csr_matrix | None = None
+        if quadratic is not None and quadratic.nnz:
+            if not isinstance(problem.obj, LinearObjective):
+                raise ValueError(
+                    "A quadratic term is added to a LinearObjective's c; got "
+                    f"{type(problem.obj).__name__}."
+                )
+            if not self._supports_quadratic:
+                raise ValueError(
+                    f"{type(self).__name__} does not support a quadratic objective."
+                )
+            self._P = scipy.sparse.csr_matrix(quadratic, dtype=np.float64)
+        elif isinstance(problem.obj, QuadraticObjective):
+            self._P = quadratic_matrix(problem.obj.hessian_contribution(np.zeros(0)))
+            if self._P.nnz == 0:
+                self._P = None
+            if not self._supports_quadratic:
+                raise ValueError(
+                    f"{type(self).__name__} requires a LinearObjective; a "
+                    "QuadraticObjective needs every cone to be Nonneg, where "
+                    "HsdSolver uses the sparse nonnegative-orthant embedding."
+                )
+        elif not isinstance(problem.obj, LinearObjective):
             raise ValueError(
-                "HSD requires a LinearObjective (canonical form min c^T x); "
-                f"got {type(problem.obj).__name__}. Reformulating "
-                "QuadraticObjective into SOCP form is a future enhancement."
+                "HSD requires a LinearObjective or a QuadraticObjective; got "
+                f"{type(problem.obj).__name__}."
             )
         self._c: npt.NDArray[np.float64] = np.asarray(
             problem.obj.gradient(np.zeros(problem.dimension)),
@@ -1063,6 +1287,10 @@ class _HsdEmbedding:
         r_p = -self._A @ x + self._b * tau
         r_d = self._A.T @ y + s - self._c * tau
         r_g = -float(self._b @ y) + float(self._c @ x) + kappa
+        if self._P is not None:
+            Px = np.asarray(self._P @ x).ravel()
+            r_d = r_d - Px
+            r_g += float(x @ Px) / tau
         # Per-cone Jordan products, stacked back into the embedding-space layout.
         r_xs = np.empty_like(x)
         for cone, sl in zip(self._cones, self._cone_slices, strict=False):
@@ -1289,6 +1517,19 @@ class _HsdEmbedding:
         if np.any(np.diag(lu) == 0.0):
             raise np.linalg.LinAlgError("HSD reduced system is singular.")
         return u, v, (lu, piv)
+
+    def quadratic_form(self) -> float:
+        """Return x^T P x at the embedded iterate, 0 without a quadratic objective.
+
+        Returns
+        -------
+         xPx : float
+            The quadratic form.
+
+        """
+        if self._P is None or self._x is None:
+            return 0.0
+        return float(self._x @ (self._P @ self._x))
 
     def complementarity_gap(self) -> float:
         """Compute the normalized complementarity gap μ at the current iterate.
@@ -1666,6 +1907,10 @@ class _HsdEmbedding:
             verify_tol is None
             or float(np.linalg.norm(self._A @ x)) <= verify_tol * (-c_dot_x)
         )
+        if dual_ok and self._P is not None:
+            # A recession direction of a QP must also leave the quadratic flat.
+            Px_norm = float(np.linalg.norm(self._P @ x))
+            dual_ok = Px_norm <= (verify_tol or cert_eps) * (-c_dot_x)
         if primal_ok:
             return (
                 y.copy(),
@@ -1692,6 +1937,40 @@ class _HsdEmbedding:
             + ("" if verify_tol is None else f", equations checked to {verify_tol:.1e}")
             + "). Problem likely marginally infeasible; no certificate populated.",
         )
+
+    def snapshot(self) -> tuple[Any, ...]:
+        """Return a copy of the embedded iterate, for ``restore``.
+
+        Returns
+        -------
+         state : tuple[Any, ...]
+            Copies of (x, y, τ, s, κ).
+
+        Raises
+        ------
+         RuntimeError
+            When ``initial_iterate`` has not been called.
+
+        """
+        if self._x is None or self._y is None or self._s is None:
+            raise RuntimeError(
+                "Embedded state not initialized; call initial_iterate() first."
+            )
+        return (self._x.copy(), self._y.copy(), self._tau, self._s.copy(), self._kappa)
+
+    def restore(self, state: tuple[Any, ...]) -> None:
+        """Set the embedded iterate to one returned by ``snapshot``.
+
+        Parameters
+        ----------
+         state : tuple[Any, ...]
+            A state from ``snapshot``.
+
+        """
+        x, y, tau, s, kappa = state
+        self._x, self._y, self._tau = x.copy(), y.copy(), tau
+        self._s, self._kappa = s.copy(), kappa
+        self._version += 1
 
     def advance_iterate(
         self,
