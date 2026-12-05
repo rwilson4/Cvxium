@@ -906,11 +906,10 @@ class PrimalDualSolver(Solver):
         x = np.asarray(feasibility.solution)
         # Dispatch on equality presence: the no-equality Mehrotra step, or its
         # infeasible-start form that also drives A x - b to zero.
-        lmbda0 = _phase1_warm_duals(problem, x, feasibility)
         result = (
-            self._run(problem, x, lmbda0)
+            self._run(problem, x)
             if problem.eq is None
-            else self._run_equality(problem, x, lmbda0)
+            else self._run_equality(problem, x)
         )
         return replace(result, phase1=self._phase1_part(feasibility))
 
@@ -918,7 +917,6 @@ class PrimalDualSolver(Solver):
         self,
         problem: Problem,
         x0: npt.NDArray[np.float64],
-        lmbda0: npt.NDArray[np.float64] | None = None,
     ) -> SolveResult:
         """Run the Mehrotra predictor-corrector iteration (no equality constraints).
 
@@ -1003,11 +1001,6 @@ class PrimalDualSolver(Solver):
             if none_throws(problem.obj).feasibility_threshold is not None
             else self._central_path_duals(problem, x)
         )
-        if (
-            lmbda0 is not None
-            and none_throws(problem.obj).feasibility_threshold is None
-        ):
-            lmbda = _scale_warm_duals(problem, x, lmbda, lmbda0)
         # Levenberg damping, carried across iterations; 0 = exact Newton step.
         damping = 0.0
 
@@ -2275,7 +2268,6 @@ class PrimalDualSolver(Solver):
         self,
         problem: Problem,
         x0: npt.NDArray[np.float64],
-        lmbda0: npt.NDArray[np.float64] | None = None,
     ) -> SolveResult:
         """Run the infeasible-start primal-dual iteration for a problem with equality.
 
@@ -2365,11 +2357,6 @@ class PrimalDualSolver(Solver):
             if none_throws(problem.obj).feasibility_threshold is not None
             else self._central_path_duals(problem, x)
         )
-        if (
-            lmbda0 is not None
-            and none_throws(problem.obj).feasibility_threshold is None
-        ):
-            lmbda = _scale_warm_duals(problem, x, lmbda, lmbda0)
         # Levenberg damping, carried across iterations; 0 = exact Newton step.
         damping = 0.0
 
@@ -3213,56 +3200,3 @@ class PrimalDualSolver(Solver):
             lm=lm,
             singular_scale=1.0,
         )
-
-
-def _phase1_warm_duals(
-    problem: Problem, x: npt.NDArray[np.float64], feasibility: SolveResult
-) -> npt.NDArray[np.float64] | None:
-    """PROTOTYPE (#66): Phase I's multipliers mapped onto the original rows, or None."""
-    import os
-
-    if os.environ.get("CVXIUM_PD_WARM", "off") == "off":
-        return None
-    if feasibility.duals is None or feasibility.duals.inequality_multipliers is None:
-        return None
-    lam = np.asarray(feasibility.duals.inequality_multipliers, dtype=np.float64)
-    M = problem.dimension
-    counts = [layer.num_constraints(M) for layer in problem.ineq]
-    m = sum(counts)
-    if lam.size != m + 1:  # not the slack form [background, s <= s_max, active]
-        return None
-    m_bg = m - counts[-1]
-    out = np.concatenate([lam[:m_bg], lam[m_bg + 1 :]])
-    if not (np.all(np.isfinite(out)) and np.all(out > 0.0)):
-        return None
-    return out
-
-
-def _scale_warm_duals(
-    problem: Problem,
-    x: npt.NDArray[np.float64],
-    lmbda_cold: npt.NDArray[np.float64],
-    lmbda_ph1: npt.NDArray[np.float64],
-) -> npt.NDArray[np.float64]:
-    """PROTOTYPE (#66): scale Phase I's multipliers for the main solve."""
-    import os
-
-    mode = os.environ.get("CVXIUM_PD_WARM", "off")
-    f = _PrimalDualKernel.concat_constraints(problem, x)
-    if mode == "raw":
-        return lmbda_ph1.copy()
-    if mode == "gap":
-        # Same surrogate gap -f^T λ as the cold start; Phase I's distribution.
-        return float(lmbda_cold @ -f) / float(lmbda_ph1 @ -f) * lmbda_ph1
-    if mode == "force":
-        # ‖G^T λ‖ = ‖∇f0‖, as _central_path_duals' rescale.
-        norm_f0 = float(np.linalg.norm(none_throws(problem.obj).gradient(x)))
-        g = float(
-            np.linalg.norm(_PrimalDualKernel.g_transpose_times(problem, x, lmbda_ph1))
-        )
-        return norm_f0 / g * lmbda_ph1
-    if mode == "blend":
-        # Cold start plus Phase I's distribution at the same gap, halved each.
-        k = float(lmbda_cold @ -f) / float(lmbda_ph1 @ -f)
-        return 0.5 * lmbda_cold + 0.5 * k * lmbda_ph1
-    raise ValueError(mode)
