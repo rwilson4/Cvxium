@@ -47,4 +47,4 @@ Numerical Kernels
 -----------------
 
 .. automodule:: cvxium.linalg.numerical_helpers
-   :members: solve_diagonal, solve_diagonal_eta_inverse, solve_banded, solve_block_diagonal, solve_rank_one_update, solve_rank_p_update, solve_with_schur, solve_block_plus_one, solve_arrow_sparsity_pattern, solve_kkt_system, multiply_diagonal, multiply_banded, multiply_block, multiply_block_diagonal, multiply_rank_one_update, multiply_rank_p_update, multiply_block_plus_one, multiply_arrow_sparsity_pattern
+   :members: solve_diagonal, solve_diagonal_eta_inverse, solve_banded, solve_block_diagonal, solve_rank_one_update, solve_rank_p_update, solve_with_schur, schur_elimination, solve_block_plus_one, solve_arrow_sparsity_pattern, solve_kkt_system, multiply_diagonal, multiply_banded, multiply_block, multiply_block_diagonal, multiply_rank_one_update, multiply_rank_p_update, multiply_block_plus_one, multiply_arrow_sparsity_pattern

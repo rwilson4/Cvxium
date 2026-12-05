@@ -55,6 +55,7 @@ from ..linalg.numerical_helpers import (
     multiply_diagonal,
     multiply_rank_one_update,
     multiply_rank_p_update,
+    schur_elimination,
     solve_arrow_sparsity_pattern,
     solve_banded,
     solve_banded_factored,
@@ -2424,6 +2425,15 @@ class ArrowSystem(MatrixSystem):
         self._border = border
         self._corner = corner_arr
         self._p = p
+        # Lazily-cached elimination of A11: A11^{-1} A12 for p = 1, and that with
+        # the Cholesky factor of the Schur complement for p > 1. Every solve with
+        # the matrix needs it, and the solvers solve one Newton matrix several times
+        # (predictor, corrector, refinement, saddle elimination). Safe because the
+        # matrix is immutable (see BandedSystem).
+        self._border_solved: npt.NDArray[np.float64] | None = None
+        self._schur: (
+            tuple[npt.NDArray[np.float64], tuple[npt.NDArray[np.float64], bool]] | None
+        ) = None
 
     @property
     def dimension(self) -> int:
@@ -2528,7 +2538,9 @@ class ArrowSystem(MatrixSystem):
 
         Uses the arrow-sparsity kernel for a diagonal A11 with p = 1, the block-plus-one
         kernel for another A11 with p = 1, and the general Schur-complement kernel
-        otherwise.
+        otherwise. The last two reuse the elimination of A11 (A11^{-1} A12, and for
+        p > 1 the factored Schur complement) from the first solve, so a later solve
+        costs one solve with A11 rather than p + 1.
 
         Parameters
         ----------
@@ -2556,8 +2568,26 @@ class ArrowSystem(MatrixSystem):
                 return solve_arrow_sparsity_pattern(
                     b, self._upper_left.eta, border, corner
                 )
-            return solve_block_plus_one(b, border, corner, self._upper_left.solve)
-        return solve_with_schur(b, self._border, self._corner, self._upper_left.solve)
+            if self._border_solved is None:
+                self._border_solved = self._upper_left.solve(border)
+            return solve_block_plus_one(
+                b,
+                border,
+                corner,
+                self._upper_left.solve,
+                A12_prime=self._border_solved,
+            )
+        if self._schur is None:
+            self._schur = schur_elimination(
+                self._border, self._corner, self._upper_left.solve
+            )
+        return solve_with_schur(
+            b,
+            self._border,
+            self._corner,
+            self._upper_left.solve,
+            elimination=self._schur,
+        )
 
     def multiply(self, y: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         """Compute H y block by block.
@@ -2922,6 +2952,11 @@ class SchurComplementSaddleSystem(SaddleSystem):
         self._hessian = hessian
         self._A = A
         self._augmented: tuple[MatrixSystem, float] | None = None
+        # H^{-1} A^T for the Hessian ``solve`` eliminates (H as given, or the augmented
+        # H + ρ A^T A), computed on the first solve. It depends only on the matrix,
+        # and a saddle is solved several times per Newton step (predictor, corrector,
+        # refinement), so later solves cost one solve with H rather than p + 2.
+        self._hessian_inverse_At: npt.NDArray[np.float64] | None = None
 
     @property
     def hessian(self) -> MatrixSystem:
@@ -3028,11 +3063,16 @@ class SchurComplementSaddleSystem(SaddleSystem):
         """
         augmented = self._augmented_hessian()
         if augmented is None:
-            return solve_kkt_system(self._A, b_top, self._hessian.solve, g_bot=b_bottom)
-        hessian, rho = augmented
-        if b_bottom is not None:
-            b_top = b_top + rho * (self._A.T @ b_bottom)
-        return solve_kkt_system(self._A, b_top, hessian.solve, g_bot=b_bottom)
+            hessian = self._hessian
+        else:
+            hessian, rho = augmented
+            if b_bottom is not None:
+                b_top = b_top + rho * (self._A.T @ b_bottom)
+        if self._hessian_inverse_At is None:
+            self._hessian_inverse_At = hessian.solve(self._A.T)
+        return solve_kkt_system(
+            self._A, b_top, hessian.solve, g_bot=b_bottom, B=self._hessian_inverse_At
+        )
 
 
 class CoupledSaddleSystem:

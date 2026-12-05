@@ -2085,3 +2085,39 @@ class CertifiesInfeasibilityTest(unittest.TestCase):
         self, _name: str, dual: float, objective: float, certified: bool
     ) -> None:
         self.assertIs(_certifies_infeasibility(dual, objective), certified)
+
+
+def test_damped_retry_reuses_the_undamped_hessian() -> None:
+    """A damped retry adds its damping to H_pd rather than assembling it again (#68).
+
+    The setup of ``test_mpc_damping_returns_to_zero`` rejects the first undamped
+    step and retries it damped, at the same iterate.
+    """
+    problem = Problem(
+        obj=QuadraticObjective(
+            c=np.array([-10.0]), hessian_contribution=DiagonalSystem(np.ones(1))
+        ),
+        ineq=[SquaredNormConstraintLayer(phi=1.0, dimension=1)],
+    )
+    trace = ListTrace()
+    settings = OptimizationSettings(
+        armijo=ArmijoSettings(min_step=0.5),
+        primal_dual=PrimalDualSettings(damping=LevenbergSettings(drop_to_zero=1e-2)),
+        trace=trace,
+    )
+    with patch.object(
+        Problem,
+        "build_hessian_system",
+        autospec=True,
+        side_effect=Problem.build_hessian_system,
+    ) as build:
+        result = PrimalDualSolver(settings=settings).solve(problem, np.array([0.7]))
+
+    assert result.status is SolveStatus.OPTIMAL, result.message
+    records = trace.records()
+    retries = sum(r["retries"] for r in records if r["event"] == "pd_damping_engaged")
+    steps = sum(1 for r in records if r["event"] == "pd_iteration")
+    assert retries > 0
+    # One assembly per step, retries included; the dual evaluation of this
+    # curved problem uses the Lagrangian Hessian, which is assembled separately.
+    assert build.call_count == steps

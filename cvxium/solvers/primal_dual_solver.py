@@ -48,7 +48,7 @@ import numpy.typing as npt
 
 from .._typing import none_throws
 from ..exceptions import NewtonStepError
-from ..linalg.systems import DiagonalSystem
+from ..linalg.systems import DiagonalSystem, MatrixSystem
 from ..problems.result import (
     InfeasibilityCertificate,
     ObjectiveOutcome,
@@ -1414,12 +1414,56 @@ class PrimalDualSolver(Solver):
         return self._direction_from_rcent(problem, x, lmbda, f, r_dual, r_cent, wrapped)
 
     @staticmethod
+    def _pd_hessian(
+        problem: Problem,
+        x: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        f: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Assemble the undamped modified Hessian H_pd at an iterate.
+
+        Assembles
+           H_pd = ∇^2 f0 + ∑ λ_i ∇^2 f_i - G^T diag(λ / f) G
+        with ``Problem.build_hessian_system`` at the dual weights (objective scale 1):
+        each layer's ``hessian_contribution`` supplies λ_i C_i, which is exactly
+        λ_i ∇^2 f_i + (λ_i / -f_i) ∇f_i ∇f_i^T. A damped retry at the same iterate adds
+        its damping to this system rather than assembling it again.
+
+        Parameters
+        ----------
+         problem : Problem
+            The problem, with an objective.
+         x : npt.NDArray[np.float64]
+            Primal iterate, of length M.
+         lmbda : npt.NDArray[np.float64]
+            Inequality duals λ, of length m.
+         f : npt.NDArray[np.float64]
+            Constraint values at ``x``, of length m.
+
+        Returns
+        -------
+         hessian : MatrixSystem
+            The structured H_pd, of order M.
+
+        Raises
+        ------
+         NewtonStepError
+            Propagated from ``_PrimalDualKernel.validate_pd_iterate``.
+
+        """
+        _PrimalDualKernel.validate_pd_iterate(lmbda, f)
+        return problem.build_hessian_system(
+            x, none_throws(problem.obj).at(x), 1.0, lmbda
+        )
+
+    @staticmethod
     def _build_pd_solve(
         problem: Problem,
         x: npt.NDArray[np.float64],
         lmbda: npt.NDArray[np.float64],
         f: npt.NDArray[np.float64],
         damping: float,
+        hessian: MatrixSystem | None = None,
     ) -> Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]:
         """Factor the (optionally damped) modified Hessian into a solve closure.
 
@@ -1450,6 +1494,9 @@ class PrimalDualSolver(Solver):
             Constraint values at ``x``, of length m.
          damping : float
             Levenberg damping added to the diagonal; 0 for none.
+         hessian : MatrixSystem | None
+            The undamped H_pd at this iterate from ``_pd_hessian``, when the caller
+            already has it (a damped retry); ``None`` assembles it.
 
         Returns
         -------
@@ -1462,12 +1509,10 @@ class PrimalDualSolver(Solver):
             Propagated from ``_PrimalDualKernel.validate_pd_iterate``.
 
         """
-        _PrimalDualKernel.validate_pd_iterate(lmbda, f)
-        # H_pd = nabla^2 f0 + sum_i lambda_i C_i, assembled from the structured
-        # contributions at the dual weights lmbda (objective_scale = 1). This is
-        # exactly nabla^2 f0 + sum_i lambda_i nabla^2 f_i + G^T diag(lambda / -f) G.
-        system = problem.build_hessian_system(
-            x, none_throws(problem.obj).at(x), 1.0, lmbda
+        system = (
+            hessian
+            if hessian is not None
+            else PrimalDualSolver._pd_hessian(problem, x, lmbda, f)
         )
         # Levenberg-Marquardt: add ``damping * I`` to the modified Hessian.
         if damping > 0.0:
@@ -1805,6 +1850,9 @@ class PrimalDualSolver(Solver):
 
         """
         empty = np.zeros(0)
+        # The undamped H_pd, assembled on the first attempt; a damped retry adds its
+        # damping to it instead of assembling it again.
+        undamped: list[MatrixSystem] = []
 
         def build(
             current: float,
@@ -1816,7 +1864,11 @@ class PrimalDualSolver(Solver):
                 npt.NDArray[np.float64],
             ],
         ]:
-            reduced = self._build_pd_solve(problem, x, lmbda, f, current)
+            if not undamped:
+                undamped.append(self._pd_hessian(problem, x, lmbda, f))
+            reduced = self._build_pd_solve(
+                problem, x, lmbda, f, current, hessian=undamped[0]
+            )
 
             def solve(
                 e_dual: npt.NDArray[np.float64],
@@ -2642,6 +2694,7 @@ class PrimalDualSolver(Solver):
         lmbda: npt.NDArray[np.float64],
         f: npt.NDArray[np.float64],
         damping: float,
+        hessian: MatrixSystem | None = None,
     ) -> Callable[
         [npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]],
         tuple[
@@ -2687,6 +2740,9 @@ class PrimalDualSolver(Solver):
             Constraint values at ``x``, of length m.
          damping : float
             Levenberg damping added to H; 0 for none.
+         hessian : MatrixSystem | None
+            The undamped H_pd at this iterate from ``_pd_hessian``, when the caller
+            already has it (a damped retry); ``None`` assembles it.
 
         Returns
         -------
@@ -2699,12 +2755,11 @@ class PrimalDualSolver(Solver):
             Propagated from ``_PrimalDualKernel.validate_pd_iterate``.
 
         """
-        _PrimalDualKernel.validate_pd_iterate(lmbda, f)
         eq = none_throws(problem.eq)
-        # H_pd = nabla^2 f0 + sum_i lambda_i C_i at the dual weights (scale = 1);
-        # see the no-equality _build_pd_solve.
-        system = problem.build_hessian_system(
-            x, none_throws(problem.obj).at(x), 1.0, lmbda
+        system = (
+            hessian
+            if hessian is not None
+            else PrimalDualSolver._pd_hessian(problem, x, lmbda, f)
         )
         if damping > 0.0:
             system = system.plus(DiagonalSystem(np.full(x.shape[0], damping)))
@@ -3165,6 +3220,8 @@ class PrimalDualSolver(Solver):
             Propagated from ``_safeguarded_mehrotra_step``.
 
         """
+        # As in ``_mpc_solve_step``: assemble H_pd once, damp it per attempt.
+        undamped: list[MatrixSystem] = []
 
         def build(
             current: float,
@@ -3176,7 +3233,11 @@ class PrimalDualSolver(Solver):
                 npt.NDArray[np.float64],
             ],
         ]:
-            return self._build_pd_solve_equality(problem, x, lmbda, f, current)
+            if not undamped:
+                undamped.append(self._pd_hessian(problem, x, lmbda, f))
+            return self._build_pd_solve_equality(
+                problem, x, lmbda, f, current, hessian=undamped[0]
+            )
 
         return self._safeguarded_mehrotra_step(
             problem,
