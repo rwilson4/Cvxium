@@ -455,57 +455,44 @@
   "test.solvers.test_hsd_layered.LayeredSolveTest.test_feasibility_problem_reports_feasible": [
     5
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_00": [
-    10,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_00": [
     10
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_01": [
-    20,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_01": [
     10
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_02": [
-    20,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_02": [
     11
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_03": [
-    15,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_03": [
     10
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_04": [
-    14,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_04": [
     12
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_05": [
-    17,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_05": [
     11
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_06": [
-    10,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_06": [
     11
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_07": [
-    16,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_07": [
     9
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_08": [
-    15,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_08": [
     10
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_09": [
-    11,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_09": [
     11
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_10": [
-    10,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_10": [
     10
   ],
-  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_primal_dual_with_valid_multipliers_11": [
-    21,
+  "test.solvers.test_hsd_layered.LayeredSolveTest.test_matches_clarabel_with_valid_multipliers_11": [
     11
   ],
   "test.solvers.test_hsd_layered.LayeredSolveTest.test_maximization": [
-    9,
-    8
+    9
   ],
   "test.solvers.test_hsd_layered.LayeredSolveTest.test_opposed_rows_go_through_the_presolve": [
     8

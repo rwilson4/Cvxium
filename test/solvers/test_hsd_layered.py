@@ -1,8 +1,16 @@
-"""Tests for HsdSolver on problems stated with layers (``hsd_standard_form``)."""
+"""Tests for HsdSolver on problems stated with layers (``hsd_standard_form``).
+
+Reference optima come from Clarabel rather than from another Cvxium solver: the
+perf guard counts every Cvxium solve in a test, and PrimalDualSolver's iteration
+count on these degenerate LPs with free variables depends on the BLAS kernels
+(8 to 51 iterations for one of them across OpenBLAS core types), while
+HsdSolver's does not.
+"""
 
 import unittest
 from typing import TYPE_CHECKING
 
+import clarabel
 import numpy as np
 import scipy.sparse
 from parameterized import parameterized
@@ -16,7 +24,6 @@ from cvxium import (
     LinearObjective,
     OptimizationSettings,
     OuterSettings,
-    PrimalDualSolver,
     Problem,
     QuadraticObjective,
     SolveStatus,
@@ -25,6 +32,7 @@ from cvxium.problems.presolve import _affine_form
 from cvxium.problems.problem import Problem as ProblemType
 from cvxium.problems.quadratic_constraints import SquaredNormConstraintLayer
 from cvxium.problems.result import SolveResult
+from cvxium.solvers.hsd_standard_form import quadratic_matrix
 
 if TYPE_CHECKING:
     from cvxium.problems.constraint_layers import ConstraintLayer
@@ -43,6 +51,57 @@ def _stacked(problem: ProblemType) -> tuple[np.ndarray, np.ndarray]:
     G = scipy.sparse.vstack([form[0] for form in forms]).toarray()
     h = np.concatenate([form[1] for form in forms])
     return G, h
+
+
+def _clarabel_optimum(problem: ProblemType, sign: float = 1.0) -> float:
+    """The optimal value of the problem by Clarabel, for an objective sign * f0.
+
+    Parameters
+    ----------
+     problem : ProblemType
+        The problem, built with ``minimize`` from the objective f0 (``sign`` -1 to
+        maximize it).
+     sign : float
+        1 to minimize f0, -1 to maximize it.
+
+    Returns
+    -------
+     value : float
+        The optimal value of f0.
+
+    """
+    G, h = _stacked(problem)
+    M = problem.dimension
+    obj = problem.obj
+    assert obj is not None
+    c = sign * np.asarray(obj.gradient(np.zeros(M)))
+    P = scipy.sparse.csc_matrix((M, M))
+    if isinstance(obj, QuadraticObjective):
+        P = scipy.sparse.csc_matrix(
+            sign * quadratic_matrix(obj.hessian_contribution(np.zeros(M)))
+        )
+    rows, rhs, cones = [], [], []
+    if problem.eq is not None:
+        A = np.asarray(problem.eq.A, dtype=np.float64)
+        rows.append(A)
+        rhs.append(np.asarray(problem.eq.b, dtype=np.float64))
+        cones.append(clarabel.ZeroConeT(A.shape[0]))
+    rows.append(G)
+    rhs.append(h)
+    cones.append(clarabel.NonnegativeConeT(G.shape[0]))
+    settings = clarabel.DefaultSettings()
+    settings.verbose = False
+    settings.tol_gap_abs = settings.tol_gap_rel = settings.tol_feas = 1e-10
+    solution = clarabel.DefaultSolver(
+        scipy.sparse.triu(P).tocsc(),
+        c,
+        scipy.sparse.csc_matrix(np.vstack(rows)),
+        np.concatenate(rhs),
+        cones,
+        settings,
+    ).solve()
+    assert str(solution.status) == "Solved", solution.status
+    return sign * float(solution.obj_val)
 
 
 def _kkt_residuals(problem: ProblemType, result: SolveResult) -> tuple[float, ...]:
@@ -122,17 +181,15 @@ class LayeredSolveTest(unittest.TestCase):
             for equality in (False, True)
         ]
     )
-    def test_matches_primal_dual_with_valid_multipliers(
+    def test_matches_clarabel_with_valid_multipliers(
         self, seed: int, quadratic: bool, equality: bool
     ) -> None:
         problem = _random_problem(seed, quadratic, equality)
-        reference = problem.solve(solver=PrimalDualSolver(TIGHT))
+        reference = _clarabel_optimum(problem)
         result = problem.solve(solver=HsdSolver(TIGHT))
         self.assertIs(result.status, SolveStatus.OPTIMAL, result.message)
         self.assertAlmostEqual(
-            result.objective_value,
-            reference.objective_value,
-            delta=1e-7 * (1.0 + abs(reference.objective_value)),
+            result.objective_value, reference, delta=1e-7 * (1.0 + abs(reference))
         )
         stationarity, negative, complementarity, violation = _kkt_residuals(
             problem, result
@@ -153,11 +210,11 @@ class LayeredSolveTest(unittest.TestCase):
         c = np.array([1.0, 2.0, 0.5])
         problem = Problem.maximize(LinearObjective(c=c)).subject_to(ineq=layers)
         result = problem.solve(solver=HsdSolver(TIGHT))
-        reference = problem.solve(solver=PrimalDualSolver(TIGHT))
-        self.assertIs(result.status, SolveStatus.OPTIMAL)
-        self.assertAlmostEqual(
-            result.objective_value, reference.objective_value, places=6
+        reference = _clarabel_optimum(
+            Problem.minimize(LinearObjective(c=c)).subject_to(ineq=layers), sign=-1.0
         )
+        self.assertIs(result.status, SolveStatus.OPTIMAL)
+        self.assertAlmostEqual(result.objective_value, reference, places=6)
         self.assertAlmostEqual(result.objective_value, float(c @ result.solution))
 
     def test_opposed_rows_go_through_the_presolve(self) -> None:
