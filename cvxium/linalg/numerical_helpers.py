@@ -1328,6 +1328,8 @@ def solve_block_plus_one(
     A12: npt.NDArray[np.float64],
     A22: float,
     A11_solve: Callable[..., npt.NDArray[np.float64]],
+    *,
+    A12_prime: npt.NDArray[np.float64] | None = None,
     **kwargs: Any,
 ) -> npt.NDArray[np.float64]:
     """Solve a block-plus-one system by its scalar Schur complement.
@@ -1352,6 +1354,10 @@ def solve_block_plus_one(
      A11_solve : Callable[..., npt.NDArray[np.float64]]
         Solves A11 y = c, called as ``A11_solve(c, **kwargs)``; must accept a vector or
         a matrix.
+     A12_prime : npt.NDArray[np.float64] | None
+        A11^{-1} A12, of length M, when the caller already has it (``ArrowSystem``
+        keeps it across the solves of one matrix); ``None`` computes it, at the cost of
+        one more solve with A11.
      **kwargs : Any
         Extra arguments passed to ``A11_solve``.
 
@@ -1400,7 +1406,8 @@ def solve_block_plus_one(
     else:
         raise ValueError("b must be either a 1D or 2D NumPy array.")
 
-    A12_prime = A11_solve(A12, **kwargs)
+    if A12_prime is None:
+        A12_prime = A11_solve(A12, **kwargs)
     b1_prime = A11_solve(b1, **kwargs)
     s = A22 - np.dot(A12, A12_prime)
     if s <= 0.0:
@@ -1565,11 +1572,74 @@ def multiply_arrow_sparsity_pattern(
     return z
 
 
+def schur_elimination(
+    A12: npt.NDArray[np.float64],
+    A22: npt.NDArray[np.float64],
+    A11_solve: Callable[..., npt.NDArray[np.float64]],
+    **kwargs: Any,
+) -> tuple[npt.NDArray[np.float64], tuple[npt.NDArray[np.float64], bool]]:
+    """Eliminate A11 from a symmetric 2 × 2 block matrix, for ``solve_with_schur``.
+
+    Forms A12' = A11^{-1} A12 and the Schur complement
+       S = A22 - A12^T A12',
+    symmetrized to remove rounding skew, and factors S by Cholesky. Every solve with
+    the same matrix reuses the pair, so a caller that solves it more than once (as
+    ``ArrowSystem`` does) computes it once.
+
+    Parameters
+    ----------
+     A12 : npt.NDArray[np.float64]
+        Off-diagonal block, of shape (M, p).
+     A22 : npt.NDArray[np.float64]
+        Lower-right block, of shape (p, p).
+     A11_solve : Callable[..., npt.NDArray[np.float64]]
+        Solves A11 y = c, called as ``A11_solve(c, **kwargs)``; must accept a matrix.
+     **kwargs : Any
+        Extra arguments passed to ``A11_solve``.
+
+    Returns
+    -------
+     A12_prime : npt.NDArray[np.float64]
+        A11^{-1} A12, of shape (M, p).
+     factor : tuple[npt.NDArray[np.float64], bool]
+        The Cholesky factor of S, as ``scipy.linalg.cho_factor`` returns it.
+
+    Raises
+    ------
+     NewtonStepError
+        When S is not positive definite or is non-finite, so H is not positive
+        definite. Errors from ``A11_solve`` propagate unchanged.
+
+    """
+    A12_prime = A11_solve(A12, **kwargs)
+    S = A22 - A12.T @ A12_prime
+    # Symmetric cleanup: A12.T @ A12_prime is mathematically symmetric, but
+    # floating-point rounding adds a small skew that propagates into Cholesky as a
+    # spurious negative-eigenvalue artifact when S is near-singular.
+    S = 0.5 * (S + S.T)
+    try:
+        factor = linalg.cho_factor(S, lower=True)
+    except np.linalg.LinAlgError:
+        raise NewtonStepError("H is not positive definite") from None
+    except ValueError:
+        # scipy's check_finite raises ValueError (not LinAlgError) on inf/NaN; a
+        # non-finite Schur complement means the Newton step is unusable. Mirrors
+        # ``_solve_schur_complement`` and ``solve_banded``.
+        if not np.all(np.isfinite(S)):
+            raise NewtonStepError(_diagnose_nonfinite(S, "Schur complement")) from None
+        raise
+    return A12_prime, factor
+
+
 def solve_with_schur(
     b: npt.NDArray[np.float64],
     A12: npt.NDArray[np.float64],
     A22: npt.NDArray[np.float64],
     A11_solve: Callable[..., npt.NDArray[np.float64]],
+    *,
+    elimination: (
+        tuple[npt.NDArray[np.float64], tuple[npt.NDArray[np.float64], bool]] | None
+    ) = None,
     **kwargs: Any,
 ) -> npt.NDArray[np.float64]:
     """Solve a symmetric 2 × 2 block system by its Schur complement.
@@ -1594,6 +1664,11 @@ def solve_with_schur(
      A11_solve : Callable[..., npt.NDArray[np.float64]]
         Solves A11 y = c, called as ``A11_solve(c, **kwargs)``; must accept a vector or
         a matrix.
+     elimination : tuple | None
+        The pair (A11^{-1} A12, Cholesky factor of S) from ``schur_elimination``, when
+        the caller already has it (``ArrowSystem`` keeps it across the solves of one
+        matrix); ``None`` computes it, at the cost of p solves with A11 and a
+        factorization.
      **kwargs : Any
         Extra arguments passed to ``A11_solve``.
 
@@ -1654,27 +1729,11 @@ def solve_with_schur(
     else:
         raise ValueError("b must be either a 1D or 2D NumPy array.")
 
-    A12_prime = A11_solve(A12, **kwargs)
+    if elimination is None:
+        elimination = schur_elimination(A12, A22, A11_solve, **kwargs)
+    A12_prime, factor = elimination
     b1_prime = A11_solve(b1, **kwargs)
-    S = A22 - A12.T @ A12_prime
-    # Symmetric cleanup: A12.T @ A12_prime is mathematically symmetric, but
-    # floating-point rounding adds a small skew that propagates into Cholesky as a
-    # spurious negative-eigenvalue artifact when S is near-singular.
-    S = 0.5 * (S + S.T)
-
-    try:
-        c, lower = linalg.cho_factor(S, lower=True)
-        x2 = linalg.cho_solve((c, lower), b2 - A12.T @ b1_prime)
-    except np.linalg.LinAlgError:
-        raise NewtonStepError("H is not positive definite") from None
-    except ValueError:
-        # scipy's check_finite raises ValueError (not LinAlgError) on inf/NaN; a
-        # non-finite Schur complement means the Newton step is unusable. Mirrors
-        # ``_solve_schur_complement`` and ``solve_banded``.
-        if not np.all(np.isfinite(S)):
-            raise NewtonStepError(_diagnose_nonfinite(S, "Schur complement")) from None
-        raise
-
+    x2 = linalg.cho_solve(factor, b2 - A12.T @ b1_prime)
     x1 = b1_prime - A12_prime @ x2
     if b.ndim == 1:
         return np.concatenate([x1, x2])
@@ -2478,6 +2537,8 @@ def solve_kkt_system(
     g: npt.NDArray[np.float64],
     hessian_solve: Callable[..., npt.NDArray[np.float64]],
     g_bot: npt.NDArray[np.float64] | None = None,
+    *,
+    B: npt.NDArray[np.float64] | None = None,
     **kwargs: Any,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
     """Solve an equality-constrained KKT system by block elimination.
@@ -2504,6 +2565,10 @@ def solve_kkt_system(
         Lower (equality-residual) block of the right-hand side, of length p. ``None``
         means zero, the equality-feasible Newton step. A nonzero ``g_bot`` arises in
         primal-dual methods, where the iterate need not satisfy A x = b mid-iteration.
+     B : npt.NDArray[np.float64] | None
+        H^{-1} A^T, of shape (M, p), when the caller already has it
+        (``SchurComplementSaddleSystem`` keeps it across the solves of one matrix);
+        ``None`` computes it, at the cost of p solves with H (one batched solve).
      **kwargs : Any
         Extra arguments passed to ``hessian_solve``.
 
@@ -2566,7 +2631,8 @@ def solve_kkt_system(
         )
 
     # Step 1: form B = H^{-1} * A^T and b = H^{-1} * g
-    B = hessian_solve(A.T, **kwargs)
+    if B is None:
+        B = hessian_solve(A.T, **kwargs)
     b = hessian_solve(g, **kwargs)
 
     # Step 2: form -S = A * B and -c = A * b - g_bot (g_bot defaults to 0)

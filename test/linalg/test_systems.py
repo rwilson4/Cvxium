@@ -3245,3 +3245,62 @@ class AugmentedLagrangianSaddleTest(unittest.TestCase):
     def test_a_positive_definite_base_is_eliminated_as_given(self) -> None:
         saddle, _, _ = self._saddle(np.linspace(1.0, 2.0, 8))
         self.assertIsNone(saddle._augmented_hessian())
+
+
+class _CountingSystem(DenseSystem):
+    """A DenseSystem that counts its solves, one per call."""
+
+    def __init__(self, matrix: npt.NDArray[np.float64]) -> None:
+        super().__init__(matrix)
+        self.dense = matrix
+        self.solves = 0
+
+    def solve(self, b: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        self.solves += 1
+        return super().solve(b)
+
+
+class EliminationCacheTest(unittest.TestCase):
+    """Repeated solves with one matrix reuse its elimination (issue #68).
+
+    The primal-dual solver solves each Newton matrix several times (predictor,
+    corrector, refinement, the saddle elimination), so the part of a solve that
+    depends only on the matrix is computed on the first solve and kept.
+    """
+
+    @staticmethod
+    def _spd(n: int, seed: int) -> npt.NDArray[np.float64]:
+        rng = np.random.default_rng(seed)
+        R = rng.standard_normal((n, n))
+        return np.asarray(R @ R.T + n * np.eye(n))
+
+    @parameterized.expand([(1,), (3,)])
+    def test_arrow_system_eliminates_its_core_once(self, p: int) -> None:
+        M = 6
+        rng = np.random.default_rng(p)
+        core = _CountingSystem(self._spd(M, 0))
+        border = 0.3 * rng.standard_normal((M, p))
+        corner = self._spd(p, 1) + 10.0 * np.eye(p)
+        H = ArrowSystem(core, border, corner)
+        dense = np.block([[core.dense, border], [border.T, corner]])
+        for k in range(3):
+            b = rng.standard_normal(M + p)
+            np.testing.assert_allclose(H.solve(b), np.linalg.solve(dense, b))
+            # The first solve also forms A11^{-1} A12; later ones solve A11 once.
+            self.assertEqual(core.solves, k + 2)
+
+    def test_schur_saddle_solves_h_against_a_once(self) -> None:
+        M, p = 7, 2
+        rng = np.random.default_rng(3)
+        hessian = _CountingSystem(self._spd(M, 4))
+        A = rng.standard_normal((p, M))
+        saddle = SchurComplementSaddleSystem(hessian, A)
+        kkt = np.block([[hessian.dense, A.T], [A, np.zeros((p, p))]])
+        for k in range(3):
+            b_top, b_bottom = rng.standard_normal(M), rng.standard_normal(p)
+            delta_x, nu = saddle.solve(b_top, b_bottom)
+            np.testing.assert_allclose(
+                np.r_[delta_x, nu], np.linalg.solve(kkt, np.r_[b_top, b_bottom])
+            )
+            # H^{-1} A^T on the first solve only; then two solves per call.
+            self.assertEqual(hessian.solves, 2 * k + 3)
