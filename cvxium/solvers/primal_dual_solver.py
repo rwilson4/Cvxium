@@ -354,6 +354,60 @@ class _InfeasibleStartError(Exception):
     """An infeasible-start solve (#101) gave up; ``solve`` falls back to Phase I."""
 
 
+# An infeasible start (#101) gives up for Phase I when, with no strictly feasible
+# iterate seen yet, the slack-form residual has not shrunk by ``_INFEASIBLE_DECAY``
+# over the last ``_INFEASIBLE_WINDOW`` iterations.
+_INFEASIBLE_WINDOW = 10
+_INFEASIBLE_DECAY = 0.5
+
+
+class _InfeasibilityWatch:
+    """Abandon an infeasible start whose primal residual stops shrinking (#101).
+
+    On a feasible problem the slack-form residual r_p = f(x) + z shrinks by the
+    factor 1 - α on affine rows at every step and nearly so on curved ones, and it
+    reaches the feasible set long before the gap closes. On an infeasible problem
+    the steps shorten and r_p plateaus while λ grows. Once an iterate is strictly
+    feasible the watch stands down: the loop then finishes like a feasible start.
+    The fallback is today's Phase I, which certifies infeasibility.
+
+    """
+
+    def __init__(self) -> None:
+        self._history: list[float] = []
+
+    def observe(self, pri_norm: float, anchor: _FeasibleAnchor) -> None:
+        """Record this iteration's slack-form residual norm.
+
+        Parameters
+        ----------
+         pri_norm : float
+            ||r_p|| over the slack-form rows.
+         anchor : _FeasibleAnchor
+            The loop's anchor; once it is valid the watch no longer fires.
+
+        Raises
+        ------
+         _InfeasibleStartError
+            When no strictly feasible iterate has been seen and ||r_p|| has not
+            fallen below ``_INFEASIBLE_DECAY`` times its value
+            ``_INFEASIBLE_WINDOW`` iterations ago.
+
+        """
+        if anchor.valid:
+            return
+        self._history.append(pri_norm)
+        if len(self._history) <= _INFEASIBLE_WINDOW:
+            return
+        past = self._history[-1 - _INFEASIBLE_WINDOW]
+        if not pri_norm < _INFEASIBLE_DECAY * past:
+            raise _InfeasibleStartError(
+                f"slack-form residual {pri_norm:.3e} has not fallen below "
+                f"{_INFEASIBLE_DECAY} x {past:.3e} over {_INFEASIBLE_WINDOW} "
+                "iterations with no strictly feasible iterate"
+            )
+
+
 class _SlackRows:
     """Which inequality rows the primal-dual loop carries in slack form (issue #80).
 
@@ -1438,7 +1492,15 @@ class PrimalDualSolver(Solver):
         has no feasibility threshold (Phase I problems keep their strictly feasible
         path), some layer takes the slack form, the start is not already strictly
         feasible (that start needs no Phase I anyway, and keeps its established
-        path), and every constraint value there is finite.
+        path), every layer that cannot take the slack form is strictly satisfied
+        there, and every constraint value there is finite.
+
+        A violated layer without the slack form sends the problem to the Phase I
+        cascade instead of a Phase I over such layers alone: on its own, such a
+        layer's Phase I lacks the curvature the other layers' Hessians supply, and
+        its Newton system can be singular (a custom affine layer reporting only
+        G^T D G over a few of the variables, say). The cascade keeps the earlier
+        layers in the background.
 
         Parameters
         ----------
@@ -1464,6 +1526,12 @@ class PrimalDualSolver(Solver):
         )
         if problem.is_feasible(x):
             return None
+        if not all(
+            layer.is_satisfied(x)
+            for layer in problem.ineq
+            if not layer.supports_slack_form
+        ):
+            return None
         if not np.all(np.isfinite(_PrimalDualKernel.concat_constraints(problem, x))):
             return None
         return x
@@ -1471,12 +1539,11 @@ class PrimalDualSolver(Solver):
     def _solve_infeasible_start(
         self, problem: Problem, x: npt.NDArray[np.float64]
     ) -> SolveResult:
-        """Solve from a start that violates slack-form rows, without a full Phase I.
+        """Solve from a start that violates slack-form rows, without Phase I.
 
-        The layers that cannot take the slack form (custom curved layers that do not
-        opt in) are made strictly feasible first, by a Phase I over them alone; the
-        others start where they are, a violated row with a slack of its own
-        (``_slack_start``).
+        Every layer that cannot take the slack form is strictly satisfied at the
+        start (``_infeasible_start_point``); the others start where they are, a
+        violated row with a slack of its own (``_slack_start``).
 
         Parameters
         ----------
@@ -1488,37 +1555,18 @@ class PrimalDualSolver(Solver):
         Returns
         -------
          result : SolveResult
-            The solution, with the Phase I over the hard layers as its ``phase1`` part
-            when one ran.
+            The solution, with no ``phase1`` part.
 
         Raises
         ------
          _InfeasibleStartError
-            When the loop does not converge, or the start leaves a soft layer's domain
-            once the hard layers are made feasible.
-         ProblemCertifiablyInfeasibleError
-            Propagated when the hard layers alone are infeasible, which certifies the
-            whole problem infeasible.
+            When the loop does not converge, or gives up on a stalled primal residual
+            (``_InfeasibilityWatch``).
 
         """
-        hard = [layer for layer in problem.ineq if not layer.supports_slack_form]
-        phase1: SolveResult | None = None
-        if hard and not all(layer.is_satisfied(x) for layer in hard):
-            feasibility = self._solve_feasibility(
-                replace(problem, obj=None, ineq=hard), x
-            )
-            x = np.asarray(feasibility.solution)
-            phase1 = self._phase1_part(feasibility)
-            if not np.all(
-                np.isfinite(_PrimalDualKernel.concat_constraints(problem, x))
-            ):
-                raise _InfeasibleStartError("the start left a soft layer's domain")
-        result = (
-            self._run(problem, x, infeasible_start=True)
-            if problem.eq is None
-            else self._run_equality(problem, x, infeasible_start=True)
-        )
-        return replace(result, phase1=phase1)
+        if problem.eq is None:
+            return self._run(problem, x, infeasible_start=True)
+        return self._run_equality(problem, x, infeasible_start=True)
 
     def _run(
         self,
@@ -1606,6 +1654,7 @@ class PrimalDualSolver(Solver):
         # objective's scale; λ = 1 in Phase I, whose objective is the unit-scaled
         # slack, see ``_run_equality``) and the pull-back anchor.
         rows, carried, lmbda, anchor = self._slack_start(problem, x, infeasible_start)
+        watch = _InfeasibilityWatch()
         # Levenberg damping, carried across iterations; 0 = exact Newton step.
         damping = 0.0
 
@@ -1679,6 +1728,8 @@ class PrimalDualSolver(Solver):
             )
             dual_norm = float(np.linalg.norm(r_dual))
             pri_norm = 0.0 if soft is None else float(np.linalg.norm(soft.r_p))
+            if soft is not None and infeasible_start:
+                watch.observe(pri_norm, anchor)
             residual_norm = float(
                 np.sqrt(dual_norm * dual_norm + eta * eta + pri_norm * pri_norm)
             )
@@ -3268,6 +3319,7 @@ class PrimalDualSolver(Solver):
         # matches it and a gradient-balanced t (huge, against a unit ∇f0) would make
         # every weight λ / -f, and so an LP's H_pd, vanish.
         rows, carried, lmbda, anchor = self._slack_start(problem, x, infeasible_start)
+        watch = _InfeasibilityWatch()
         # Levenberg damping, carried across iterations; 0 = exact Newton step.
         damping = 0.0
 
@@ -3347,6 +3399,8 @@ class PrimalDualSolver(Solver):
             pri_norm = float(
                 np.linalg.norm(r_pri if soft is None else np.r_[r_pri, soft.r_p])
             )
+            if soft is not None and infeasible_start:
+                watch.observe(float(np.linalg.norm(soft.r_p)), anchor)
             residual_norm = float(
                 np.sqrt(dual_norm * dual_norm + eta * eta + pri_norm * pri_norm)
             )

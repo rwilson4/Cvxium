@@ -120,7 +120,7 @@
     53
   ],
   "test.problems.test_presolve.CustomSubclassTest.test_restrictable_subclass_is_presolved": [
-    10
+    8
   ],
   "test.problems.test_presolve.FindImplicitEqualitiesTest.test_auto_dispatches_on_size": [
     6
@@ -154,8 +154,8 @@
     66
   ],
   "test.problems.test_presolve.PresolvedSolveTest.test_solve_matches_explicit_equality_1_pd": [
-    10,
-    10
+    8,
+    8
   ],
   "test.problems.test_problem.ProblemMaximizeTest.test_solve_maximization_leaves_the_solution_point_untouched": [
     1
@@ -433,7 +433,7 @@
   ],
   "test.solvers.test_barrier_solver.UnboundedPhase1Test.test_solves_without_a_starting_point_1_bounds_first_primal_dual": [
     0,
-    9
+    10
   ],
   "test.solvers.test_barrier_solver.UnboundedPhase1Test.test_solves_without_a_starting_point_2_imbalance_first_barrier": [
     0,
@@ -441,7 +441,7 @@
   ],
   "test.solvers.test_barrier_solver.UnboundedPhase1Test.test_solves_without_a_starting_point_3_imbalance_first_primal_dual": [
     0,
-    11
+    10
   ],
   "test.solvers.test_equality_mehrotra.CentralPathDualsTest.test_matches_magnitudes_on_the_centering_direction": [
     8
@@ -553,13 +553,13 @@
     85
   ],
   "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_bounded_lp_matches_highs_3_primal_dual_3x2": [
-    8
+    6
   ],
   "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_bounded_lp_matches_highs_4_primal_dual_20x10": [
-    8
+    6
   ],
   "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_bounded_lp_matches_highs_5_primal_dual_200x100": [
-    8
+    7
   ],
   "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_feasibility_problem_finds_a_point_0_barrier_3x2": [
     2
@@ -589,13 +589,13 @@
     84
   ],
   "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_qp_reaches_phase_ii_3_primal_dual_3x2": [
-    13
+    8
   ],
   "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_qp_reaches_phase_ii_4_primal_dual_20x10": [
-    12
+    9
   ],
   "test.solvers.test_lineality_space.LinealitySpaceTest.test_a_qp_reaches_phase_ii_5_primal_dual_200x100": [
-    15
+    11
   ],
   "test.solvers.test_lineality_space.LinealitySpaceTest.test_an_unbounded_lp_is_certified_0_barrier": [
     3
@@ -619,7 +619,7 @@
     7
   ],
   "test.solvers.test_linear_programs.FreeVariableLinearProgramTest.test_matches_highs_5_primal_dual_noeq_cold": [
-    10
+    8
   ],
   "test.solvers.test_linear_programs.FreeVariableLinearProgramTest.test_matches_highs_6_primal_dual_eq_warm": [
     6
@@ -643,13 +643,13 @@
     7
   ],
   "test.solvers.test_linear_programs.InequalityFormLinearProgramTest.test_matches_highs_5_primal_dual_noeq_cold": [
-    11
+    9
   ],
   "test.solvers.test_linear_programs.InequalityFormLinearProgramTest.test_matches_highs_6_primal_dual_eq_warm": [
     8
   ],
   "test.solvers.test_linear_programs.InequalityFormLinearProgramTest.test_matches_highs_7_primal_dual_eq_cold": [
-    11
+    10
   ],
   "test.solvers.test_linear_programs.InequalityFormLinearProgramTest.test_the_issues_two_variable_lp": [
     53,
@@ -728,6 +728,14 @@
   "test.solvers.test_phase1_results.Phase1ResultTest.test_an_infeasible_start_records_the_cascade_3_primal_dual_True": [
     7
   ],
+  "test.solvers.test_phase1_results.Phase1ResultTest.test_primal_dual_starts_infeasible_without_phase1_0_no_equality": [
+    8,
+    12
+  ],
+  "test.solvers.test_phase1_results.Phase1ResultTest.test_primal_dual_starts_infeasible_without_phase1_1_equality": [
+    11,
+    7
+  ],
   "test.solvers.test_phase1_results.Phase1ResultTest.test_the_cascade_survives_serialization": [
     12
   ],
@@ -736,13 +744,13 @@
     22
   ],
   "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_a_cold_start_reaches_the_degenerate_optimum_0_seed_0": [
-    15
+    12
   ],
   "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_a_cold_start_reaches_the_degenerate_optimum_1_seed_3": [
-    17
+    14
   ],
   "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_a_cold_start_reaches_the_degenerate_optimum_2_seed_7": [
-    16
+    13
   ],
   "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_barrier_finds_a_feasible_start_0_seed_0": [
     93
@@ -898,7 +906,7 @@
     7
   ],
   "test.solvers.test_scale_invariance.LargeEqualityDataTest.test_solves_07_primal_dual_seed_1_cold": [
-    10
+    9
   ],
   "test.solvers.test_scale_invariance.LargeEqualityDataTest.test_solves_08_primal_dual_seed_4_warm": [
     6
@@ -910,7 +918,7 @@
     6
   ],
   "test.solvers.test_scale_invariance.LargeEqualityDataTest.test_solves_11_primal_dual_seed_7_cold": [
-    9
+    11
   ],
   "test.solvers.test_scale_invariance.ObjectiveScaleTest.test_a_fixed_scale_scales_the_gap_0_barrier": [
     43
@@ -974,6 +982,7 @@
   ],
   "test.solvers.test_singular_quadratic.BadlyScaledTest.test_primal_dual_certifies_a_valid_bound": [
     50,
+    50,
     100
   ],
   "test.solvers.test_singular_quadratic.BadlyScaledTest.test_without_the_retry_the_bound_is_lost": [
@@ -993,18 +1002,84 @@
     72
   ],
   "test.solvers.test_singular_quadratic.SingularQuadraticTest.test_certified_optimal_with_stationary_duals_2_PrimalDualSolver_ineq": [
-    13
+    11
   ],
   "test.solvers.test_singular_quadratic.SingularQuadraticTest.test_certified_optimal_with_stationary_duals_3_PrimalDualSolver_eq": [
-    14
+    13
   ],
   "test.solvers.test_singular_quadratic.SingularQuadraticTest.test_dual_bounds_the_other_solvers_optimum_0_ineq": [
     73,
-    13
+    11
   ],
   "test.solvers.test_singular_quadratic.SingularQuadraticTest.test_dual_bounds_the_other_solvers_optimum_1_eq": [
     72,
+    13
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_ball_qp_0": [
+    9
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_ball_qp_1": [
+    10
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_ball_qp_2": [
+    11
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_ball_qp_3": [
+    11
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_ball_qp_4": [
+    7
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_ball_qp_5": [
+    11
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_ball_qp_6": [
+    12
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_ball_qp_with_equality_0": [
+    6
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_ball_qp_with_equality_1": [
+    6
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_curved_layer_with_linear_rows_0_ball": [
+    15
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_curved_layer_with_linear_rows_1_ball": [
+    17
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_curved_layer_with_linear_rows_2_norm": [
+    12
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_objective_constraint": [
+    12
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_one_dimensional_grid_0": [
     14
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_one_dimensional_grid_1": [
+    8
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_one_dimensional_grid_2": [
+    8
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_one_dimensional_grid_3": [
+    14
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_one_dimensional_grid_4": [
+    10
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_one_dimensional_grid_5": [
+    11
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_one_dimensional_grid_6": [
+    14
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_one_dimensional_grid_7": [
+    10
+  ],
+  "test.solvers.test_slack_form.SlackFormTest.test_one_dimensional_grid_8": [
+    11
   ],
   "test.solvers.test_solve_second_order_cone_program.SolveSecondOrderConeProgramTest.test_a_soc_diag_hint_agrees_with_runtime_detection": [
     7,
@@ -1146,8 +1221,9 @@
     22
   ],
   "test.test_documentation.DocumentationExamplesTest.test_radiotherapy_qps_guide_examples_run": [
-    18,
-    18,
+    13,
+    13,
+    13,
     18,
     14
   ],
@@ -1155,7 +1231,7 @@
     0,
     64,
     73,
-    9,
+    10,
     87
   ],
   "test.test_documentation.DocumentationExamplesTest.test_unbounded_problems_guide_examples_run": [

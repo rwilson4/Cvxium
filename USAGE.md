@@ -464,7 +464,11 @@ writing once the layer is correct:
   slacks of their own (section 5a). This is unrelated to slack-form
   Phase I (section 4a). If f leaves its domain along a ray, also
   override `slack_max_step(w, dw)`, the largest step that keeps f
-  finite.
+  finite. The library's affine layers opt in too (section 4d). A
+  subclass of one that overrides `hessian_contribution` alone, to
+  report its Hessian in another shape, opts out, since the inherited
+  slack form would not use that shape; override
+  `slack_hessian_contribution` as well to keep it.
 
 ### 4c. Example: a squared-imbalance layer
 
@@ -586,6 +590,18 @@ to the last. Put layers that are easy to satisfy (bounds) first and the
 hardest last. A known strictly feasible point, passed as `x0`, skips the
 cascade entirely.
 
+`PrimalDualSolver` needs the cascade only for some layers. A layer with
+`supports_slack_form` (the library's affine and curved layers) can
+start where it is violated: the solver gives its rows slacks of their
+own and drives f_i(w) + s_i = 0 along with the gap (section 5a). When
+every layer that does not opt in holds strictly at the start, there is
+no Phase I at all; otherwise the cascade runs as above. Should the
+solve stall, as it does on an infeasible problem, the solver falls
+back to the cascade, which certifies infeasibility as usual
+(section 5c).
+`PrimalDualSettings(infeasible_start=False)` asks for the cascade
+directly.
+
 ## 5. Solving the problem and reading the result
 
 *Example 1, cont'd.* With both components written, the problem is a
@@ -653,6 +669,8 @@ each of their rows a slack of its own and drives f_i(w) + s_i = 0 as
 a residual. The iterate may then cross the boundary on the way, and
 at the end it is pulled back to strict feasibility. On #80's
 ball-constrained QPs this takes about ten iterations and never fails.
+Rows of affine layers that the start violates get slacks the same way,
+so for them the primal-dual method skips Phase I (section 4d).
 A custom curved layer, such as the squared imbalance here, stays on
 the strictly feasible path unless it opts in (section 4b). With
 such a layer, prefer `BarrierSolver`, or check a `PrimalDualSolver`
@@ -1252,8 +1270,12 @@ slacks), solves it, and maps the solution, the layers' multipliers and
 any certificate back, so `result.inequality_multipliers` and
 `result.equality_multipliers` read as for `PrimalDualSolver`. It needs
 no Phase I: on large QPs, where Phase I costs as much as the main solve,
-that makes it the faster choice (RadOptLIB's rt-qp-0062: 35 s against
-71 s for `PrimalDualSolver` with the same layers, issue #66). An
+that makes it the faster choice over a solver that runs one
+(RadOptLIB's rt-qp-0062: 35 s against 71 s for `PrimalDualSolver` with
+the same layers and Phase I, issue #66). `PrimalDualSolver` skips
+Phase I too when its layers take the slack form (section 4d), which
+narrows the gap: the radiotherapy guide's arrow formulation takes 27 s
+that way against 24 s for `HsdSolver`. An
 infeasible or unbounded problem comes back with status `INFEASIBLE` or
 `UNBOUNDED` and a certificate, rather than an exception: Farkas
 multipliers for the layers' rows in `certificate.dual_witness`, or an
