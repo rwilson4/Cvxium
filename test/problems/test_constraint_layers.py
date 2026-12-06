@@ -18,9 +18,12 @@ from cvxium.problems.constraint_layers import (
     SlackConstraintLayer,
 )
 from cvxium.problems.linear_constraints import (
+    ArrowLinearInequalityLayer,
+    BandedLinearInequalityLayer,
     BoundsConstraintLayer,
     EqualityConstraintLayer,
     ImbalanceConstraintLayer,
+    LinearInequalityConstraintLayer,
 )
 from cvxium.problems.objective import (
     QuadraticObjective,
@@ -1567,8 +1570,65 @@ class SlackFormContributionTest(unittest.TestCase):
                 got = layer.slack_hessian_contribution(w, lam, s).multiply(np.eye(M))
                 np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12)
 
-    def test_affine_layers_stay_on_the_strictly_feasible_path(self) -> None:
-        layer = BoundsConstraintLayer(lb=0.0, ub=1.0, dimension=3)
-        self.assertFalse(layer.supports_slack_form)
-        with self.assertRaises(NotImplementedError):
-            layer.slack_hessian_contribution(np.zeros(3), np.ones(6), np.ones(6))
+    @parameterized.expand(
+        [
+            ("bounds", BoundsConstraintLayer(lb=0.0, ub=1.0, dimension=6)),
+            ("lower_bound", BoundsConstraintLayer(lb=0.0, dimension=6)),
+            (
+                "partial_bounds",
+                BoundsConstraintLayer(
+                    lb=np.array([0.0, -np.inf, 0.0, -np.inf, 0.0, 0.0]),
+                    ub=np.array([1.0, 1.0, np.inf, np.inf, 1.0, 2.0]),
+                ),
+            ),
+            (
+                "linear",
+                LinearInequalityConstraintLayer(
+                    np.random.default_rng(1).standard_normal((4, 6)),
+                    cu=np.ones(4),
+                    cl=-np.ones(4),
+                ),
+            ),
+            (
+                "banded",
+                BandedLinearInequalityLayer(
+                    np.eye(6, k=1)[:-1] - np.eye(6)[:-1],
+                    np.ones(5),
+                    ridge_scale=0.0,
+                    ridge_floor=0.0,
+                ),
+            ),
+            (
+                "arrow",
+                ArrowLinearInequalityLayer(
+                    np.hstack([np.eye(4, k=1)[:-1] - np.eye(4)[:-1], np.ones((3, 2))]),
+                    cu=np.ones(3),
+                    core_dimension=4,
+                    ridge_scale=0.0,
+                    ridge_floor=0.0,
+                ),
+            ),
+            (
+                "imbalance",
+                ImbalanceConstraintLayer(
+                    B=np.random.default_rng(2).standard_normal((2, 6)),
+                    c=np.zeros(2),
+                    psi=0.1,
+                ),
+            ),
+        ]
+    )
+    def test_affine_layers_weight_rows_by_lambda_over_slack(
+        self, _name: str, layer: ConstraintLayer
+    ) -> None:
+        """An affine layer's slack form is G^T diag(λ / s) G, at an infeasible w (#101)."""
+        self.assertTrue(layer.supports_slack_form)
+        rng = np.random.default_rng(3)
+        w = 10.0 * rng.standard_normal(6)  # far outside every layer above
+        m = layer.num_constraints(6)
+        lam, s = rng.uniform(0.5, 2.0, m), rng.uniform(1e-3, 1.0, m)
+        G = layer.grad_constraints(w)
+        expected = G.T @ np.diag(lam / s) @ G
+        system = layer.slack_hessian_contribution(w, lam, s)
+        actual = np.column_stack([system.multiply(e) for e in np.eye(6)])
+        np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)

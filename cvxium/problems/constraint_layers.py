@@ -335,6 +335,37 @@ class ConstraintLayer(ABC):
         kappa = self.grad_constraints(w).T
         return ZeroSystem(len(w)).low_rank_update(kappa, -lmbda / f)
 
+    def _low_rank_slack_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return ``_low_rank_barrier_contribution`` in slack form.
+
+        The same low-rank update on zero, with factor G^T and weights λ_i / s_i in
+        place of -λ_i / f_i; for an affine layer it is the whole slack-form
+        contribution (``slack_hessian_contribution``).
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, of length M, at which G is evaluated; need not be
+            feasible.
+         lmbda : npt.NDArray[np.float64]
+            Per-constraint weights λ, of length m, positive.
+         slack : npt.NDArray[np.float64]
+            The rows' slacks s, of length m, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            A ``ZeroSystem`` carrying the single low-rank update.
+
+        """
+        kappa = self.grad_constraints(w).T
+        return ZeroSystem(len(w)).low_rank_update(kappa, lmbda / slack)
+
     @abstractmethod
     def hessian_curvature(
         self,
