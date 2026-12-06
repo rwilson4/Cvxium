@@ -33,6 +33,7 @@ from cvxium.problems.problem import Problem
 from cvxium.problems.result import SolveResult, SolveStatus
 from cvxium.solvers.barrier_solver import BarrierSolver
 from cvxium.solvers.primal_dual_solver import PrimalDualSolver
+from cvxium.solvers.settings import OptimizationSettings, PrimalDualSettings
 
 N, RANK, M = 30, 10, 60
 
@@ -162,9 +163,18 @@ class BadlyScaledTest(unittest.TestCase):
             ineq=[LinearInequalityConstraintLayer(d[:, None] * rows, cu=d * upper)],
         )
 
+    # The retry guards the Phase I path, whose strictly feasible start lands on the
+    # clamp; the infeasible start (#101) does not need it here.
+    _PHASE1 = OptimizationSettings(
+        primal_dual=PrimalDualSettings(infeasible_start=False)
+    )
+
     def test_primal_dual_certifies_a_valid_bound(self) -> None:
         problem = self._problem()
         result = problem.solve(solver=PrimalDualSolver())
+        self.assertIs(result.status, SolveStatus.OPTIMAL, result.message)
+        self.assertTrue(np.isfinite(result.dual_value))
+        result = problem.solve(solver=PrimalDualSolver(self._PHASE1))
         self.assertIs(result.status, SolveStatus.OPTIMAL, result.message)
         self.assertTrue(np.isfinite(result.dual_value))
         barrier = problem.solve(solver=BarrierSolver())
@@ -179,7 +189,7 @@ class BadlyScaledTest(unittest.TestCase):
         import cvxium.solvers.barrier_solver as barrier_module
 
         with patch.object(barrier_module, "_DUAL_ACTIVE_SET_PASSES", 0):
-            result = self._problem().solve(solver=PrimalDualSolver())
+            result = self._problem().solve(solver=PrimalDualSolver(self._PHASE1))
         self.assertFalse(np.isfinite(result.dual_value))
 
 

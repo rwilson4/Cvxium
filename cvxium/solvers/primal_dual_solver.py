@@ -1392,7 +1392,14 @@ class PrimalDualSolver(Solver):
         # Start infeasible when the layers allow it (#101): no Phase I, or one over the
         # layers that cannot take the slack form. A start that does not converge
         # falls back to the Phase I path below, which also certifies infeasibility.
-        x_start = self._infeasible_start_point(problem, x0)
+        settings = (
+            self.settings if self.settings is not None else OptimizationSettings()
+        )
+        x_start = (
+            self._infeasible_start_point(problem, x0)
+            if settings.primal_dual.infeasible_start
+            else None
+        )
         if x_start is not None:
             try:
                 return self._solve_infeasible_start(problem, x_start)
@@ -1982,10 +1989,12 @@ class PrimalDualSolver(Solver):
 
         From a strictly feasible start every slack is -f(x). From an infeasible one
         (#101) every soft row's slack is
-           z_i = max(-f_i(x), 0) + δ,   δ = max(1, 1.5 max_soft f_i(x)),
-        Mehrotra's shift of the starting point, so f(x) + z is the residual the
-        iteration drives to zero; the duals then start from those slacks in place of
-        -f. (Starting a violated row's slack at 1 instead doubled the iteration count.)
+           z_i = max(-f_i(x), 0) + δ_L,   δ_L = max(1, 1.5 max_{j in L} f_j(x)),
+        Mehrotra's shift of the starting point, taken per layer L, so f(x) + z is the
+        residual the iteration drives to zero; the duals then start from those slacks
+        in place of -f. Starting a violated row's slack at 1 doubled the iteration
+        count, and one shift across layers carried 1e6-scale rows onto unit bounds and
+        quadrupled it.
 
         Parameters
         ----------
@@ -2013,10 +2022,13 @@ class PrimalDualSolver(Solver):
         f = _PrimalDualKernel.concat_constraints(problem, x)
         carried = -f
         if infeasible_start:
-            # Mehrotra's shift: every soft slack moves up by 1.5 times the worst
-            # violation (at least 1), so the start is positive and roughly centered,
-            # with the violated rows on the scale of their residual.
-            delta = max(1.0, 1.5 * float(np.max(f[rows.mask], initial=0.0)))
+            # Mehrotra's shift, layer by layer: every soft slack moves up by 1.5 times
+            # its layer's worst violation (at least 1), so the start is positive and
+            # roughly centered, with violated rows on their layer's scale.
+            delta = np.zeros(f.size)
+            for sl in rows.slices:
+                if sl is not None:
+                    delta[sl] = max(1.0, 1.5 * float(np.max(f[sl], initial=0.0)))
             carried = np.where(rows.mask, np.maximum(-f, 0.0) + delta, carried)
         if none_throws(problem.obj).feasibility_threshold is not None:
             lmbda = np.ones(f.size)

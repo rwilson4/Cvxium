@@ -24,8 +24,11 @@ from cvxium.problems.problem import Problem
 from cvxium.problems.result import SolveResult, SolveStatus
 from cvxium.solvers.barrier_solver import BarrierSolver
 from cvxium.solvers.primal_dual_solver import PrimalDualSolver
+from cvxium.solvers.settings import OptimizationSettings, PrimalDualSettings
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from cvxium.solvers.solver import Solver
 
 N = 6
@@ -73,9 +76,16 @@ def _chain(result: SolveResult) -> list[SolveResult]:
     return levels
 
 
-_SOLVERS: list[tuple[str, type[Solver]]] = [
+def _phase1_primal_dual() -> PrimalDualSolver:
+    """``PrimalDualSolver`` on its Phase I path, without the infeasible start (#101)."""
+    return PrimalDualSolver(
+        OptimizationSettings(primal_dual=PrimalDualSettings(infeasible_start=False))
+    )
+
+
+_SOLVERS: list[tuple[str, Callable[[], Solver]]] = [
     ("barrier", BarrierSolver),
-    ("primal_dual", PrimalDualSolver),
+    ("primal_dual", _phase1_primal_dual),
 ]
 
 
@@ -84,7 +94,7 @@ class Phase1ResultTest(unittest.TestCase):
 
     @parameterized.expand(_SOLVERS)
     def test_a_feasible_start_records_no_phase1(
-        self, _name: str, solver: type[Solver]
+        self, _name: str, solver: Callable[[], Solver]
     ) -> None:
         problem, x_c = _problem()
         result = problem.solve(solver=solver(), x0=x_c)
@@ -99,7 +109,7 @@ class Phase1ResultTest(unittest.TestCase):
         ]
     )
     def test_an_infeasible_start_records_the_cascade(
-        self, _name: str, solver: type[Solver], with_equality: bool
+        self, _name: str, solver: Callable[[], Solver], with_equality: bool
     ) -> None:
         problem, _ = _problem(with_equality)
         result = problem.solve(solver=solver(), x0=-np.ones(N))
@@ -117,9 +127,24 @@ class Phase1ResultTest(unittest.TestCase):
         leading = Problem(ineq=problem.ineq[:-1], eq=problem.eq)
         self.assertTrue(leading.is_feasible(levels[-1].solution))
 
+    @parameterized.expand([("no_equality", False), ("equality", True)])
+    def test_primal_dual_starts_infeasible_without_phase1(
+        self, _name: str, with_equality: bool
+    ) -> None:
+        """By default the affine layers start where they are, with slacks (#101)."""
+        problem, _ = _problem(with_equality)
+        result = problem.solve(solver=PrimalDualSolver(), x0=-np.ones(N))
+        self.assertIs(result.status, SolveStatus.OPTIMAL, result.message)
+        self.assertIsNone(result.phase1)
+        self.assertTrue(problem.is_feasible(result.solution))
+        reference = problem.solve(solver=_phase1_primal_dual(), x0=-np.ones(N))
+        self.assertAlmostEqual(
+            result.objective_value, reference.objective_value, delta=1e-6
+        )
+
     def test_the_cascade_survives_serialization(self) -> None:
         problem, _ = _problem()
-        result = problem.solve(solver=PrimalDualSolver(), x0=-np.ones(N))
+        result = problem.solve(solver=_phase1_primal_dual(), x0=-np.ones(N))
         restored = SolveResult.deserialize(result.serialize())
         original, copied = _chain(result), _chain(restored)
         self.assertEqual(len(copied), len(original))
@@ -129,7 +154,7 @@ class Phase1ResultTest(unittest.TestCase):
 
     @parameterized.expand(_SOLVERS)
     def test_a_feasibility_problem_returns_its_own_cascade(
-        self, _name: str, solver: type[Solver]
+        self, _name: str, solver: Callable[[], Solver]
     ) -> None:
         # With no objective the result is the Phase I result itself; its phase1 is
         # the cascade beneath the last layer.
