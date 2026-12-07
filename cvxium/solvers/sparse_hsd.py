@@ -86,7 +86,19 @@ HEAVY_ROW_MIN_CORE: int = 256
 
 COUPLING_ROWS_MAX: int = 200
 """Most coupling rows kept explicit; past this the low-degree elimination is
-skipped, since the dense Schur complement of the explicit rows would grow too big."""
+skipped, since the dense Schur complement of the explicit rows would grow too big.
+The same cap applies to dense rows (``DENSE_ROW_FRACTION``)."""
+
+DENSE_ROW_FRACTION: float = 0.1
+"""Without the low-degree split, a row of R touching more than this fraction of the
+r rest columns is dense: eliminated into S_L = ... + R_L^T Δ_L^{-1} R_L, it alone
+would fill a block of order its degree. When r exceeds ``DENSE_FACTOR_MAX``, so S_L
+would otherwise be sparse, such rows are kept explicit with the tight rows (issue
+#121: the 50 coverage rows of the linear-programs guide's media plan, each touching
+all 20,000 placements, filled S_L to 20,000 x 20,000, 3 GB, and the solve ran out
+of memory; kept explicit, S_L is diagonal and the explicit block 50 x 50). The
+row-space M is then factored by eliminating the other rows first, so the dense rows
+fill only their own Schur complement (``_factor_spd_partitioned``)."""
 
 LOOSE_RATIO: float = 1e-6
 """A row is eliminated through its slack when Δ_i ≥ LOOSE_RATIO (R W R^T)_ii; the
@@ -132,8 +144,9 @@ class _ColumnStructure:
         Indices, among the r rest columns, of the low-degree ones (at most
         ``LOW_DEGREE_MAX`` nonzeros); empty when the elimination does not apply.
      coupling_rows : npt.NDArray[np.intp]
-        Rows touching more than ``COUPLING_ROW_LOW_COLUMNS`` low-degree columns,
-        always kept explicit; empty when ``low`` is.
+        Rows always kept explicit: with the low-degree split, those touching more
+        than ``COUPLING_ROW_LOW_COLUMNS`` low-degree columns; without it, the dense
+        rows (``_dense_rows``).
      rest_columns : npt.NDArray[np.intp]
         For each rest column, the column of A it represents.
      heavy : npt.NDArray[np.bool_]
@@ -242,6 +255,8 @@ class _ColumnStructure:
         singleton_value2 = U.data[U.indptr[singleton]] ** 2
         R = scipy.sparse.csc_matrix(U[:, rest])
         low, coupling_rows = _low_degree_split(R, rep_pinned[rest])
+        if low.size == 0:
+            coupling_rows = _dense_rows(R)
         return _ColumnStructure(
             group=group,
             scale2=scale2,
@@ -354,6 +369,37 @@ def _low_degree_split(
     if coupling_rows.size > COUPLING_ROWS_MAX:
         return none, none
     return low, coupling_rows
+
+
+def _dense_rows(R: scipy.sparse.csc_matrix) -> npt.NDArray[np.intp]:
+    """Find the rows of R that would fill a large S_L if eliminated into it.
+
+    Applies only when R has more than ``DENSE_FACTOR_MAX`` columns, so that S_L is
+    factored sparsely; a smaller S_L is factored densely and its fill costs
+    nothing. A row is dense when it touches more than ``DENSE_ROW_FRACTION`` of
+    the columns. When more than ``COUPLING_ROWS_MAX`` rows qualify, none is
+    returned: the explicit block would then be too big to factor densely.
+
+    Parameters
+    ----------
+     R : scipy.sparse.csc_matrix
+        The rest columns, of shape (p, r).
+
+    Returns
+    -------
+     dense_rows : npt.NDArray[np.intp]
+        The rows to keep explicit, possibly none.
+
+    """
+    none = np.empty(0, dtype=np.intp)
+    r = int(R.shape[1])
+    if r <= DENSE_FACTOR_MAX:
+        return none
+    degree = np.diff(scipy.sparse.csr_matrix(R).indptr)
+    dense = np.flatnonzero(degree > DENSE_ROW_FRACTION * r).astype(np.intp)
+    if dense.size > COUPLING_ROWS_MAX:
+        return none
+    return dense
 
 
 def _factor_spd(
@@ -784,8 +830,20 @@ class _NormalEquations:
                 M_dense[np.diag_indices_from(M_dense)] += delta
                 self._approx = _factor_spd(M_dense)
             else:
-                M = scipy.sparse.diags(delta) + R @ (scipy.sparse.diags(w_rest) @ R.T)
-                self._approx = _factor_spd(scipy.sparse.csc_matrix(M))
+                M = scipy.sparse.csc_matrix(
+                    scipy.sparse.diags(delta) + R @ (scipy.sparse.diags(w_rest) @ R.T)
+                )
+                if structure.low.size == 0 and structure.coupling_rows.size:
+                    # Dense rows (``_dense_rows``) fill M's factor across all its
+                    # rows; eliminating the others first leaves them a Schur
+                    # complement of their own small order. On the media plan at
+                    # 20,000 placements this replaced SuperLU factorizations of
+                    # 9-16 s with ones well under a second (issue #121).
+                    others = np.ones(p, dtype=bool)
+                    others[structure.coupling_rows] = False
+                    self._approx = _factor_spd_partitioned(M, np.flatnonzero(others))
+                else:
+                    self._approx = _factor_spd(M)
             self.space = "row"
             return
         self.space = "split"

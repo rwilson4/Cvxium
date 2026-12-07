@@ -92,7 +92,9 @@ class ColumnStructureTest(unittest.TestCase):
                 normal = _NormalEquations(structure, A, d)
                 self.assertEqual(normal.space, "split")
                 self.assertEqual(normal.num_tight, 3 if tight else 0)
-                M = (A @ scipy.sparse.diags(d) @ A.T).toarray()
+                M = np.asarray(
+                    (A @ scipy.sparse.diags(d) @ A.T).toarray(), dtype=np.float64
+                )
                 rhs = rng.standard_normal(12)
                 z = normal.approx_solve(rhs)
                 self.assertLess(np.linalg.norm(M @ z - rhs), 1e-8 * np.linalg.norm(rhs))
@@ -105,7 +107,7 @@ class ColumnStructureTest(unittest.TestCase):
         normal = _NormalEquations(_ColumnStructure.from_matrix(A), A, d)
         self.assertEqual(normal.space, "row")
         rhs = rng.standard_normal(5)
-        M = (A @ scipy.sparse.diags(d) @ A.T).toarray()
+        M = np.asarray((A @ scipy.sparse.diags(d) @ A.T).toarray(), dtype=np.float64)
         np.testing.assert_allclose(M @ normal.approx_solve(rhs), rhs, atol=1e-10)
 
 
@@ -492,6 +494,92 @@ class LowDegreeEliminationTest(unittest.TestCase):
         pair_rows = [n_dose + n_slack + 1, n_dose + n_slack + 2]
         np.testing.assert_array_equal(hsd.rows[1], pair_rows)
         np.testing.assert_array_equal(highs.rows[1], pair_rows)
+
+
+def _media_form(
+    rng: np.random.Generator, placements: int, segments: int
+) -> scipy.sparse.csr_matrix:
+    """A media plan in standard form (issue #121): bound rows x + s = u, one per
+    placement, and dense coverage rows R x - s' = r, one per segment."""
+    cover = scipy.sparse.csr_matrix(rng.dirichlet(np.full(segments, 0.5), placements).T)
+    eye = scipy.sparse.identity(placements, format="csr")
+    bounds = scipy.sparse.hstack(
+        [eye, eye, scipy.sparse.csr_matrix((placements, segments))]
+    )
+    coverage = scipy.sparse.hstack(
+        [
+            cover,
+            scipy.sparse.csr_matrix((segments, placements)),
+            -scipy.sparse.identity(segments),
+        ]
+    )
+    return scipy.sparse.csr_matrix(scipy.sparse.vstack([bounds, coverage]))
+
+
+class DenseRowTest(unittest.TestCase):
+    """Issue #121: without the low-degree split, dense rows stay explicit, so
+    neither S_L nor the row-space M is factored with their fill."""
+
+    placements, segments = 200, 5
+
+    def test_dense_rows_are_kept_explicit(self) -> None:
+        """Past DENSE_FACTOR_MAX rest columns the coverage rows are coupling rows,
+        and below it none is."""
+        A = _media_form(np.random.default_rng(0), self.placements, self.segments)
+        coverage = self.placements + np.arange(self.segments)
+        with patch.object(sparse_hsd, "DENSE_FACTOR_MAX", 50):
+            structure = _ColumnStructure.from_matrix(A)
+        self.assertEqual(structure.low.size, 0)
+        np.testing.assert_array_equal(structure.coupling_rows, coverage)
+        self.assertEqual(_ColumnStructure.from_matrix(A).coupling_rows.size, 0)
+
+    @parameterized.expand([(0,), (150,)])
+    def test_normal_equations_solve(self, num_tight_bounds: int) -> None:
+        """M z = rhs is solved in both spaces: the split when few bound rows are
+        tight, and the row space, factored around the dense rows, when many are."""
+        rng = np.random.default_rng(1)
+        A = _media_form(rng, self.placements, self.segments)
+        n = int(A.shape[1])
+        d = rng.uniform(0.5, 2.0, n)
+        slack = self.placements + np.arange(num_tight_bounds)
+        d[slack] = 1e-9  # upper bound active: the slack's weight vanishes
+        with (
+            patch.object(sparse_hsd, "DENSE_FACTOR_MAX", 50),
+            patch.object(
+                sparse_hsd,
+                "_factor_spd_partitioned",
+                wraps=sparse_hsd._factor_spd_partitioned,
+            ) as partitioned,
+        ):
+            structure = _ColumnStructure.from_matrix(A)
+            normal = _NormalEquations(structure, A, d)
+        self.assertEqual(normal.space, "row" if num_tight_bounds else "split")
+        self.assertEqual(partitioned.called, bool(num_tight_bounds))
+        M = np.asarray((A @ scipy.sparse.diags(d) @ A.T).toarray(), dtype=np.float64)
+        rhs = rng.standard_normal(int(A.shape[0]))
+        z = normal.approx_solve(rhs)
+        np.testing.assert_allclose(M @ z, rhs, atol=1e-8 * float(np.linalg.norm(rhs)))
+
+    def test_media_plan_solves(self) -> None:
+        """The media plan solves to the same optimum with dense rows explicit."""
+        rng = np.random.default_rng(2)
+        m, k = self.placements, self.segments
+        cover = rng.dirichlet(np.full(k, 0.5), size=m).T
+        u = rng.uniform(50.0, 150.0, m)
+        cost = rng.lognormal(np.log(5.0), 0.5, m)
+        problem = Problem.minimize(LinearObjective(cost / 1e3)).subject_to(
+            ineq=[
+                BoundsConstraintLayer(lb=np.zeros(m), ub=u),
+                LinearInequalityConstraintLayer(cover, cl=0.3 * (cover @ u)),
+            ]
+        )
+        reference = problem.solve(solver=HsdSolver())
+        with patch.object(sparse_hsd, "DENSE_FACTOR_MAX", 50):
+            result = problem.solve(solver=HsdSolver())
+        self.assertEqual(result.status, SolveStatus.OPTIMAL)
+        self.assertAlmostEqual(
+            result.objective_value, reference.objective_value, places=6
+        )
 
 
 class DenseOrderDispatchTest(unittest.TestCase):
