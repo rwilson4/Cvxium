@@ -380,8 +380,11 @@ class DispatchTest(unittest.TestCase):
     def test_nearly_opposed_rows_with_dense_a(self, seed: int, eta_h: float) -> None:
         """Rows that are opposed up to 1e-6 make M = A W^2 A^T nearly singular
         without an exact zero in its LU. Formed in double, M loses its small
-        eigenvalues, and the dense embedding stalled at ACCEPTABLE although an exact
-        solve converges (issue #113); a dense A now takes the sparse embedding."""
+        eigenvalues, and the dense embedding stalled at ACCEPTABLE on both cases
+        (Linux, Python 3.13) although an exact solve converges (issue #113); a dense
+        A now takes the sparse embedding. Whether the dense embedding survives
+        depends on how the rounding of M falls, so it differs by platform and BLAS
+        (on CI's Python 3.11 it converged on the first case) and is not asserted."""
         rng = np.random.default_rng(20 + seed)
         m, M = 40, 10
         G = rng.standard_normal((m, M))
@@ -397,7 +400,6 @@ class DispatchTest(unittest.TestCase):
         problem = Problem.minimize(LinearObjective(c=np.zeros(A.shape[1]))).subject_to(
             eq=EqualityConstraintLayer(A, h)
         )
-        self.assertEqual(_solve(problem, _HsdEmbedding).status, SolveStatus.ACCEPTABLE)
         result = HsdSolver(cones=[Nonneg(A.shape[1])]).solve(problem)
         self.assertEqual(result.status, SolveStatus.OPTIMAL, result.message)
 

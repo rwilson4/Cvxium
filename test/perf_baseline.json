@@ -1242,11 +1242,9 @@
     12
   ],
   "test.solvers.test_sparse_hsd.DispatchTest.test_nearly_opposed_rows_with_dense_a_0": [
-    16,
     9
   ],
   "test.solvers.test_sparse_hsd.DispatchTest.test_nearly_opposed_rows_with_dense_a_1": [
-    14,
     8
   ],
   "test.solvers.test_sparse_hsd.DispatchTest.test_sparse_a_and_nonneg_cones_choose_the_sparse_embedding": [
