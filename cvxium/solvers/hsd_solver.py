@@ -1359,7 +1359,7 @@ class _HsdEmbedding:
             Propagated from ``Cone.prepare_w_squared`` when x or s is not strictly
             inside its cone.
          np.linalg.LinAlgError
-            When the reduced system is singular.
+            When M is singular or the bordered system's pivot vanishes.
 
         Notes
         -----
@@ -1373,9 +1373,18 @@ class _HsdEmbedding:
         with
            M = A W^2 A^T,       u = A W^2 c + b,
            v = b - A W^2 c,     ω = c^T W^2 c + κ / τ
-        (ω is ``sigma`` in the code, unrelated to the centering parameter). The
-        homogenizing row and column make the system nonsymmetric. Each cone contributes
-        its blocks of M, A W^2 c and c^T W^2 c through
+        The homogenizing row and column make the system nonsymmetric, and it is not
+        factored as a whole: ``_factor_reduced`` factors M alone and forms
+        z_2 = M^{-1} u and x_2 = W^2 (A^T z_2 - c) once per iterate. Each solve then
+        forms, with r = rhs_d + rhs_xs,
+           z_1 = M^{-1} (rhs_p - A W^2 r),   x_1 = W^2 (A^T z_1 + r),
+           Δτ = (rhs_g + rhs_tk / τ + c^T x_1 - b^T z_1) / pivot,
+           Δy = z_1 + Δτ z_2,   Δx = x_1 + Δτ x_2.
+        The numerator equals the eliminated rhs_tau - v^T z_1, and the pivot equals
+        ω + v^T z_2, but both are formed from vectors before any inner product: in
+        the textbook form ω and v^T z_2 grow like W^2 near the boundary and cancel,
+        and the LU of the bordered matrix turned singular before convergence
+        (issue #104). Each cone contributes its blocks of M and A W^2 c through
         ``Cone.accumulate_normal_equations``, and products W^2 v go through
         ``Cone.apply_w_squared``, so W^2 is never formed densely. Assembling M costs
         O(p^2 n), the dense solve O(p^3), and the remaining products O(p n).
@@ -1406,62 +1415,76 @@ class _HsdEmbedding:
             ]
             cache = (self._version, nt_factors, *self._factor_reduced(nt_factors))
             self._kkt_cache = cache
-        _, nt_factors, u, v, lu = cache
+        _, nt_factors, lu, z2, x2, pivot = cache
 
-        def apply_w_squared(v: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-            """Multiply a vector by the block-diagonal W^2.
-
-            Applies each cone's ``apply_w_squared`` to its block, using the factors
-            precomputed for this solve.
-
-            Parameters
-            ----------
-             v : npt.NDArray[np.float64]
-                Vector of length n to multiply.
-
-            Returns
-            -------
-             W2v : npt.NDArray[np.float64]
-                The product W^2 v, of length n.
-
-            """
-            out = np.empty_like(v)
-            for cone, sl, nt in zip(
-                self._cones, self._cone_slices, nt_factors, strict=False
-            ):
-                out[sl] = cone.apply_w_squared(nt, v[sl])
-            return out
-
+        # Eliminate the border by hand (see Notes): z_1 = M^{-1} (rhs_p - A W^2 r),
+        # x_1 = W^2 (A^T z_1 + r), then Δτ from these vectors and the pivot.
         p_term = rhs_d + rhs_xs  # (n,)
-        Wp = apply_w_squared(p_term)
-        rhs_y = rhs_p - A @ Wp  # (p,)
-        rhs_tau = rhs_g + float(c @ Wp) + rhs_tk / tau
-
-        # Solve the factored (p+1) x (p+1) reduced system.
-        rhs_red = np.empty(p + 1, dtype=np.float64)
-        rhs_red[:p] = rhs_y
-        rhs_red[p] = rhs_tau
-        sol = np.asarray(scipy.linalg.lu_solve(lu, rhs_red), dtype=np.float64)
-        delta_y = sol[:p]
-        delta_tau = float(sol[p])
-
-        # Back-substitute.
-        delta_x = apply_w_squared(A.T @ delta_y - c * delta_tau + p_term)
+        if p > 0:
+            Wp = self._apply_w_squared(nt_factors, p_term)
+            z1 = np.asarray(
+                scipy.linalg.lu_solve(lu, rhs_p - A @ Wp, check_finite=False),
+                dtype=np.float64,
+            )
+        else:
+            z1 = np.zeros(0, dtype=np.float64)
+        x1 = self._apply_w_squared(nt_factors, A.T @ z1 + p_term)
+        delta_tau = (rhs_g + rhs_tk / tau + float(c @ x1) - float(self._b @ z1)) / pivot
+        delta_y = z1 + delta_tau * z2
+        delta_x = x1 + delta_tau * x2
         delta_s = -A.T @ delta_y + c * delta_tau - rhs_d
         delta_kappa = (rhs_tk - kappa * delta_tau) / tau
 
         return delta_x, delta_y, delta_tau, delta_s, delta_kappa
 
-    def _factor_reduced(
-        self, nt_factors: list[Any]
-    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], Any]:
-        """Assemble and LU-factor the reduced system of ``kkt_solve`` at the iterate.
+    def _apply_w_squared(
+        self, nt_factors: list[Any], v: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        """Multiply a vector by the block-diagonal W^2 at the iterate.
 
-        Builds
-           K = [ M     -u ]
-               [ v^T    ω ],
-        with M = A W^2 A^T, u = A W^2 c + b, v = b - A W^2 c and ω = c^T W^2 c + κ / τ,
-        from the cones' ``accumulate_normal_equations``, and factors it once.
+        Parameters
+        ----------
+         nt_factors : list[Any]
+            Each cone's ``prepare_w_squared`` factors at the iterate.
+         v : npt.NDArray[np.float64]
+            Vector of length n to multiply.
+
+        Returns
+        -------
+         W2v : npt.NDArray[np.float64]
+            The product W^2 v, of length n.
+
+        """
+        out = np.empty_like(v)
+        for cone, sl, nt in zip(
+            self._cones, self._cone_slices, nt_factors, strict=False
+        ):
+            out[sl] = cone.apply_w_squared(nt, v[sl])
+        return out
+
+    def _factor_reduced(self, nt_factors: list[Any]) -> tuple[
+        Any,
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        float,
+    ]:
+        """Factor M and eliminate the border of ``kkt_solve``'s reduced system.
+
+        LU-factors M = A W^2 A^T, assembled from the cones'
+        ``accumulate_normal_equations`` (with a rounding-level shift δ I when the
+        plain LU is exactly singular), and solves it once with the border column
+        u = A W^2 c + b:
+           z_2 = M^{-1} u,   x_2 = W^2 (A^T z_2 - c),
+        so that a step is Δy = z_1 + Δτ z_2 and Δx = x_1 + Δτ x_2. The Schur pivot of
+        the bordered system is ω + v^T z_2, with ω = c^T W^2 c + κ / τ and
+        v = b - A W^2 c. Near the boundary both terms grow like W^2 and cancel, so it
+        is computed instead from the identity
+           b^T z_2 = x_2^T W^{-2} x_2 + c^T x_2 + (b - A x_2)^T z_2
+        (A x_2 = b up to the accuracy of z_2) as
+           κ / τ + x_2^T W^{-2} x_2 + (b - A x_2)^T z_2,
+        where x_2^T W^{-2} x_2 = x_2^T (A^T z_2 - c) is a W^2-norm and the last term
+        is a small residual that keeps the pivot consistent with the computed z_2.
+        This is the LP case of the sparse embedding's pivot.
 
         Parameters
         ----------
@@ -1470,17 +1493,21 @@ class _HsdEmbedding:
 
         Returns
         -------
-         u : npt.NDArray[np.float64]
-            The border column, of length p.
-         v : npt.NDArray[np.float64]
-            The border row, of length p.
          lu : Any
-            The LU factorization of K (``scipy.linalg.lu_factor``).
+            The LU factorization of M (``scipy.linalg.lu_factor``), or None when
+            p = 0.
+         z2 : npt.NDArray[np.float64]
+            M^{-1} u, of length p.
+         x2 : npt.NDArray[np.float64]
+            W^2 (A^T z_2 - c), of length n.
+         pivot : float
+            The Schur pivot of the bordered system.
 
         Raises
         ------
          np.linalg.LinAlgError
-            When K is exactly singular.
+            When M is not finite or exactly singular, or the pivot is not finite or
+            zero.
 
         """
         tau = self._tau
@@ -1490,33 +1517,53 @@ class _HsdEmbedding:
         A = self._A
         b = self._b
         c = self._c
-        M = np.zeros((p, p), dtype=np.float64)
-        AW2c = np.zeros(p, dtype=np.float64)
-        cW2c = 0.0
-        for cone, sl, nt in zip(
-            self._cones, self._cone_slices, nt_factors, strict=False
-        ):
-            M_b, AW2c_b, cW2c_b = cone.accumulate_normal_equations(nt, A[:, sl], c[sl])
-            M += M_b
-            AW2c += AW2c_b
-            cW2c += cW2c_b
-        u = AW2c + b
-        v = b - AW2c
-        K = np.zeros((p + 1, p + 1), dtype=np.float64)
-        K[:p, :p] = M
-        K[:p, p] = -u
-        K[p, :p] = v
-        K[p, p] = cW2c + kappa / tau
-        if not np.all(np.isfinite(K)):
-            raise np.linalg.LinAlgError("HSD reduced system is not finite.")
-        with warnings.catch_warnings():
-            # An exactly singular K is reported below as LinAlgError, which the
-            # iteration loop handles; SciPy's own warning would only duplicate it.
-            warnings.simplefilter("ignore", scipy.linalg.LinAlgWarning)
-            lu, piv = scipy.linalg.lu_factor(K, check_finite=False)
-        if np.any(np.diag(lu) == 0.0):
-            raise np.linalg.LinAlgError("HSD reduced system is singular.")
-        return u, v, (lu, piv)
+        lu: Any = None
+        z2 = np.zeros(0, dtype=np.float64)
+        if p > 0:
+            M = np.zeros((p, p), dtype=np.float64)
+            AW2c = np.zeros(p, dtype=np.float64)
+            for cone, sl, nt in zip(
+                self._cones, self._cone_slices, nt_factors, strict=False
+            ):
+                M_b, AW2c_b, _ = cone.accumulate_normal_equations(nt, A[:, sl], c[sl])
+                M += M_b
+                AW2c += AW2c_b
+            if not (np.all(np.isfinite(M)) and np.all(np.isfinite(AW2c))):
+                raise np.linalg.LinAlgError("HSD normal equations are not finite.")
+            with warnings.catch_warnings():
+                # Exact singularity is handled below; SciPy's warning would only
+                # duplicate it.
+                warnings.simplefilter("ignore", scipy.linalg.LinAlgWarning)
+                lu = scipy.linalg.lu_factor(M, check_finite=False)
+                if np.any(np.diag(lu[0]) == 0.0):
+                    # Near a solution of a problem without a strict interior (opposed
+                    # rows forcing slacks to zero), M's smallest true eigenvalue
+                    # falls below its rounding error, about n ε ‖M‖, and the LU can
+                    # hit an exact zero. The direction it loses moves Δx only through
+                    # vanishing W^2 weights, so M + δ I with δ at that rounding level
+                    # gives a usable step; the pivot's residual term keeps Δτ
+                    # consistent with the perturbed z_2.
+                    delta = A.shape[1] * np.finfo(np.float64).eps
+                    delta *= float(np.max(np.abs(np.diag(M))))
+                    lu = scipy.linalg.lu_factor(
+                        M + delta * np.eye(p), check_finite=False
+                    )
+            if np.any(np.diag(lu[0]) == 0.0):
+                raise np.linalg.LinAlgError("HSD normal equations are singular.")
+            z2 = np.asarray(
+                scipy.linalg.lu_solve(lu, AW2c + b, check_finite=False),
+                dtype=np.float64,
+            )
+        ATz2_c = A.T @ z2 - c
+        x2 = self._apply_w_squared(nt_factors, ATz2_c)
+        pivot = kappa / tau + float(x2 @ ATz2_c)
+        if p > 0:
+            pivot += float((b - A @ x2) @ z2)
+        if not np.isfinite(pivot) or pivot == 0.0:
+            raise np.linalg.LinAlgError(
+                f"HSD bordered system is singular (pivot {pivot!r})."
+            )
+        return lu, z2, x2, pivot
 
     def quadratic_form(self) -> float:
         """Return x^T P x at the embedded iterate, 0 without a quadratic objective.

@@ -276,12 +276,14 @@ class HsdSolverTest(unittest.TestCase):
 
     def test_status_one_on_soft_tolerance(self) -> None:
         """When the hard tolerance is unreachable but the soft is met, status = 1."""
-        # Hard tolerance impossibly tight (1e-30) but the soft to a
-        # value the long-step driver actually reaches.
+        # Hard tolerance below anything the iteration budget reaches (the apex
+        # pin's gap halves per step once pres and dres vanish, so 1e-30 is reached
+        # now that the bordered pivot no longer cancels, issue #104), and the soft
+        # one a value the long-step driver reaches.
         solver = HsdSolver(
             cones=[SecondOrderCone(dim=3)],
             settings=OptimizationSettings(
-                outer=OuterSettings(tolerance=1e-30, tolerance_soft=1e-4),
+                outer=OuterSettings(tolerance=1e-300, tolerance_soft=1e-4),
             ),
         )
         result = solver.solve(problem=_pin_apex_problem(), x0=np.zeros(3))
