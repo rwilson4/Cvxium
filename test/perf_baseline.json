@@ -526,7 +526,7 @@
     5
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_status_one_on_soft_tolerance": [
-    7
+    101
   ],
   "test.solvers.test_hsd_solver.HsdSolverTest.test_status_zero_on_hard_tolerance": [
     5
@@ -1214,7 +1214,7 @@
     7
   ],
   "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_empty_interior_partition_2": [
-    6,
+    7,
     7
   ],
   "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_empty_interior_partition_3": [
