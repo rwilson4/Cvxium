@@ -24,22 +24,22 @@ that capture it, and measure the payoff:
 | Cvxium, a 10-line custom layer (dense Newton system) | `PrimalDualSolver` | 270–400 s * |
 | Cvxium, a custom sparse arrow system and layer, with Phase I | `PrimalDualSolver` | 40–45 s |
 | Cvxium, the same layers, no Phase I | `PrimalDualSolver` | 27–28 s |
-| Cvxium, the same layers | `HsdSolver` | 21–22 s † |
+| Cvxium, the same layers | `HsdSolver` | 22–24 s † |
 
 Every solve that finishes matches RadOptLIB's reference solution, to
 a relative duality gap of 5e-9 or better. Writing the structure down
 makes Cvxium 4.5 to 6.5 times faster than its first working
 formulation, and faster than Clarabel; starting from an infeasible
 point, without Phase I, takes a third off again, leaving
-`PrimalDualSolver` about 1.4 times slower than `HsdSolver` when both
+`PrimalDualSolver` about 1.3 times slower than `HsdSolver` when both
 are timed in the same session (see No Phase I, below). (All timings come from a 4-core
 Intel Xeon at 2.1 GHz with 15 GB of memory, NumPy 2.4, SciPy 1.17, and
 Clarabel 0.11, in a shared virtual machine; expect different absolute
 numbers elsewhere. We give the range of three runs. The row marked *
 comes from an earlier session, in which the machine ran about a third
 slower; see The payoff. The row marked † comes from a later session, on
-a 4-core Xeon at 2.3 GHz that ran about a tenth slower: there
-`PrimalDualSolver` without Phase I took 31 s.)
+a 4-core Xeon at 2.3 GHz that ran up to a tenth slower: there
+`PrimalDualSolver` without Phase I took 29 to 31 s.)
 
 The instance file is 15 MB and is downloaded separately, so the
 documentation tests cannot run on it. Instead, every `python` block
@@ -674,9 +674,9 @@ np.testing.assert_allclose(x_hsd, stock.solution, atol=1e-5)
 np.testing.assert_allclose(hsd.objective_value, objective_clarabel, rtol=1e-6)
 ```
 
-On rt-qp-0062 it takes 24 iterations and 21 to 22 seconds (in the
+On rt-qp-0062 it takes 23 iterations and 22 to 24 seconds (in the
 later session; see The payoff), and reaches a relative duality gap of
-3.6e-10. Its multipliers come back for the problem's own layers, the
+1.9e-9. Its multipliers come back for the problem's own layers, the
 fixed pair included, as with the other solvers.
 
 Three differences matter here:
@@ -687,20 +687,15 @@ Three differences matter here:
   factors its own normal equations; it finds the dense beamlet block on
   its own. So the structure this guide writes speeds up the barrier and
   primal-dual methods, and `HsdSolver` solves the stock formulation
-  just as well, without its memory problem: 24 iterations, 21 to 22
+  just as well, without its memory problem: 23 iterations, 20 to 21
   seconds (in the later session; see The payoff).
-- **Its answer is feasible to the tolerance, not strictly.** The
+- **Its answer is feasible to rounding, not strictly.** The
   primal-dual method's solution satisfies every inequality strictly,
   slack form or not: it ends with a pull-back to a strictly feasible
-  iterate, whose cost the convergence test counts. `HsdSolver`'s
-  violates G x ≤ h by up to 1.2e-6 (6e-9 relative to the largest
-  |G x|; 3.5e-6 and 1.9e-8 for the stock formulation). And it ends
-  close to the accuracy of its normal equations: past about 22
-  iterations its primal residual stops falling, at about 5e-9 against
-  the 1e-8 tolerance. Where that floor lands above the tolerance,
-  `HsdSolver` returns its best iterate with status `ACCEPTABLE`. In ten
-  solves, of rt-qp-0062 and of copies with q perturbed by one part in a
-  million, in both formulations, all reached the tolerance.
+  iterate, whose cost the convergence test counts. `HsdSolver` drives
+  its primal residual to about 1e-15 and ends with rows on their
+  bounds: its solution violates G x ≤ h by at most 2.6e-16, in both
+  formulations, which is rounding in G x.
 - **It certifies infeasibility in the same solve.** On an infeasible
   problem `HsdSolver` returns a certificate. The primal-dual method's
   infeasible start instead notices that its primal residual has
@@ -713,8 +708,8 @@ On rt-qp-0062 (rows marked * come from an earlier session, in which
 the same machine ran about a third slower: the arrow formulation's
 `PrimalDualSolver` solve with Phase I took 60 s there and Clarabel 67 s;
 rows marked † from a later session on a 4-core Xeon at 2.3 GHz, which
-ran about a tenth slower: `PrimalDualSolver` without Phase I took 31 s
-there, against 27 to 28 s below):
+ran up to a tenth slower: `PrimalDualSolver` without Phase I took 29 to
+31 s there, against 27 to 28 s below):
 
 | Formulation | Solver | Iterations (Phase I + main) | Time | Rel. duality gap |
 |---|---|---|---|---|
@@ -725,8 +720,8 @@ there, against 27 to 28 s below):
 | Sparse arrow system, Phase I | `PrimalDualSolver` | 18 + 26 | 40–45 s | 1.8e-9 |
 | Sparse arrow system, no Phase I | `PrimalDualSolver` | 27 | 27–28 s | 4.6e-9 |
 | Sparse arrow system | `BarrierSolver` | 10 outer | 272 s * | 3.8e-9 |
-| Stock layers | `HsdSolver` | 24 (no Phase I) | 21–22 s † | 3.8e-10 |
-| Sparse arrow layers | `HsdSolver` | 24 (no Phase I) | 21–22 s † | 3.6e-10 |
+| Stock layers | `HsdSolver` | 23 (no Phase I) | 20–21 s † | 1.9e-9 |
+| Sparse arrow layers | `HsdSolver` | 23 (no Phase I) | 22–24 s † | 1.9e-9 |
 
 Where both run Phase I, the two Cvxium formulations take the same
 number of iterations to the same objective value, to all printed
@@ -740,7 +735,7 @@ the Lagrangian dual value d at the reported multipliers; its reference
 solution scores 6.2e-9. Of the two methods that use the arrow system,
 `PrimalDualSolver` is the faster here: it needs far fewer Newton steps
 than the barrier method's nested centering, and without Phase I it
-takes a third less time again, about 1.4 times `HsdSolver`'s time
+takes a third less time again, about 1.3 times `HsdSolver`'s time
 in the same session and twice as fast as Clarabel, with a strictly feasible answer.
 `HsdSolver` does not use the arrow system (see No Phase I), so the two
 formulations differ for it only in the order of the variables.
