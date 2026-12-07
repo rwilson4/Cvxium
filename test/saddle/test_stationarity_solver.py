@@ -1693,25 +1693,36 @@ class PrimalDualStationaritySolverTest(unittest.TestCase):
         """A recentering pass that fails leaves the caller's own diagnosis intact.
 
         The retry is strictly best-effort: it may turn a failure into a success,
-        never into a *different* failure. Phase I can decline a domain the main
-        loop accepted -- a lone ``SquaredNormConstraintLayer`` is exactly such a
-        case today, since ``BarrierSolver`` requires at least one inequality layer
-        and this layer offers no ``interior_point`` hook to short-circuit that --
-        and a caller who then read a ``ValueError`` about barrier internals would
-        be looking at the recovery's problem instead of their own. The original
-        ``StationarityConvergenceError`` propagates, with the recovery's failure
-        chained as context. The test below covers the sibling layer that does
-        supply the hook, and so is rescued rather than re-raised.
+        never into a *different* failure. A caller who read a ``ValueError`` about
+        barrier internals would be looking at the recovery's problem instead of
+        their own, so the original ``StationarityConvergenceError`` propagates, with
+        the recovery's failure chained as context. (This test once relied on Phase
+        I rejecting a lone ``SquaredNormConstraintLayer``; since issue #107 that
+        layer is rescued, see the test below, so the failure is patched in.)
         """
         problem = _hugging_problem([SquaredNormConstraintLayer(dimension=2, phi=1.0)])
         solver = PrimalDualStationaritySolver()
+        error = ValueError("BarrierSolver requires at least one inequality layer")
         with (
             _starve_first_run(solver),
+            patch.object(solver, "_centered_start", side_effect=error),
             self.assertRaises(StationarityConvergenceError) as caught,
         ):
             solver.solve(problem, x0=_hugging_seed(problem), y0=np.zeros(2))
         self.assertIn("0-iteration budget", caught.exception.result.message)
-        self.assertIsInstance(caught.exception.__context__, ValueError)
+        self.assertIs(caught.exception.__context__, error)
+
+    def test_recentering_rescues_a_lone_squared_norm_y_block(self) -> None:
+        """A lone direct layer with no ``interior_point`` hook recenters (#107).
+
+        Its Phase I takes the slack form, so the recovery no longer depends on the
+        layer knowing a point in closed form.
+        """
+        problem = _hugging_problem([SquaredNormConstraintLayer(dimension=2, phi=1.0)])
+        solver = PrimalDualStationaritySolver()
+        with _starve_first_run(solver):
+            result = solver.solve(problem, x0=_hugging_seed(problem), y0=np.zeros(2))
+        self.assertEqual(result.status, SolveStatus.OPTIMAL)
 
     def test_recentering_failure_outside_the_optimization_family_is_absorbed(
         self,
@@ -1752,11 +1763,12 @@ class PrimalDualStationaritySolverTest(unittest.TestCase):
 
         A y-block whose only inequality is one ellipsoid is the shape the robust
         confidence region builds, and it used to defeat Phase I outright: the
-        direct-form path hoists the sole layer into the objective slot and leaves
-        ``BarrierSolver`` with no inequality at all. ``NormConstraintLayer`` now
-        answers ``interior_point`` with its analytic center, so the recovery has a
-        centered point to fall back on and the rescue reaches the block that
-        motivated it -- not just the polyhedral x side.
+        direct-form path hoisted the sole layer into the objective slot and left
+        ``BarrierSolver`` with no inequality at all (issue #107; a lone direct layer
+        now takes the slack form). ``NormConstraintLayer`` also answers
+        ``interior_point`` with its analytic center, so the recovery has a centered
+        point to fall back on and the rescue reaches the block that motivated it --
+        not just the polyhedral x side.
         """
         problem = _hugging_problem(
             [NormConstraintLayer(B=np.eye(2), c=np.zeros(2), phi=1.0)]

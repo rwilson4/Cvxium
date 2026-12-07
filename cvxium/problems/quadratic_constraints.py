@@ -68,14 +68,13 @@ class NormConstraintLayer(DirectConstraintLayer):
     ``hessian_curvature`` at unit weight, the rank-q update 2 B^T B on a zero base,
     which Newton steps exploit.
 
-    The ``shift`` and ``ds`` arguments of the layer protocol must be zero here, and
-    ``constraints``, ``hessian_contribution`` and ``btls_max_step`` assert it. A shift
-    does not commute with squaring: the bound
+    The ``shift`` and ``ds`` arguments of the layer protocol act on the encoded value,
+    as for any layer: ``constraints(w, shift)`` is ‖B w - c‖^2 - φ^2 - shift. A shift
+    does not commute with squaring, so the shifted bound
        ‖B w - c‖^2 ≤ φ^2 + shift
-    is not equivalent to ‖B w - c‖ ≤ φ + shift, so accepting a non-zero shift would
-    silently change the feasible region. No caller needs one: ``Problem.make_phase1``
-    shifts only the active layer of a slack-form Phase I, and a direct layer always
-    takes the direct form.
+    is not ‖B w - c‖ ≤ φ + shift. The one caller that shifts, the slack-form Phase I
+    that ``Problem.make_phase1`` builds for a lone direct layer (issue #107), needs only
+    that a negative shift implies the unshifted bound, which holds in either form.
 
     Parameters
     ----------
@@ -157,26 +156,17 @@ class NormConstraintLayer(DirectConstraintLayer):
          w : npt.NDArray[np.float64]
             Point at which the constraint is evaluated, of length M.
          shift : float
-            Must be zero; see the class description.
+            Relaxation subtracted from the encoded value; see the class description.
 
         Returns
         -------
          c : npt.NDArray[np.float64]
-            The constraint value, of length 1; negative when w strictly satisfies the
-            bound.
-
-        Raises
-        ------
-         AssertionError
-            When ``shift`` is not zero.
+            The constraint value ‖B w - c‖^2 - φ^2 - shift, of length 1; negative when w
+            strictly satisfies the shifted bound.
 
         """
-        assert shift == 0.0, (
-            "NormConstraintLayer does not support non-zero shift in squared-form "
-            "encoding; see class docstring."
-        )
         v = self.B @ w - self.c
-        return np.array([float(np.dot(v, v)) - self.phi_squared])
+        return np.array([float(np.dot(v, v)) - self.phi_squared - shift])
 
     def grad_constraints(
         self,
@@ -288,7 +278,7 @@ class NormConstraintLayer(DirectConstraintLayer):
             The weight λ, of length 1. Required; the ``None`` default exists only so the
             signature matches ``Objective.hessian_contribution``.
          shift : float
-            Must be zero; see the class description.
+            Relaxation subtracted from the encoded value; see the class description.
 
         Returns
         -------
@@ -298,26 +288,21 @@ class NormConstraintLayer(DirectConstraintLayer):
         Raises
         ------
          ValueError
-            When ``lmbda`` is ``None``, or when w is not strictly feasible (f ≥ 0).
-         AssertionError
-            When ``shift`` is not zero.
+            When ``lmbda`` is ``None``, or when w is not strictly feasible for the
+            shifted bound (f ≥ 0).
 
         """
         if lmbda is None:
             raise ValueError(
                 "NormConstraintLayer.hessian_contribution requires `lmbda`."
             )
-        assert shift == 0.0, (
-            "NormConstraintLayer does not support non-zero shift in squared-form "
-            "encoding; see class docstring."
-        )
         v = self.B @ w - self.c
-        f = float(np.dot(v, v)) - self.phi_squared
+        f = float(np.dot(v, v)) - self.phi_squared - shift
         if f >= 0.0:
             raise ValueError(
                 "Barrier argument out of domain: ||Bw - c||^2 must be strictly less "
-                f"than phi^2 (got ||Bw - c||^2 = {float(np.dot(v, v))}, "
-                f"phi^2 = {self.phi_squared})."
+                f"than phi^2 + shift (got ||Bw - c||^2 = {float(np.dot(v, v))}, "
+                f"phi^2 = {self.phi_squared}, shift = {shift})."
             )
         lam = float(lmbda[0])
         BTv = self.B.T @ v
@@ -480,14 +465,16 @@ class NormConstraintLayer(DirectConstraintLayer):
         ds: float = 0.0,
         line_search: LineSearchSettings | None = None,
     ) -> float:
-        """Find the largest step that keeps ‖B (w + α dw) - c‖^2 below φ^2.
+        """Find the largest step that keeps ‖B (w + α dw) - c‖^2 below φ^2 + shift + α ds.
 
         With v = B w - c, the constraint at step α is the quadratic inequality
-           a α^2 + 2 b α + e < 0,   a = ‖B dw‖^2,   b = v^T B dw,   e = ‖v‖^2 - φ^2.
+           a α^2 + 2 b α + e < 0,
+        with
+           a = ‖B dw‖^2,   b = v^T B dw - ds / 2,   e = ‖v‖^2 - φ^2 - shift.
         Strict feasibility gives e < 0, so when a > 0 the roots have opposite signs and
-        the positive root is the step to the boundary. When a = 0 (B dw = 0) the
-        constraint value does not change along dw and the step is unbounded. The bound
-        is closed form, so ``line_search`` is ignored.
+        the positive root is the step to the boundary. When a = 0 (B dw = 0) the left
+        side is e - α ds, which reaches zero at α = e / ds when ds < 0 and never
+        otherwise. The bound is closed form, so ``line_search`` is ignored.
 
         Parameters
         ----------
@@ -496,21 +483,20 @@ class NormConstraintLayer(DirectConstraintLayer):
          dw : npt.NDArray[np.float64]
             Step direction, of length M.
          shift : float
-            Must be zero; see the class description.
+            Relaxation of the encoded value at α = 0.
          ds : float
-            Must be zero; see the class description.
+            Rate at which the relaxation grows with α.
          line_search : LineSearchSettings | None
             Ignored.
 
         Returns
         -------
          alpha : float
-            The step at which the constraint reaches the boundary; inf when B dw = 0.
+            The step at which the constraint reaches the boundary; inf when it never
+            does.
 
         Raises
         ------
-         AssertionError
-            When ``shift`` or ``ds`` is not zero.
          ValueError
             Propagated from ``math.sqrt`` when w is not strictly feasible and the
             discriminant is negative.
@@ -524,22 +510,16 @@ class NormConstraintLayer(DirectConstraintLayer):
            -e / (b + sqrt(b^2 - a e)).
 
         """
-        assert shift == 0.0, (
-            "NormConstraintLayer does not support non-zero shift in squared-form "
-            "encoding; see class docstring."
-        )
-        assert ds == 0.0, (
-            "NormConstraintLayer does not support non-zero ds in squared-form "
-            "encoding; see class docstring."
-        )
         v = self.B @ w - self.c
         Bdw = self.B @ dw
         a_q = float(np.dot(Bdw, Bdw))
-        b_q = float(np.dot(v, Bdw))
-        e_q = float(np.dot(v, v)) - self.phi_squared
+        b_q = float(np.dot(v, Bdw)) - 0.5 * ds
+        e_q = float(np.dot(v, v)) - self.phi_squared - shift
         if a_q <= 0.0:
-            # ||B(w + alpha dw) - c||^2 is constant in alpha (B dw == 0); the
-            # constraint stays satisfied for all alpha.
+            # ||B(w + alpha dw) - c||^2 is constant in alpha (B dw == 0), so the
+            # left side e_q - alpha ds is linear: it reaches zero only when ds < 0.
+            if ds < 0.0:
+                return e_q / ds
             return np.inf
         disc = b_q * b_q - a_q * e_q
         # e_q < 0 and a_q > 0 imply disc > 0; the larger root is positive
@@ -942,6 +922,14 @@ class SquaredNormConstraintLayer(DirectConstraintLayer):
             Propagated from ``math.sqrt`` when w is not strictly feasible and the
             discriminant is negative.
 
+        Notes
+        -----
+        For b > 0 the numerator of the positive root cancels catastrophically when
+        |a e| is much smaller than b^2, so in that case the code uses the algebraically
+        equal form
+           -e / (b + sqrt(b^2 - a e)),
+        as ``NormConstraintLayer.btls_max_step`` does.
+
         """
         a = float(np.dot(dw, dw))
         b_lin = float(np.dot(w, dw)) - 0.5 * ds  # half of the linear coefficient
@@ -955,7 +943,13 @@ class SquaredNormConstraintLayer(DirectConstraintLayer):
         disc = b_lin * b_lin - a * e
         # e < 0 (strict feasibility) and a > 0 imply disc > 0; the larger root
         # (-b_lin + sqrt(disc)) / a is always positive since sqrt(disc) > |b_lin|.
-        return (-b_lin + math.sqrt(disc)) / a
+        # For b_lin > 0 that numerator cancels when |a e| << b_lin^2 (a step almost
+        # all in the shift, as in a Phase I whose start already minimizes the norm,
+        # issue #107), so use the equal form -e / (b_lin + sqrt(disc)).
+        sqrt_disc = math.sqrt(disc)
+        if b_lin > 0.0:
+            return -e / (b_lin + sqrt_disc)
+        return (-b_lin + sqrt_disc) / a
 
     def is_satisfied(
         self,

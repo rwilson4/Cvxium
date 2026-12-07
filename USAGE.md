@@ -419,7 +419,11 @@ Cvxium finds a strictly feasible starting point for it (Phase I):
 - `DirectConstraintLayer`: for a layer with a *single* constraint.
   Phase I minimizes f(w) itself, with no slack variable, so the layer
   doubles as an `Objective` (the base class supplies that face). The
-  norm layers and `ObjectiveConstraintLayer` use it.
+  norm layers and `ObjectiveConstraintLayer` use it. A direct layer
+  that is the problem's only inequality layer takes the slack form
+  instead, since the direct form would leave an interior-point solver
+  no inequality to carry; its `constraints`, `hessian_contribution` and
+  `btls_max_step` must then honor `shift` (and `ds`).
 
 `SlackConstraintLayer` sets `is_linear = True`, because every slack
 layer in the library is affine. A curved slack layer must override it
@@ -554,8 +558,10 @@ class SquaredImbalanceLayer(DirectConstraintLayer):
         e = float(np.dot(r, r)) - self.psi**2 - shift  # < 0 at a feasible w
         if a <= 0.0:
             return -e / (2.0 * b) if b > 0.0 else math.inf
-        # e < 0 < a, so the larger root is positive.
-        return (-b + math.sqrt(b * b - a * e)) / a
+        # e < 0 < a, so the larger root is positive. For b > 0 its textbook form
+        # cancels when a is tiny (a step mostly in the shift), so rationalize it.
+        sqrt_disc = math.sqrt(b * b - a * e)
+        return -e / (b + sqrt_disc) if b > 0.0 else (-b + sqrt_disc) / a
 ```
 
 Check the contribution against the formula and the curvature against

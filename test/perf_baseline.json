@@ -173,9 +173,9 @@
     0,
     1
   ],
-  "test.saddle.test_stationarity_solver.PrimalDualStationaritySolverTest.test_failed_recentering_reraises_the_original_diagnosis": [
-    1
-  ],
+  "test.saddle.test_stationarity_solver.PrimalDualStationaritySolverTest.test_failed_recentering_reraises_the_original_diagnosis": {
+    "total": 0
+  },
   "test.saddle.test_stationarity_solver.PrimalDualStationaritySolverTest.test_phase1_feasibilizes_infeasible_start": [
     0
   ],
@@ -190,6 +190,10 @@
     0
   ],
   "test.saddle.test_stationarity_solver.PrimalDualStationaritySolverTest.test_recentering_rescues_a_lone_ellipsoid_y_block": [
+    1,
+    0
+  ],
+  "test.saddle.test_stationarity_solver.PrimalDualStationaritySolverTest.test_recentering_rescues_a_lone_squared_norm_y_block": [
     1,
     0
   ],
@@ -654,6 +658,70 @@
   "test.solvers.test_linear_programs.InequalityFormLinearProgramTest.test_the_issues_two_variable_lp": [
     53,
     4
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_00_squared_norm_no_equality_primal_dual": [
+    10,
+    8
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_01_squared_norm_no_equality_barrier": [
+    48,
+    50
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_02_squared_norm_equality_primal_dual": [
+    5,
+    4
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_03_squared_norm_equality_barrier": [
+    7,
+    7
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_04_norm_offset_no_equality_primal_dual": [
+    8,
+    9
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_05_norm_offset_no_equality_barrier": [
+    53,
+    53
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_06_norm_offset_equality_primal_dual": [
+    7,
+    5
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_07_norm_offset_equality_barrier": [
+    7,
+    7
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_08_norm_wide_no_equality_primal_dual": [
+    8,
+    11
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_09_norm_wide_no_equality_barrier": [
+    50,
+    50
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_10_norm_wide_equality_primal_dual": [
+    6,
+    4
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_11_norm_wide_equality_barrier": [
+    7,
+    7
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_12_objective_constraint_no_equality_primal_dual": [
+    6,
+    9
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_13_objective_constraint_no_equality_barrier": [
+    49,
+    59
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_14_objective_constraint_equality_primal_dual": [
+    6,
+    5
+  ],
+  "test.solvers.test_lone_direct_layer.LoneDirectLayerTest.test_solves_without_x0_15_objective_constraint_equality_barrier": [
+    7,
+    7
   ],
   "test.solvers.test_newton_solver.NewtonSolverTest.test_gradient_called_once_per_newton_iteration_0": [
     2

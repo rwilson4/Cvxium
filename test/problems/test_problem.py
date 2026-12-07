@@ -539,8 +539,12 @@ class ProblemMakePhase1Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at least one inequality"):
             problem.make_phase1(x0=np.zeros(3))
 
-    def test_direct_form_when_active_is_direct(self) -> None:
-        """A `DirectConstraintLayer` active produces direct-form Phase I."""
+    def test_lone_direct_layer_takes_the_slack_form(self) -> None:
+        """A lone `DirectConstraintLayer` gets slack-form Phase I (#107).
+
+        The direct form would hoist it to the objective and leave no inequality layer,
+        which the interior-point solvers reject.
+        """
         active = SquaredNormConstraintLayer(phi=5.0, dimension=3)
         problem = Problem(
             obj=QuadraticObjective(
@@ -548,16 +552,15 @@ class ProblemMakePhase1Test(unittest.TestCase):
             ),
             ineq=[active],
         )
-        phase1, x0_phase1 = problem.make_phase1(x0=np.array([1.0, 1.0, 1.0]))
+        x0 = np.array([1.0, 1.0, 1.0])
+        phase1, x0_phase1 = problem.make_phase1(x0=x0)
 
-        # Direct form: same dimension, the active layer itself becomes the
-        # objective (DirectConstraintLayer is also an Objective), no constraint
-        # layers.
-        assert phase1.dimension == 3
-        assert phase1.obj is active
-        assert phase1.ineq == []
-        # Same x0.
-        np.testing.assert_array_equal(x0_phase1, np.array([1.0, 1.0, 1.0]))
+        assert phase1.dimension == 4
+        assert phase1.ineq  # the relaxed layer and the slack's upper bound
+        np.testing.assert_array_equal(x0_phase1[:3], x0)
+        # s0 = f(x0) + 1, so the start is strictly feasible for f(w) <= s.
+        assert x0_phase1[3] == float(active.constraints(x0)[0]) + 1.0
+        assert all(layer.is_satisfied(x0_phase1) for layer in phase1.ineq)
 
     def test_direct_form_preserves_background_layers(self) -> None:
         """Background layers are preserved; the active is hoisted to the objective."""
@@ -852,7 +855,8 @@ class ProblemMakePhase1ProjectionTest(unittest.TestCase):
         )
         x0 = np.array([0.5, 0.5, 0.5])
         _, x0_phase1 = problem.make_phase1(x0=x0)
-        np.testing.assert_allclose(A @ x0_phase1, b, atol=1e-9)
+        # A lone direct layer takes the slack form (#107): [w; s].
+        np.testing.assert_allclose(A @ x0_phase1[:3], b, atol=1e-9)
 
     def test_on_manifold_x0_is_unchanged(self) -> None:
         """Projection is idempotent: an on-manifold x0 is returned as-is."""
