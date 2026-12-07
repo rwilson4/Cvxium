@@ -1399,16 +1399,39 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         c_hat = c + (2.0 / tau) * Px
         normal = _NormalEquations(self._structure, A, d, self._rest_quadratic)
         x2, z2 = normal.augmented_solve(-c, b)
+
+        def residuals(
+            x2: npt.NDArray[np.float64], z2: npt.NDArray[np.float64]
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], float]:
+            r_b = b - np.asarray(A @ x2).ravel()
+            r_c = -c - (
+                x2 / d + np.asarray(P @ x2).ravel() - np.asarray(A.T @ z2).ravel()
+            )
+            return r_b, r_c, float(np.linalg.norm(r_b) + np.sqrt(r_c @ (d * r_c)))
+
+        # Refine (x_2, z_2) before it enters every step of this iterate: the step's
+        # primal residual is Δτ (b - A x_2) plus the first solve's, and its own
+        # refinement reuses x_2 and so cannot remove it (issue #102). Near the
+        # optimum of RadOptLIB rt-qp-0062 the unrefined b - A x_2 grew tenfold per
+        # iteration, to 0.1 by iteration 23; one correction brought it to 1e-12.
+        r_b, r_c, best = residuals(x2, z2)
+        b_norm = float(np.linalg.norm(b) + np.sqrt(c @ (d * c)))
+        for _ in range(REFINEMENT_STEPS):
+            if best <= REFINEMENT_RTOL * max(b_norm, 1e-300):
+                break
+            cx, cz = normal.augmented_solve(r_c, r_b)
+            cand_x, cand_z = x2 + cx, z2 + cz
+            cand_b, cand_c, cand_norm = residuals(cand_x, cand_z)
+            if not cand_norm < best:
+                break
+            x2, z2, r_b, r_c, best = cand_x, cand_z, cand_b, cand_c, cand_norm
         # The pivot κ / τ + x^T P x / τ^2 + b^T z_2 - c_hat^T x_2 in the stable
         # form of ``_iterate_factors``: with the residuals r_b = b - A x_2 and
         # r_c = -c - (K x_2 - A^T z_2) of the approximate solve, the identity is
         #    κ / τ + x_2^T W^{-2} x_2 + (x_2 - ξ)^T P (x_2 - ξ)
         #        + r_b^T z_2 + r_c^T x_2,
         # ξ = x / τ; the residual terms keep the pivot consistent with (x_2, z_2).
-        Px2 = np.asarray(P @ x2).ravel()
         x2_w = x2 / d
-        r_b = b - np.asarray(A @ x2).ravel()
-        r_c = -c - (x2_w + Px2 - np.asarray(A.T @ z2).ravel())
         e = x2 - x / tau
         pivot = (
             kappa / tau
