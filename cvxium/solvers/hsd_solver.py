@@ -119,8 +119,8 @@ class HsdSolver(Solver):
      embedding_class : type[_HsdEmbedding] | None
         The embedding class to instantiate. ``None`` chooses per problem: the sparse
         nonnegative-orthant embedding (``sparse_hsd._SparseNonnegHsdEmbedding``) when
-        every cone is ``Nonneg`` and the equality matrix is scipy sparse, and the dense
-        ``_HsdEmbedding`` otherwise. A subclass can override ``residuals`` and
+        every cone is ``Nonneg``, whether the equality matrix is dense or scipy sparse,
+        and the dense ``_HsdEmbedding`` otherwise. A subclass can override ``residuals`` and
         ``kkt_solve`` with a structure-exploiting kernel, as
         ``second_order_cone_programs`` does.
 
@@ -145,15 +145,18 @@ class HsdSolver(Solver):
         self,
         problem: Problem,
         cones: list[Cone] | None = None,
-        quadratic: bool = False,
     ) -> type[_HsdEmbedding]:
         """Return the embedding class for a problem.
 
         An explicit ``embedding_class`` wins. Otherwise a problem whose cones are all
-        ``Nonneg`` and whose equality matrix is scipy sparse gets the sparse embedding,
-        which never densifies A and factors its normal equations in the cheaper of the
-        row and column spaces (issue #90); everything else gets the dense
-        ``_HsdEmbedding``.
+        ``Nonneg`` gets the sparse embedding, which never densifies A and factors its
+        normal equations in the cheaper of the row and column spaces (issue #90), even
+        when A is given dense: it merges the halves of split free variables, folds
+        slacks into a diagonal and keeps tight rows explicit, so it never forms
+        M = A W^2 A^T whole. The dense embedding forms that sum, and on nearly opposed
+        rows its rounding, of order ε ‖A‖^2 ‖W^2‖, swamps M's small eigenvalues: no
+        factorization or refinement of the formed M recovers them (issue #113).
+        Everything else gets the dense ``_HsdEmbedding``.
 
         Parameters
         ----------
@@ -171,11 +174,7 @@ class HsdSolver(Solver):
         cones = self._cones if cones is None else cones
         assert cones is not None
         all_nonneg = all(isinstance(cone, Nonneg) for cone in cones)
-        quadratic = quadratic or isinstance(problem.obj, QuadraticObjective)
-        if all_nonneg and (
-            quadratic
-            or (problem.eq is not None and scipy.sparse.issparse(problem.eq.A))
-        ):
+        if all_nonneg:
             # Imported lazily: ``sparse_hsd`` subclasses ``_HsdEmbedding``.
             from .sparse_hsd import _SparseNonnegHsdEmbedding
 
@@ -332,9 +331,7 @@ class HsdSolver(Solver):
             The recovered solution or certificate (see ``solve``).
 
         """
-        embedding_class = self._choose_embedding_class(
-            problem, cones, quadratic is not None
-        )
+        embedding_class = self._choose_embedding_class(problem, cones)
         embedding = (
             embedding_class(problem=problem, cones=cones)
             if quadratic is None

@@ -753,8 +753,18 @@ class _NormalEquations:
                 )
                 self.space = "row"
                 return
-            M = scipy.sparse.diags(delta) + R @ (scipy.sparse.diags(w_rest) @ R.T)
-            self._approx = _factor_spd(scipy.sparse.csc_matrix(M))
+            if R.nnz > DENSE_FACTOR_DENSITY * R.shape[0] * R.shape[1]:
+                # A dense R (a dense A given to an LP, issue #113): one BLAS product.
+                # SciPy's sparse product is single-threaded scalar code, 15 times
+                # slower than the dense solve it replaces at p = 1000, and the
+                # factorization below is dense at this fill anyway.
+                R_dense = np.asarray(R.toarray(), dtype=np.float64)
+                M_dense = (R_dense * w_rest) @ R_dense.T
+                M_dense[np.diag_indices_from(M_dense)] += delta
+                self._approx = _factor_spd(M_dense)
+            else:
+                M = scipy.sparse.diags(delta) + R @ (scipy.sparse.diags(w_rest) @ R.T)
+                self._approx = _factor_spd(scipy.sparse.csc_matrix(M))
             self.space = "row"
             return
         self.space = "split"

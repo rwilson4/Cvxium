@@ -1237,6 +1237,16 @@
   "test.solvers.test_sparse_hsd.DenseOrderDispatchTest.test_low_degree_variables_do_not_count": [
     7
   ],
+  "test.solvers.test_sparse_hsd.DispatchTest.test_dense_row_space_product_matches_sparse": [
+    12,
+    12
+  ],
+  "test.solvers.test_sparse_hsd.DispatchTest.test_nearly_opposed_rows_with_dense_a_0": [
+    9
+  ],
+  "test.solvers.test_sparse_hsd.DispatchTest.test_nearly_opposed_rows_with_dense_a_1": [
+    8
+  ],
   "test.solvers.test_sparse_hsd.DispatchTest.test_sparse_a_and_nonneg_cones_choose_the_sparse_embedding": [
     5
   ],
