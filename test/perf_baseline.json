@@ -1234,8 +1234,21 @@
   "test.solvers.test_solver.SolveObjNoneRoutesToFeasibilityTest.test_primal_dual_routes_obj_none": [
     0
   ],
+  "test.solvers.test_sparse_hsd.BorderSolveRefinementTest.test_border_solve_is_refined_0": [
+    9
+  ],
+  "test.solvers.test_sparse_hsd.BorderSolveRefinementTest.test_border_solve_is_refined_1": [
+    9
+  ],
+  "test.solvers.test_sparse_hsd.BorderSolveRefinementTest.test_border_solve_is_refined_2": [
+    9
+  ],
   "test.solvers.test_sparse_hsd.DenseOrderDispatchTest.test_low_degree_variables_do_not_count": [
     7
+  ],
+  "test.solvers.test_sparse_hsd.DenseRowTest.test_media_plan_solves": [
+    14,
+    14
   ],
   "test.solvers.test_sparse_hsd.DispatchTest.test_dense_row_space_product_matches_sparse": [
     12,
