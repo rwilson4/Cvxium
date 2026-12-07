@@ -979,7 +979,9 @@ class MehrotraStepTest(unittest.TestCase):
         with unittest.mock.patch.object(
             _HsdEmbedding, "_factor_reduced", autospec=True, side_effect=original
         ) as factor:
-            result = HsdSolver(cones=[Nonneg(12)]).solve(problem)
+            result = HsdSolver(cones=[Nonneg(12)], embedding_class=_HsdEmbedding).solve(
+                problem
+            )
         self.assertEqual(result.status, SolveStatus.OPTIMAL)
         self.assertEqual(factor.call_count, result.n_iterations)
 

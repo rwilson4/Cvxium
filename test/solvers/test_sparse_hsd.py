@@ -365,13 +365,59 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(result.status, SolveStatus.OPTIMAL)
         self.assertGreater(spy.call_count, 0)
 
-    def test_dense_a_keeps_the_dense_embedding(self) -> None:
-        """A dense A is not converted."""
+    def test_dense_a_takes_the_sparse_embedding(self) -> None:
+        """An all-Nonneg problem gets the sparse embedding even with a dense A
+        (issue #113)."""
         solver = HsdSolver(cones=[Nonneg(2)])
         problem = Problem.minimize(LinearObjective(c=np.ones(2))).subject_to(
             eq=EqualityConstraintLayer(np.array([[1.0, 1.0]]), np.array([1.0]))
         )
-        self.assertIs(solver._choose_embedding_class(problem), _HsdEmbedding)
+        self.assertIs(
+            solver._choose_embedding_class(problem), _SparseNonnegHsdEmbedding
+        )
+
+    @parameterized.expand([(3, 1e-12), (7, 1e-9)])
+    def test_nearly_opposed_rows_with_dense_a(self, seed: int, eta_h: float) -> None:
+        """Rows that are opposed up to 1e-6 make M = A W^2 A^T nearly singular
+        without an exact zero in its LU. Formed in double, M loses its small
+        eigenvalues, and the dense embedding stalled at ACCEPTABLE although an exact
+        solve converges (issue #113); a dense A now takes the sparse embedding."""
+        rng = np.random.default_rng(20 + seed)
+        m, M = 40, 10
+        G = rng.standard_normal((m, M))
+        h = G @ rng.standard_normal(M) + rng.uniform(0.1, 1.0, m)
+        G = np.vstack(
+            [G, np.vstack([-G[0], -G[1]]) + 1e-6 * rng.standard_normal((2, M))]
+        )
+        h = (
+            np.r_[h, -h[0], -h[1]]
+            + np.r_[np.zeros(m), eta_h * np.abs(rng.standard_normal(2))]
+        )
+        A = _diagnosis_form(G).toarray()
+        problem = Problem.minimize(LinearObjective(c=np.zeros(A.shape[1]))).subject_to(
+            eq=EqualityConstraintLayer(A, h)
+        )
+        self.assertEqual(_solve(problem, _HsdEmbedding).status, SolveStatus.ACCEPTABLE)
+        result = HsdSolver(cones=[Nonneg(A.shape[1])]).solve(problem)
+        self.assertEqual(result.status, SolveStatus.OPTIMAL, result.message)
+
+    def test_dense_row_space_product_matches_sparse(self) -> None:
+        """A dense A in the row space forms M = R W R^T by one dense product; the
+        sparse product it replaces gives the same solve."""
+        rng = np.random.default_rng(113)
+        p, n = 30, 90
+        A = rng.uniform(0.1, 1.0, (p, n))
+        problem = Problem.minimize(
+            LinearObjective(c=rng.uniform(0.1, 1.0, n))
+        ).subject_to(eq=EqualityConstraintLayer(A, A @ rng.uniform(0.5, 1.5, n)))
+        solver = HsdSolver(cones=[Nonneg(n)])
+        dense = solver.solve(problem)
+        with patch.object(sparse_hsd, "DENSE_FACTOR_DENSITY", 1.1):
+            sparse = solver.solve(problem)
+        self.assertEqual(dense.status, SolveStatus.OPTIMAL)
+        self.assertEqual(sparse.status, SolveStatus.OPTIMAL)
+        self.assertEqual(dense.n_iterations, sparse.n_iterations)
+        np.testing.assert_allclose(dense.solution, sparse.solution, atol=1e-10)
 
     def test_sparse_a_with_a_cone_densifies(self) -> None:
         """A sparse A with a second-order cone goes to the dense embedding, which

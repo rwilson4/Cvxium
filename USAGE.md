@@ -1320,13 +1320,14 @@ over a product of symmetric cones, by the homogeneous self-dual method
 start, and reports infeasibility or unboundedness through the result's
 status and certificate rather than by raising. The `Problem` supplies c
 (a `LinearObjective`) and the equalities; the solver's `cones` argument
-supplies K. For a linear program (every cone `Nonneg`), pass the
-equality matrix as a scipy sparse matrix: the solver then keeps it
-sparse, merges columns that differ only in scale (the halves u, v of a
-free variable written w = u - v), folds slack columns into a diagonal,
-and factors its normal equations at the order of the remaining columns
-rather than the number of rows. A dense A gets the dense normal
-equations, which are only practical for a few thousand rows.
+supplies K. For a linear program (every cone `Nonneg`), the solver
+keeps the equality matrix sparse, merges columns that differ only in
+scale (the halves u, v of a free variable written w = u - v), folds
+slack columns into a diagonal, and factors its normal equations at the
+order of the remaining columns rather than the number of rows. Pass A
+as a scipy sparse matrix when it is sparse; a dense A is converted.
+Other cones get dense normal equations, which are only practical for a
+few thousand rows.
 `solve_second_order_cone_program` handles the common
 special case of one second-order cone constraint with bounds and
 equalities:
