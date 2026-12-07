@@ -186,3 +186,77 @@ class SolveSecondOrderConeProgramTest(unittest.TestCase):
         np.testing.assert_allclose(
             hinted.solution, detected.solution, rtol=1e-5, atol=1e-5
         )
+
+
+def _diagonal_socp(seed: int, row_space_objective: bool) -> dict[str, Any]:
+    """A SOCP with A_soc = [diag(d) | 0], so it takes the structured embedding.
+
+    With ``row_space_objective`` the objective is c_soc + F^T λ, which lies in the
+    row space of the stacked equality matrix: there the bordered pivot's two terms,
+    ω and v^T M^{-1} u, grow like W^2 and cancel near the optimum.
+    """
+    rng = np.random.default_rng(seed)
+    n, m, p = 6, 3, 1
+    A_soc = np.zeros((m, n))
+    A_soc[:, :m] = np.diag(rng.uniform(0.5, 2.0, m))
+    b_soc = rng.standard_normal(m)
+    c_soc = rng.uniform(0.1, 1.0, n)
+    F = rng.uniform(0.1, 1.0, (p, n))
+    g_eq = F @ rng.uniform(0.5, 1.5, n)
+    if row_space_objective:
+        f = c_soc + F.T @ rng.standard_normal(p)
+    else:
+        f = rng.uniform(0.1, 1.0, n)
+    return {
+        "f": f,
+        "A_soc": A_soc,
+        "b_soc": b_soc,
+        "c_soc": c_soc,
+        "d_soc": 1.0,
+        "F": F,
+        "g_eq": g_eq,
+    }
+
+
+class StructuredMatchesDenseTest(unittest.TestCase):
+    """The structured SOCP embedding converges wherever the generic one does."""
+
+    @parameterized.expand(
+        [
+            # (seed, row-space objective, tolerance). At 1e-10 the bordered
+            # Schur complement turned singular on these before #111; the 1e-8
+            # cases include two that need the refinement of the M-solve.
+            (0, True, 1e-10),
+            (1, True, 1e-10),
+            (3, True, 1e-10),
+            (1, False, 1e-10),
+            (2, False, 1e-10),
+            (4, False, 1e-10),
+            (5, False, 1e-10),
+            (0, True, 1e-8),
+            (5, True, 1e-8),
+            (4, False, 1e-8),
+            (6, False, 1e-8),
+        ]
+    )
+    def test_structured_matches_dense(
+        self, seed: int, row_space_objective: bool, tolerance: float
+    ) -> None:
+        """Both embeddings reach OPTIMAL at a tight tolerance, with the same value."""
+        import unittest.mock
+
+        from cvxium.problems.result import SolveStatus
+        from cvxium.solvers import second_order_cone_programs as socp
+
+        prob = _diagonal_socp(seed, row_space_objective)
+        settings = OptimizationSettings(outer=OuterSettings(tolerance=tolerance))
+        structured = solve_second_order_cone_program(**prob, settings=settings)
+        with unittest.mock.patch.object(
+            socp, "_A_soc_diagonal_zero_padded", return_value=None
+        ):
+            dense = solve_second_order_cone_program(**prob, settings=settings)
+        self.assertEqual(dense.status, SolveStatus.OPTIMAL)
+        self.assertEqual(structured.status, SolveStatus.OPTIMAL, structured.message)
+        self.assertAlmostEqual(
+            structured.objective_value, dense.objective_value, delta=1e-7
+        )
