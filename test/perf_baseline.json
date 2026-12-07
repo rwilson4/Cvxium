@@ -1234,6 +1234,10 @@
   "test.solvers.test_solver.SolveObjNoneRoutesToFeasibilityTest.test_primal_dual_routes_obj_none": [
     0
   ],
+  "test.solvers.test_sparse_hsd.BlockInverseTest.test_media_plan_with_a_quadratic_cost": [
+    12,
+    11
+  ],
   "test.solvers.test_sparse_hsd.BorderSolveRefinementTest.test_border_solve_is_refined_0": [
     9
   ],

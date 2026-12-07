@@ -46,6 +46,7 @@ import numpy as np
 import numpy.typing as npt
 import scipy.linalg
 import scipy.sparse
+import scipy.sparse.csgraph
 import scipy.sparse.linalg
 
 from ..problems.cone import Nonneg
@@ -400,6 +401,73 @@ def _dense_rows(R: scipy.sparse.csc_matrix) -> npt.NDArray[np.intp]:
     if dense.size > COUPLING_ROWS_MAX:
         return none
     return dense
+
+
+def _block_inverse(K: scipy.sparse.spmatrix) -> scipy.sparse.csr_matrix | None:
+    """Invert a symmetric positive definite K block by block, when that is cheap.
+
+    The blocks are the connected components of K's sparsity pattern, so K^{-1} has
+    the same block structure: a diagonal K gives a diagonal inverse, and a P coupling
+    a few columns at a time gives small dense blocks. Components of equal size are
+    inverted together, through one batched Cholesky factorization.
+
+    Parameters
+    ----------
+     K : scipy.sparse.spmatrix
+        The SPD matrix, of order r.
+
+    Returns
+    -------
+     K_inv : scipy.sparse.csr_matrix | None
+        K^{-1}, or ``None`` when a component has more than ``DENSE_FACTOR_MAX``
+        columns or the blocks together hold more than r + DENSE_FACTOR_MAX^2
+        entries: the inverse would then be a large dense matrix.
+
+    Raises
+    ------
+     np.linalg.LinAlgError
+        When a block is not positive definite.
+
+    """
+    K_csr = scipy.sparse.csr_matrix(K)
+    r = int(K_csr.shape[0])
+    num, label = scipy.sparse.csgraph.connected_components(K_csr, directed=False)
+    size = np.bincount(label, minlength=num)
+    if size.size and (
+        int(size.max()) > DENSE_FACTOR_MAX or int(size @ size) > r + DENSE_FACTOR_MAX**2
+    ):
+        return None
+    order = np.argsort(label, kind="stable")
+    start = np.concatenate([[0], np.cumsum(size)])
+    rows: list[npt.NDArray[np.intp]] = []
+    cols: list[npt.NDArray[np.intp]] = []
+    vals: list[npt.NDArray[np.float64]] = []
+    for b in np.unique(size):
+        comps = np.flatnonzero(size == b)
+        # members[i, j]: the j-th column of the i-th component of size b.
+        members = order[start[comps][:, None] + np.arange(b)[None, :]]
+        if b == 1:
+            diag = K_csr.diagonal()[members[:, 0]]
+            if not np.all(diag > 0.0):
+                raise np.linalg.LinAlgError("Block inverse: nonpositive pivot.")
+            rows.append(members[:, 0])
+            cols.append(members[:, 0])
+            vals.append(1.0 / diag)
+            continue
+        blocks = np.stack(
+            [K_csr[idx][:, idx].toarray() for idx in members]
+        )  # (k, b, b)
+        chol = np.linalg.cholesky(blocks)
+        eye = np.broadcast_to(np.eye(b), blocks.shape)
+        inv_chol = np.linalg.solve(chol, eye)  # L^{-1}
+        inv = np.matmul(np.swapaxes(inv_chol, 1, 2), inv_chol)  # L^{-T} L^{-1}
+        rows.append(np.repeat(members, b, axis=1).ravel())
+        cols.append(np.tile(members, (1, b)).ravel())
+        vals.append(inv.ravel())
+    return scipy.sparse.csr_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(r, r),
+    )
 
 
 def _factor_spd(
@@ -800,38 +868,50 @@ class _NormalEquations:
         P_R = None if quadratic is None else quadratic.P_R
         if L.size == 0 or T.size > min(p // 2, DENSE_FACTOR_MAX):
             # Row space: few rows can be eliminated through their slacks.
+            # The rest columns weigh in through K_R^{-1}: W for an LP, and with a
+            # quadratic objective (diag(1 / w) + P_R)^{-1}, formed block by block.
+            K_inv: scipy.sparse.csr_matrix | None = None
             if P_R is not None:
                 K_R = scipy.sparse.diags(1.0 / w_rest) + P_R
-                solve_K = _factor_spd(scipy.sparse.csc_matrix(K_R))
-                RK = np.asarray(R @ solve_K(np.asarray(R.T.toarray())))
-                M_dense = np.diag(delta) + RK
-                solve_M = _factor_spd(
-                    scipy.sparse.csc_matrix(0.5 * (M_dense + M_dense.T))
-                )
-                self._approx = solve_M
+                K_inv = _block_inverse(K_R)
+                if K_inv is None:
+                    # P couples many columns at once: M is dense anyway.
+                    solve_K = _factor_spd(scipy.sparse.csc_matrix(K_R))
+                    RK = np.asarray(R @ solve_K(np.asarray(R.T.toarray())))
+                    M_dense = np.diag(delta) + RK
+                    solve_M = _factor_spd(
+                        scipy.sparse.csc_matrix(0.5 * (M_dense + M_dense.T))
+                    )
+                    self._approx = solve_M
 
-                def row_reduced(
-                    h: npt.NDArray[np.float64], g: npt.NDArray[np.float64]
-                ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-                    # t = K_R^{-1} (R^T z + g), so M z = h - R K_R^{-1} g.
-                    z = solve_M(h - np.asarray(R @ solve_K(g)))
-                    return z, solve_K(np.asarray(R.T @ z) + g)
+                    def row_reduced(
+                        h: npt.NDArray[np.float64], g: npt.NDArray[np.float64]
+                    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+                        # t = K_R^{-1} (R^T z + g), so M z = h - R K_R^{-1} g.
+                        z = solve_M(h - np.asarray(R @ solve_K(g)))
+                        return z, solve_K(np.asarray(R.T @ z) + g)
 
-                self._reduced = row_reduced
-                self.space = "row"
-                return
+                    self._reduced = row_reduced
+                    self.space = "row"
+                    return
+                K_inv = 0.5 * (K_inv + K_inv.T)
             if R.nnz > DENSE_FACTOR_DENSITY * R.shape[0] * R.shape[1]:
                 # A dense R (a dense A given to an LP, issue #113): one BLAS product.
                 # SciPy's sparse product is single-threaded scalar code, 15 times
                 # slower than the dense solve it replaces at p = 1000, and the
                 # factorization below is dense at this fill anyway.
                 R_dense = np.asarray(R.toarray(), dtype=np.float64)
-                M_dense = (R_dense * w_rest) @ R_dense.T
+                if K_inv is None:
+                    M_dense = (R_dense * w_rest) @ R_dense.T
+                else:
+                    M_dense = R_dense @ np.asarray(K_inv @ R_dense.T)
+                    M_dense = 0.5 * (M_dense + M_dense.T)
                 M_dense[np.diag_indices_from(M_dense)] += delta
                 self._approx = _factor_spd(M_dense)
             else:
+                weight = scipy.sparse.diags(w_rest) if K_inv is None else K_inv
                 M = scipy.sparse.csc_matrix(
-                    scipy.sparse.diags(delta) + R @ (scipy.sparse.diags(w_rest) @ R.T)
+                    scipy.sparse.diags(delta) + R @ (weight @ R.T)
                 )
                 if structure.low.size == 0 and structure.coupling_rows.size:
                     # Dense rows (``_dense_rows``) fill M's factor across all its
@@ -844,6 +924,19 @@ class _NormalEquations:
                     self._approx = _factor_spd_partitioned(M, np.flatnonzero(others))
                 else:
                     self._approx = _factor_spd(M)
+            if K_inv is not None:
+                solve_rows = self._approx
+                K_inv_csr = K_inv
+
+                def block_reduced(
+                    h: npt.NDArray[np.float64], g: npt.NDArray[np.float64]
+                ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+                    # t = K_R^{-1} (R^T z + g), so M z = h - R K_R^{-1} g; with
+                    # K_R^{-1} formed (issue #122), both are products.
+                    z = solve_rows(h - np.asarray(R @ (K_inv_csr @ g)))
+                    return z, np.asarray(K_inv_csr @ (np.asarray(R.T @ z) + g))
+
+                self._reduced = block_reduced
             self.space = "row"
             return
         self.space = "split"
