@@ -395,10 +395,18 @@ class PrimalDualSettings:
     ------
      damping : LevenbergSettings
         Adaptive Levenberg-Marquardt damping schedule.
+     infeasible_start : bool
+        Start ``PrimalDualSolver`` from an infeasible point without Phase I when the
+        layers allow it (issue #101): rows of a layer with ``supports_slack_form``
+        start where they are, each with a slack of its own. It applies when every
+        other layer holds strictly at the start; otherwise Phase I runs as before. A
+        start that stalls or does not converge falls back to Phase I. False always
+        runs Phase I first.
 
     """
 
     damping: LevenbergSettings = field(default_factory=LevenbergSettings)
+    infeasible_start: bool = True
 
 
 @dataclass

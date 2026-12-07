@@ -12,6 +12,7 @@ from parameterized import parameterized
 from cvxium._typing import none_throws
 from cvxium.linalg.systems import DiagonalSystem
 from cvxium.problems.linear_constraints import (
+    BoundsConstraintLayer,
     EqualityConstraintLayer,
     LinearInequalityConstraintLayer,
 )
@@ -23,9 +24,13 @@ from cvxium.problems.quadratic_constraints import (
     SquaredNormConstraintLayer,
 )
 from cvxium.problems.result import SolveStatus
+from cvxium.solvers.optimization import ProblemCertifiablyInfeasibleError
 from cvxium.solvers.primal_dual_solver import (
+    _INFEASIBLE_WINDOW,
     PrimalDualSolver,
     _FeasibleAnchor,
+    _InfeasibilityWatch,
+    _InfeasibleStartError,
     _PrimalDualKernel,
     _SlackRows,
 )
@@ -265,3 +270,61 @@ class PullBackTest(unittest.TestCase):
         self.assertGreater(increase, 0.0)
         self.assertLessEqual(increase, anchor.cost(x, f))
         self.assertLess(anchor.cost(x, f), 1e-5)
+
+
+class InfeasibilityWatchTest(unittest.TestCase):
+    """An infeasible start gives up for Phase I once its residual stalls (#101)."""
+
+    def setUp(self) -> None:
+        self.problem = Problem.minimize(
+            QuadraticObjective(
+                c=np.ones(2), hessian_contribution=DiagonalSystem(np.ones(2))
+            )
+        ).subject_to(ineq=[SquaredNormConstraintLayer(phi=1.0, dimension=2)])
+
+    def _observe(self, norms: list[float], anchor: _FeasibleAnchor) -> None:
+        watch = _InfeasibilityWatch()
+        for norm in norms:
+            watch.observe(norm, anchor)
+
+    def test_a_flat_residual_gives_up_after_the_window(self) -> None:
+        anchor = _FeasibleAnchor(self.problem, np.array([2.0, 0.0]))
+        self.assertFalse(anchor.valid)
+        self._observe([1.0] * _INFEASIBLE_WINDOW, anchor)
+        with self.assertRaises(_InfeasibleStartError):
+            self._observe([1.0] * (_INFEASIBLE_WINDOW + 1), anchor)
+
+    def test_a_shrinking_residual_carries_on(self) -> None:
+        anchor = _FeasibleAnchor(self.problem, np.array([2.0, 0.0]))
+        self._observe([0.9**k for k in range(5 * _INFEASIBLE_WINDOW)], anchor)
+
+    def test_a_feasible_iterate_stands_the_watch_down(self) -> None:
+        anchor = _FeasibleAnchor(self.problem, np.array([2.0, 0.0]))
+        anchor.offer(np.zeros(2), np.array([-1.0]))
+        self._observe([1.0] * (3 * _INFEASIBLE_WINDOW), anchor)
+
+    @parameterized.expand([("no_equality", False), ("equality", True)])
+    def test_an_infeasible_problem_is_still_certified(
+        self, _name: str, with_equality: bool
+    ) -> None:
+        """The default infeasible start falls back to Phase I, which certifies."""
+        n = 6
+        problem = Problem.minimize(
+            QuadraticObjective(
+                c=np.ones(n), hessian_contribution=DiagonalSystem(np.ones(n))
+            )
+        ).subject_to(
+            eq=(
+                EqualityConstraintLayer(A=np.ones((1, n)), b=np.array([0.0]))
+                if with_equality
+                else None
+            ),
+            ineq=[
+                BoundsConstraintLayer(lb=-1.0, ub=1.0, dimension=n),
+                LinearInequalityConstraintLayer(
+                    np.ones((1, n)), cl=np.array([3.0 * n])
+                ),
+            ],
+        )
+        with self.assertRaises(ProblemCertifiablyInfeasibleError):
+            problem.solve(solver=PrimalDualSolver(), x0=np.full(n, 5.0))

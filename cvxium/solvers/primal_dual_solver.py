@@ -47,7 +47,12 @@ import numpy as np
 import numpy.typing as npt
 
 from .._typing import none_throws
-from ..exceptions import NewtonStepError
+from ..exceptions import (
+    BacktrackingLineSearchError,
+    NewtonStepError,
+    OptimizationError,
+    ProblemInfeasibleError,
+)
 from ..linalg.systems import DiagonalSystem, MatrixSystem
 from ..problems.result import (
     InfeasibilityCertificate,
@@ -345,6 +350,64 @@ _SOFT_TARGET_FACTOR = 0.1
 _SOFT_RESIDUAL_GROWTH = 3.0
 
 
+class _InfeasibleStartError(Exception):
+    """An infeasible-start solve (#101) gave up; ``solve`` falls back to Phase I."""
+
+
+# An infeasible start (#101) gives up for Phase I when, with no strictly feasible
+# iterate seen yet, the slack-form residual has not shrunk by ``_INFEASIBLE_DECAY``
+# over the last ``_INFEASIBLE_WINDOW`` iterations.
+_INFEASIBLE_WINDOW = 10
+_INFEASIBLE_DECAY = 0.5
+
+
+class _InfeasibilityWatch:
+    """Abandon an infeasible start whose primal residual stops shrinking (#101).
+
+    On a feasible problem the slack-form residual r_p = f(x) + z shrinks by the
+    factor 1 - α on affine rows at every step and nearly so on curved ones, and it
+    reaches the feasible set long before the gap closes. On an infeasible problem
+    the steps shorten and r_p plateaus while λ grows. Once an iterate is strictly
+    feasible the watch stands down: the loop then finishes like a feasible start.
+    The fallback is today's Phase I, which certifies infeasibility.
+
+    """
+
+    def __init__(self) -> None:
+        self._history: list[float] = []
+
+    def observe(self, pri_norm: float, anchor: _FeasibleAnchor) -> None:
+        """Record this iteration's slack-form residual norm.
+
+        Parameters
+        ----------
+         pri_norm : float
+            ||r_p|| over the slack-form rows.
+         anchor : _FeasibleAnchor
+            The loop's anchor; once it is valid the watch no longer fires.
+
+        Raises
+        ------
+         _InfeasibleStartError
+            When no strictly feasible iterate has been seen and ||r_p|| has not
+            fallen below ``_INFEASIBLE_DECAY`` times its value
+            ``_INFEASIBLE_WINDOW`` iterations ago.
+
+        """
+        if anchor.valid:
+            return
+        self._history.append(pri_norm)
+        if len(self._history) <= _INFEASIBLE_WINDOW:
+            return
+        past = self._history[-1 - _INFEASIBLE_WINDOW]
+        if not pri_norm < _INFEASIBLE_DECAY * past:
+            raise _InfeasibleStartError(
+                f"slack-form residual {pri_norm:.3e} has not fallen below "
+                f"{_INFEASIBLE_DECAY} x {past:.3e} over {_INFEASIBLE_WINDOW} "
+                "iterations with no strictly feasible iterate"
+            )
+
+
 class _SlackRows:
     """Which inequality rows the primal-dual loop carries in slack form (issue #80).
 
@@ -357,14 +420,24 @@ class _SlackRows:
     problem (an objective with a feasibility threshold) carries none: it must return
     a strictly feasible point.
 
+    An affine layer opts in too (#101), but its rows need a slack only when the start
+    violates them: a strictly feasible affine row has no residual to carry, and on
+    the strictly feasible path its iterates are the established ones. It is soft only
+    for an infeasible start (``x0``) that does not strictly satisfy it.
+
     Parameters
     ----------
      problem : Problem
         The problem, with an objective.
+     x0 : npt.NDArray[np.float64] | None
+        The infeasible start, of length M; ``None`` for a strictly feasible one, where
+        no affine layer is soft.
 
     """
 
-    def __init__(self, problem: Problem) -> None:
+    def __init__(
+        self, problem: Problem, x0: npt.NDArray[np.float64] | None = None
+    ) -> None:
         M = problem.dimension
         enabled = none_throws(problem.obj).feasibility_threshold is None
         self.slices: list[slice | None] = []
@@ -372,7 +445,14 @@ class _SlackRows:
         offset = 0
         for layer in problem.ineq:
             n_c = layer.num_constraints(M)
-            soft = enabled and layer.supports_slack_form
+            soft = (
+                enabled
+                and layer.supports_slack_form
+                and (
+                    not layer.is_linear
+                    or (x0 is not None and not layer.is_satisfied(x0))
+                )
+            )
             self.slices.append(slice(offset, offset + n_c) if soft else None)
             masks.append(np.full(n_c, soft))
             offset += n_c
@@ -855,6 +935,9 @@ class _FeasibleAnchor:
         self.x = x
         self._f = _PrimalDualKernel.concat_constraints(problem, x)
         self._f0: float | None = None
+        # False until a strictly feasible point is known: an infeasible start (#101)
+        # has none before its iterates enter the feasible set.
+        self.valid = bool(np.all(self._f < 0))
 
     def offer(self, x: npt.NDArray[np.float64], f: npt.NDArray[np.float64]) -> None:
         """Keep an iterate as the anchor when it is strictly feasible.
@@ -868,7 +951,7 @@ class _FeasibleAnchor:
 
         """
         if np.all(f < 0):
-            self.x, self._f, self._f0 = x, f, None
+            self.x, self._f, self._f0, self.valid = x, f, None, True
 
     def _theta(self, f: npt.NDArray[np.float64]) -> float:
         """Return 1.1 times the smallest θ that clears every violated row; 0 if none.
@@ -906,11 +989,12 @@ class _FeasibleAnchor:
         Returns
         -------
          cost : float
-            θ max(0, f0(x_F) - f0(x)); zero when ``x`` is strictly feasible.
+            θ max(0, f0(x_F) - f0(x)); zero when ``x`` is strictly feasible, and when
+            no strictly feasible point is known yet.
 
         """
         theta = self._theta(f)
-        if theta == 0.0:
+        if theta == 0.0 or not self.valid:
             return 0.0
         obj = none_throws(self._problem.obj)
         if self._f0 is None:
@@ -1359,6 +1443,34 @@ class PrimalDualSolver(Solver):
                 phase1=result.phase1,  # keep the earlier layers' cascade
             )
 
+        # Start infeasible when the layers allow it (#101): no Phase I, or one over the
+        # layers that cannot take the slack form. A start that does not converge
+        # falls back to the Phase I path below, which also certifies infeasibility.
+        settings = (
+            self.settings if self.settings is not None else OptimizationSettings()
+        )
+        x_start = (
+            self._infeasible_start_point(problem, x0)
+            if settings.primal_dual.infeasible_start
+            else None
+        )
+        if x_start is not None:
+            try:
+                return self._solve_infeasible_start(problem, x_start)
+            except (
+                _InfeasibleStartError,
+                NewtonStepError,
+                OptimizationError,
+                BacktrackingLineSearchError,
+                np.linalg.LinAlgError,
+                ArithmeticError,
+                ValueError,
+            ):
+                # A numerical breakdown, as well as a stall, is left to the Phase I
+                # path; an infeasibility certificate (from a Phase I over the hard
+                # layers) is not caught.
+                pass
+
         feasibility = self._solve_feasibility(replace(problem, obj=None), x0)
         x = np.asarray(feasibility.solution)
         # Dispatch on equality presence: the no-equality Mehrotra step, or its
@@ -1370,10 +1482,97 @@ class PrimalDualSolver(Solver):
         )
         return replace(result, phase1=self._phase1_part(feasibility))
 
+    @staticmethod
+    def _infeasible_start_point(
+        problem: Problem, x0: npt.NDArray[np.float64] | None
+    ) -> npt.NDArray[np.float64] | None:
+        """Return the start of an infeasible-start solve (#101), or ``None``.
+
+        The start is ``x0``, or the origin without one. It is used when the objective
+        has no feasibility threshold (Phase I problems keep their strictly feasible
+        path), some layer takes the slack form, the start is not already strictly
+        feasible (that start needs no Phase I anyway, and keeps its established
+        path), every layer that cannot take the slack form is strictly satisfied
+        there, and every constraint value there is finite.
+
+        A violated layer without the slack form sends the problem to the Phase I
+        cascade instead of a Phase I over such layers alone: on its own, such a
+        layer's Phase I lacks the curvature the other layers' Hessians supply, and
+        its Newton system can be singular (a custom affine layer reporting only
+        G^T D G over a few of the variables, say). The cascade keeps the earlier
+        layers in the background.
+
+        Parameters
+        ----------
+         problem : Problem
+            The problem, with an objective.
+         x0 : npt.NDArray[np.float64] | None
+            The caller's starting point.
+
+        Returns
+        -------
+         x_start : npt.NDArray[np.float64] | None
+            The start, of length M, or ``None`` for the Phase I path.
+
+        """
+        if none_throws(problem.obj).feasibility_threshold is not None:
+            return None
+        if not any(layer.supports_slack_form for layer in problem.ineq):
+            return None
+        x = (
+            np.zeros(problem.dimension)
+            if x0 is None
+            else np.array(x0, dtype=np.float64)
+        )
+        if problem.is_feasible(x):
+            return None
+        if not all(
+            layer.is_satisfied(x)
+            for layer in problem.ineq
+            if not layer.supports_slack_form
+        ):
+            return None
+        if not np.all(np.isfinite(_PrimalDualKernel.concat_constraints(problem, x))):
+            return None
+        return x
+
+    def _solve_infeasible_start(
+        self, problem: Problem, x: npt.NDArray[np.float64]
+    ) -> SolveResult:
+        """Solve from a start that violates slack-form rows, without Phase I.
+
+        Every layer that cannot take the slack form is strictly satisfied at the
+        start (``_infeasible_start_point``); the others start where they are, a
+        violated row with a slack of its own (``_slack_start``).
+
+        Parameters
+        ----------
+         problem : Problem
+            The problem, with an objective.
+         x : npt.NDArray[np.float64]
+            The start (``_infeasible_start_point``), of length M.
+
+        Returns
+        -------
+         result : SolveResult
+            The solution, with no ``phase1`` part.
+
+        Raises
+        ------
+         _InfeasibleStartError
+            When the loop does not converge, or gives up on a stalled primal residual
+            (``_InfeasibilityWatch``).
+
+        """
+        if problem.eq is None:
+            return self._run(problem, x, infeasible_start=True)
+        return self._run_equality(problem, x, infeasible_start=True)
+
     def _run(
         self,
         problem: Problem,
         x0: npt.NDArray[np.float64],
+        infeasible_start: bool = False,
     ) -> SolveResult:
         """Run the Mehrotra predictor-corrector iteration (no equality constraints).
 
@@ -1451,21 +1650,13 @@ class PrimalDualSolver(Solver):
         lm = settings.primal_dual.damping
 
         x = x0.copy()
-        # Start the duals at the objective's scale; in Phase I, whose objective is the
-        # unit-scaled slack, λ = 1 already is (see ``_run_equality``).
-        lmbda = (
-            np.ones(m)
-            if none_throws(problem.obj).feasibility_threshold is not None
-            else self._central_path_duals(problem, x)
-        )
+        # Slack-form rows (#80, #101), their starting slacks, the duals (at the
+        # objective's scale; λ = 1 in Phase I, whose objective is the unit-scaled
+        # slack, see ``_run_equality``) and the pull-back anchor.
+        rows, carried, lmbda, anchor = self._slack_start(problem, x, infeasible_start)
+        watch = _InfeasibilityWatch()
         # Levenberg damping, carried across iterations; 0 = exact Newton step.
         damping = 0.0
-        # Slack-form rows (#80): their slacks start at -f(x0), as x0 is strictly
-        # feasible. The latest strictly feasible iterate is the far end of the
-        # final pull-back.
-        rows = _SlackRows(problem)
-        carried = -_PrimalDualKernel.concat_constraints(problem, x)
-        anchor = _FeasibleAnchor(problem, x)
 
         surrogate_gaps: list[float] = []
         step_sizes: list[float] = []
@@ -1493,7 +1684,9 @@ class PrimalDualSolver(Solver):
         feasibility_threshold = none_throws(problem.obj).feasibility_threshold
 
         adapter = _BarrierAdapter(problem, settings)
-        check_ray = feasibility_threshold is None
+        # An infeasible start (#101) leaves the recession test to the Phase I path it
+        # falls back to: the test needs a feasible iterate.
+        check_ray = feasibility_threshold is None and not infeasible_start
         direction = None
         nit = 0
         for nit in range(max_iter):
@@ -1535,6 +1728,8 @@ class PrimalDualSolver(Solver):
             )
             dual_norm = float(np.linalg.norm(r_dual))
             pri_norm = 0.0 if soft is None else float(np.linalg.norm(soft.r_p))
+            if soft is not None and infeasible_start:
+                watch.observe(pri_norm, anchor)
             residual_norm = float(
                 np.sqrt(dual_norm * dual_norm + eta * eta + pri_norm * pri_norm)
             )
@@ -1736,7 +1931,7 @@ class PrimalDualSolver(Solver):
         # A slack-form row can end a rounding-scale step outside its constraint;
         # move x toward the strictly feasible start until every row holds.
         if rows.active and direction is None:
-            x = anchor.pull_back(x)
+            x = self._finish_slack(problem, x, anchor, status, infeasible_start)
         # Surrogate-gap proxy at the solution (r_dual and r_primal not re-evaluated).
         f_final = _PrimalDualKernel.concat_constraints(problem, x)
         eta_final = float(-np.dot(f_final, lmbda))
@@ -1829,6 +2024,134 @@ class PrimalDualSolver(Solver):
             primal_residual_norms=primal_residual_norms,
             dual_residual_norms=dual_residual_norms,
         )
+
+    def _slack_start(
+        self,
+        problem: Problem,
+        x: npt.NDArray[np.float64],
+        infeasible_start: bool,
+    ) -> tuple[
+        _SlackRows,
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        _FeasibleAnchor,
+    ]:
+        """Set up the slack-form rows, their slacks, the duals and the anchor.
+
+        From a strictly feasible start every slack is -f(x). From an infeasible one
+        (#101) every soft row's slack is
+           z_i = max(-f_i(x), 0) + δ_L,   δ_L = max(1, 1.5 max_{j in L} f_j(x)),
+        Mehrotra's shift of the starting point, taken per layer L, so f(x) + z is the
+        residual the iteration drives to zero; the duals then start from those slacks
+        in place of -f. Starting a violated row's slack at 1 doubled the iteration
+        count, and one shift across layers carried 1e6-scale rows onto unit bounds and
+        quadrupled it.
+
+        Parameters
+        ----------
+         problem : Problem
+            The problem, with an objective.
+         x : npt.NDArray[np.float64]
+            The start, of length M: strictly feasible, or, with ``infeasible_start``,
+            strictly feasible on the rows that are not soft.
+         infeasible_start : bool
+            Whether ``x`` may violate the soft rows.
+
+        Returns
+        -------
+         rows : _SlackRows
+            The soft rows.
+         carried : npt.NDArray[np.float64]
+            Starting row slacks, of length m, positive.
+         lmbda : npt.NDArray[np.float64]
+            Starting duals, of length m, positive.
+         anchor : _FeasibleAnchor
+            The pull-back anchor, valid when ``x`` is strictly feasible.
+
+        """
+        rows = _SlackRows(problem, x if infeasible_start else None)
+        f = _PrimalDualKernel.concat_constraints(problem, x)
+        carried = -f
+        if infeasible_start:
+            # Mehrotra's shift, layer by layer: every soft slack moves up by 1.5 times
+            # its layer's worst violation (at least 1), so the start is positive and
+            # roughly centered, with violated rows on their layer's scale.
+            delta = np.zeros(f.size)
+            for sl in rows.slices:
+                if sl is not None:
+                    delta[sl] = max(1.0, 1.5 * float(np.max(f[sl], initial=0.0)))
+            carried = np.where(rows.mask, np.maximum(-f, 0.0) + delta, carried)
+        if none_throws(problem.obj).feasibility_threshold is not None:
+            lmbda = np.ones(f.size)
+        else:
+            lmbda = self._central_path_duals(
+                problem, x, carried if infeasible_start else None
+            )
+        return rows, carried, lmbda, _FeasibleAnchor(problem, x)
+
+    def _finish_slack(
+        self,
+        problem: Problem,
+        x: npt.NDArray[np.float64],
+        anchor: _FeasibleAnchor,
+        status: int,
+        infeasible_start: bool,
+    ) -> npt.NDArray[np.float64]:
+        """Pull the final iterate back to strict feasibility, or give up the start.
+
+        From an infeasible start (#101) a loop that did not converge raises
+        ``_InfeasibleStartError``, so ``solve`` falls back to Phase I, which also
+        certifies infeasibility. When no iterate was strictly feasible, a feasibility
+        solve from the final iterate, a short Phase I next to the feasible set,
+        supplies the anchor.
+
+        Parameters
+        ----------
+         problem : Problem
+            The problem, with an objective.
+         x : npt.NDArray[np.float64]
+            The final iterate, of length M.
+         anchor : _FeasibleAnchor
+            The latest strictly feasible iterate, if any.
+         status : int
+            The loop's status code; 0 when it converged.
+         infeasible_start : bool
+            Whether the loop started infeasible.
+
+        Returns
+        -------
+         x : npt.NDArray[np.float64]
+            A strictly feasible point next to ``x``.
+
+        Raises
+        ------
+         _InfeasibleStartError
+            From an infeasible start, when the loop did not converge or no strictly
+            feasible anchor could be found.
+
+        """
+        if infeasible_start:
+            if status != 0:
+                raise _InfeasibleStartError("the infeasible start did not converge")
+            if not anchor.valid and not problem.is_feasible(x):
+                try:
+                    feasible = self._solve_feasibility(replace(problem, obj=None), x)
+                except (
+                    OptimizationError,
+                    NewtonStepError,
+                    ProblemInfeasibleError,
+                    BacktrackingLineSearchError,
+                ) as e:
+                    raise _InfeasibleStartError(str(e)) from e
+                anchor.offer(
+                    np.asarray(feasible.solution),
+                    _PrimalDualKernel.concat_constraints(
+                        problem, np.asarray(feasible.solution)
+                    ),
+                )
+                if not anchor.valid:
+                    raise _InfeasibleStartError("no strictly feasible anchor")
+        return anchor.pull_back(x)
 
     def _compute_r_dual(
         self,
@@ -2826,7 +3149,9 @@ class PrimalDualSolver(Solver):
 
     @staticmethod
     def _central_path_duals(
-        problem: Problem, x: npt.NDArray[np.float64]
+        problem: Problem,
+        x: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64] | None = None,
     ) -> npt.NDArray[np.float64]:
         """Choose starting duals: λ = 1, rescaled when that is the wrong scale.
 
@@ -2858,7 +3183,10 @@ class PrimalDualSolver(Solver):
          problem : Problem
             The problem, with an objective.
          x : npt.NDArray[np.float64]
-            Strictly inequality-feasible start, of length M.
+            Strictly inequality-feasible start, of length M, unless ``slack`` is given.
+         slack : npt.NDArray[np.float64] | None
+            Row slacks z of an infeasible start (#101), positive, of length m; they
+            stand in for -f. ``None`` reads -f at ``x``.
 
         Returns
         -------
@@ -2866,7 +3194,11 @@ class PrimalDualSolver(Solver):
             Positive starting duals, of length m.
 
         """
-        f = _PrimalDualKernel.concat_constraints(problem, x)
+        f = (
+            _PrimalDualKernel.concat_constraints(problem, x)
+            if slack is None
+            else -slack
+        )
         ones = np.ones(f.size)
         norm_f0 = float(np.linalg.norm(none_throws(problem.obj).gradient(x)))
         # The force of the unit start, measured so that opposed constraints do not
@@ -2901,6 +3233,7 @@ class PrimalDualSolver(Solver):
         self,
         problem: Problem,
         x0: npt.NDArray[np.float64],
+        infeasible_start: bool = False,
     ) -> SolveResult:
         """Run the infeasible-start primal-dual iteration for a problem with equality.
 
@@ -2981,21 +3314,14 @@ class PrimalDualSolver(Solver):
         lm = settings.primal_dual.damping
 
         x = x0.copy()
-        # Start the duals at the objective's scale, except in Phase I: its objective is
-        # the slack, unit-scaled by construction, where λ = 1 already matches it and a
-        # gradient-balanced t (huge, against a unit ∇f0) would make every weight
-        # λ / -f, and so an LP's H_pd, vanish.
-        lmbda = (
-            np.ones(m)
-            if none_throws(problem.obj).feasibility_threshold is not None
-            else self._central_path_duals(problem, x)
-        )
+        # As in ``_run``. The duals start at the objective's scale, except in Phase I:
+        # its objective is the slack, unit-scaled by construction, where λ = 1 already
+        # matches it and a gradient-balanced t (huge, against a unit ∇f0) would make
+        # every weight λ / -f, and so an LP's H_pd, vanish.
+        rows, carried, lmbda, anchor = self._slack_start(problem, x, infeasible_start)
+        watch = _InfeasibilityWatch()
         # Levenberg damping, carried across iterations; 0 = exact Newton step.
         damping = 0.0
-        # Slack-form rows (#80), as in ``_run``.
-        rows = _SlackRows(problem)
-        carried = -_PrimalDualKernel.concat_constraints(problem, x)
-        anchor = _FeasibleAnchor(problem, x)
 
         surrogate_gaps: list[float] = []
         step_sizes: list[float] = []
@@ -3020,7 +3346,9 @@ class PrimalDualSolver(Solver):
         feasibility_threshold = none_throws(problem.obj).feasibility_threshold
 
         adapter = _BarrierAdapter(problem, settings)
-        check_ray = feasibility_threshold is None
+        # An infeasible start (#101) leaves the recession test to the Phase I path it
+        # falls back to: the test needs a feasible iterate.
+        check_ray = feasibility_threshold is None and not infeasible_start
         direction = None
         nit = 0
         for nit in range(max_iter):
@@ -3071,6 +3399,8 @@ class PrimalDualSolver(Solver):
             pri_norm = float(
                 np.linalg.norm(r_pri if soft is None else np.r_[r_pri, soft.r_p])
             )
+            if soft is not None and infeasible_start:
+                watch.observe(float(np.linalg.norm(soft.r_p)), anchor)
             residual_norm = float(
                 np.sqrt(dual_norm * dual_norm + eta * eta + pri_norm * pri_norm)
             )
@@ -3239,7 +3569,7 @@ class PrimalDualSolver(Solver):
 
         # Pull a slack-form row's rounding-scale violation back inside (see ``_run``).
         if rows.active and direction is None:
-            x = anchor.pull_back(x)
+            x = self._finish_slack(problem, x, anchor, status, infeasible_start)
         # Surrogate-gap proxy at the solution (r_dual and r_primal not re-evaluated).
         f_final = _PrimalDualKernel.concat_constraints(problem, x)
         eta_final = float(-np.dot(f_final, lmbda))

@@ -19,23 +19,25 @@ that capture it, and measure the payoff:
 
 | Formulation | Solver | Time |
 |---|---|---|
-| Clarabel (sparse LDL interior point) | Clarabel | 67 s |
+| Clarabel (sparse LDL interior point) | Clarabel | 56–59 s |
 | Cvxium, stock layers | — | runs out of memory |
-| Cvxium, a 10-line custom layer (dense Newton system) | `PrimalDualSolver` | 270–400 s |
-| Cvxium, a custom sparse arrow system and layer | `PrimalDualSolver` | 60 s |
-| Cvxium, the same layers, no Phase I | `HsdSolver` | 31 s |
+| Cvxium, a 10-line custom layer (dense Newton system) | `PrimalDualSolver` | 270–400 s * |
+| Cvxium, a custom sparse arrow system and layer, with Phase I | `PrimalDualSolver` | 40–45 s |
+| Cvxium, the same layers, no Phase I | `PrimalDualSolver` | 27–28 s |
+| Cvxium, the same layers | `HsdSolver` | 24–26 s |
 
 Every solve that finishes matches RadOptLIB's reference solution, to
-a relative duality gap of 2e-9 or better. Writing the structure down
+a relative duality gap of 5e-9 or better. Writing the structure down
 makes Cvxium 4.5 to 6.5 times faster than its first working
-formulation, and puts it level with Clarabel; `HsdSolver`, which needs
-no strictly feasible start and so no Phase I, then halves the time
-again (see No Phase I, below). (All timings come from a 4-core
+formulation, and faster than Clarabel; starting from an infeasible
+point, without Phase I, takes a third off again and brings
+`PrimalDualSolver` within a few seconds of `HsdSolver` (see No Phase
+I, below). (All timings come from a 4-core
 Intel Xeon at 2.1 GHz with 15 GB of memory, NumPy 2.4, SciPy 1.17, and
 Clarabel 0.11, in a shared virtual machine; expect different absolute
-numbers elsewhere. The dense formulation, dominated by a large
-multithreaded Cholesky factorization, varied most from run to run: we
-give the range of three runs.)
+numbers elsewhere. We give the range of three runs. The row marked *
+comes from an earlier session, in which the machine ran about a third
+slower; see The payoff.)
 
 The instance file is 15 MB and is downloaded separately, so the
 documentation tests cannot run on it. Instead, every `python` block
@@ -222,7 +224,7 @@ x_clarabel, clarabel_solution = solve_with_clarabel(data)
 objective_clarabel = 0.5 * x_clarabel @ (data["Q"] @ x_clarabel) + data["q"] @ x_clarabel
 ```
 
-On rt-qp-0062 Clarabel takes 26 iterations and 67 seconds, and its
+On rt-qp-0062 Clarabel takes 26 iterations and 56 to 59 seconds, and its
 solution matches the reference to a relative duality gap of 2e-9.
 (Clarabel handles the fixed pair of rows without help, since it does
 not need a strictly feasible start.)
@@ -338,7 +340,8 @@ The sum of the objective's `DenseSystem`, the bounds' `DiagonalSystem`
 and this layer's `DenseSystem` is one `DenseSystem`, factored by
 Cholesky at every Newton step. On rt-qp-0062 `PrimalDualSolver` solves
 it in 18 Phase I iterations and 26 main iterations, in 270 to 400
-seconds over three runs (`BarrierSolver`: 981 seconds), about 6 to 9
+seconds over three runs in an earlier, slower session (`BarrierSolver`:
+981 seconds; see The payoff), about 6 to 9
 seconds per iteration, of which the 8,665 × 8,665 Cholesky
 factorization is the largest part. That
 is the cost of treating the Newton system as dense. To do better, we
@@ -511,7 +514,10 @@ the splitting happens once, in the constructor. The layer also
 implements `restricted_to_rows`, which rebuilds it on a subset of its
 rows: that is what lets `Problem.solve` move the fixed pair to an
 equality, so this formulation can take G and h exactly as RadOptLIB
-stores them, with no hand-made split.
+stores them, with no hand-made split. Finally, it implements
+`slack_hessian_contribution`, the same matrix with weights
+d_i = λ_i / s_i, so that `PrimalDualSolver` can start from a point that
+violates the rows, without Phase I (see No Phase I, below).
 
 ```python
 class SparseArrowInequalityLayer(LinearInequalityConstraintLayer):
@@ -532,7 +538,13 @@ class SparseArrowInequalityLayer(LinearInequalityConstraintLayer):
         self._heavy_factor = G_core[self._heavy].T.toarray()
 
     def hessian_contribution(self, w, lmbda=None, shift=0.0):
-        d = -lmbda / self.constraints(w, shift)
+        return self._assemble(-lmbda / self.constraints(w, shift))
+
+    def slack_hessian_contribution(self, w, lmbda, slack):
+        return self._assemble(lmbda / slack)  # rows carried with slacks (No Phase I)
+
+    def _assemble(self, d):
+        """G^T diag(d) G as a SparseArrowSystem."""
         core = DiagonalSystem(self._light_squares @ d[self._light])
         if self._heavy.size:
             core = core.low_rank_update(self._heavy_factor, d[self._heavy])
@@ -587,33 +599,67 @@ np.testing.assert_allclose(x_arrow, stock.solution, atol=1e-5)
 np.testing.assert_allclose(arrow.objective_value, objective_clarabel, rtol=1e-6)
 ```
 
-A result carries the Phase I solve that found its strictly feasible
-start as `result.phase1` (and that one, the Phase I that seeded it,
-when Phase I cascaded over several layers), so the split between the
-two phases is a field away:
+On rt-qp-0062 this takes 27 iterations and 27 to 28 seconds, with no
+Phase I (`arrow.phase1` is `None`): the bounds and the layer's rows
+start where they are, each violated row with a slack of its own (see
+No Phase I, below).
 
-```python
-assert arrow.phase1 is not None
-print(f"Phase I: {arrow.phase1.n_iterations} iterations; main: {arrow.n_iterations}")
-```
-
-Nothing else changes. Phase I lifts the problem with one extra slack
-variable and wraps each layer's contribution in an `ArrowSystem` with
-a border of width one; that wrapper solves through our system's
-`solve`, so Phase I inherits the structure too. `BarrierSolver` uses
-the same two classes unchanged.
+Nothing else changes. `BarrierSolver` uses the same two classes
+unchanged, and so does Phase I when a solver runs one: it lifts the
+problem with one extra slack variable and wraps each layer's
+contribution in an `ArrowSystem` with a border of width one, and that
+wrapper solves through our system's `solve`, so Phase I inherits the
+structure too.
 
 ## No Phase I
 
-Phase I is 18 of the primal-dual method's 44 iterations here. Both
 `PrimalDualSolver` and `BarrierSolver` keep their iterates strictly
-inside the inequalities, so they need a strictly feasible point to
-start from, and finding one costs as much per iteration as the main
-solve. `HsdSolver` does not: the homogeneous self-dual method starts
-from an infeasible point and drives the infeasibility to zero along
-with the duality gap, as Clarabel does. For a problem whose objective is
-linear or quadratic and whose inequality layers are affine, it takes the
-same `Problem`:
+inside the inequalities they carry directly, so from a start outside
+them they first solve a Phase I problem for a strictly feasible point.
+Here that costs as much per iteration as the main solve.
+`PrimalDualSolver` can avoid it for a layer that implements
+`slack_hessian_contribution` (and so keeps `supports_slack_form`): it
+gives each of the layer's rows a slack s_i > 0 and drives
+f_i(x) + s_i = 0 as a residual, along with the duality gap, as
+Clarabel does. The library's affine layers do this. Our layer inherits
+the rows from `LinearInequalityConstraintLayer`, but it overrides
+`hessian_contribution`, so without its own slack Hessian it would drop
+out of the slack form (the inherited one would assemble a low-rank
+update, not our arrow). The slack Hessian is the same G^T D G with
+weights d_i = λ_i / s_i in place of -λ_i / f_i(x), so it is one line on
+top of `_assemble`.
+
+A result carries any Phase I solve that found its strictly feasible
+start as `result.phase1` (and that one, the Phase I that seeded it,
+when Phase I cascaded over several layers). Turning the infeasible
+start off shows what it saves:
+
+```python
+from dataclasses import replace
+
+from cvxium import PrimalDualSettings
+
+assert arrow.phase1 is None
+with_phase1 = problem.solve(
+    solver=PrimalDualSolver(
+        replace(settings, primal_dual=PrimalDualSettings(infeasible_start=False))
+    )
+)
+assert with_phase1.phase1 is not None
+print(f"Phase I: {with_phase1.phase1.n_iterations} iterations; main: {with_phase1.n_iterations}")
+np.testing.assert_allclose(with_phase1.objective_value, arrow.objective_value, rtol=1e-6)
+```
+
+On rt-qp-0062 that is 18 Phase I iterations and 26 main iterations, in
+40 to 45 seconds, against 27 iterations and 27 to 28 seconds without
+Phase I. Both reach the same objective value to nine digits, with
+relative duality gaps of 1.8e-9 and 4.6e-9.
+
+`HsdSolver` needs no Phase I either: the homogeneous self-dual method
+starts from an infeasible point and drives the infeasibility to zero
+along with the duality gap. For a problem whose objective is linear or
+quadratic and whose inequality layers are affine, it takes the same
+`Problem`:
 
 ```python
 from cvxium import HsdSolver
@@ -626,13 +672,12 @@ np.testing.assert_allclose(x_hsd, stock.solution, atol=1e-5)
 np.testing.assert_allclose(hsd.objective_value, objective_clarabel, rtol=1e-6)
 ```
 
-On rt-qp-0062 it takes 24 iterations and 31 seconds (30.5 to 31.6 s
-over three runs), against 18 + 26 iterations and 60 seconds for
-`PrimalDualSolver`, and reaches a relative duality gap of 3.6e-10.
-Its multipliers come back for the problem's own layers, the fixed pair
-included, as with the other solvers.
+On rt-qp-0062 it takes 24 iterations and 24 to 26 seconds, and reaches
+a relative duality gap of 3.6e-10. Its multipliers come back for the
+problem's own layers, the fixed pair included, as with the other
+solvers.
 
-Two differences matter here:
+Three differences matter here:
 
 - **It does not use the arrow system.** `HsdSolver` reads only the
   problem's data, the layers' rows and bounds and the objective's Q,
@@ -640,47 +685,61 @@ Two differences matter here:
   factors its own normal equations; it finds the dense beamlet block on
   its own. So the structure this guide writes speeds up the barrier and
   primal-dual methods, and `HsdSolver` solves the stock formulation
-  just as well, without its memory problem: 27 iterations, 35 seconds.
+  just as well, without its memory problem: 27 iterations, 35 seconds
+  (in the earlier session; see The payoff).
 - **Its answer is feasible to the tolerance, not strictly.** The
-  primal-dual method's solution satisfies every inequality strictly;
-  `HsdSolver`'s violates G x ≤ h by up to 9.3e-7 (4.5e-9 relative to
-  the right-hand side). And it ends close to the accuracy of its normal
-  equations: past about 22 iterations its residuals grow again, and it
-  returns its best iterate. The stock formulation, the same problem with
-  the variables in another order, lands just on the other side of the
-  1e-8 tolerance, with status `ACCEPTABLE` and a relative duality gap
-  of 1.0e-8.
+  primal-dual method's solution satisfies every inequality strictly,
+  slack form or not: it ends with a pull-back to a strictly feasible
+  iterate, whose cost the convergence test counts. `HsdSolver`'s
+  violates G x ≤ h by up to 9.3e-7 (4.5e-9 relative to the right-hand
+  side). And it ends close to the accuracy of its normal equations:
+  past about 22 iterations its residuals grow again, and it returns its
+  best iterate. The stock formulation, the same problem with the
+  variables in another order, lands just on the other side of the 1e-8
+  tolerance, with status `ACCEPTABLE` and a relative duality gap of
+  1.0e-8.
+- **It certifies infeasibility in the same solve.** On an infeasible
+  problem `HsdSolver` returns a certificate. The primal-dual method's
+  infeasible start instead notices that its primal residual has
+  stopped shrinking and falls back to Phase I, which raises
+  `ProblemCertifiablyInfeasibleError` with its certificate, as before.
 
 ## The payoff
 
-On rt-qp-0062:
+On rt-qp-0062 (rows marked * come from an earlier session, in which
+the same machine ran about a third slower: the arrow formulation's
+`PrimalDualSolver` solve with Phase I took 60 s there and Clarabel 67 s):
 
 | Formulation | Solver | Iterations (Phase I + main) | Time | Rel. duality gap |
 |---|---|---|---|---|
-| Clarabel | Clarabel | 26 (no Phase I) | 67 s | 2.2e-9 |
+| Clarabel | Clarabel | 26 (no Phase I) | 56–59 s | 2.2e-9 |
 | Stock layers | — | — | out of memory | — |
-| Dense custom layer | `PrimalDualSolver` | 18 + 26 | 270–400 s | 1.8e-9 |
-| Dense custom layer | `BarrierSolver` | 10 outer | 981 s | 3.8e-9 |
-| Sparse arrow system | `PrimalDualSolver` | 18 + 26 | 60 s | 1.7e-9 |
-| Sparse arrow system | `BarrierSolver` | 10 outer | 272 s | 3.8e-9 |
-| Stock layers | `HsdSolver` | 27 (no Phase I) | 35 s (`ACCEPTABLE`) | 1.0e-8 |
-| Sparse arrow layers | `HsdSolver` | 24 (no Phase I) | 31 s | 3.6e-10 |
+| Dense custom layer | `PrimalDualSolver` | 18 + 26 | 270–400 s * | 1.8e-9 |
+| Dense custom layer | `BarrierSolver` | 10 outer | 981 s * | 3.8e-9 |
+| Sparse arrow system, Phase I | `PrimalDualSolver` | 18 + 26 | 40–45 s | 1.8e-9 |
+| Sparse arrow system, no Phase I | `PrimalDualSolver` | 27 | 27–28 s | 4.6e-9 |
+| Sparse arrow system | `BarrierSolver` | 10 outer | 272 s * | 3.8e-9 |
+| Stock layers | `HsdSolver` | 27 (no Phase I) | 35 s * (`ACCEPTABLE`) | 1.0e-8 |
+| Sparse arrow layers | `HsdSolver` | 24 (no Phase I) | 24–26 s | 3.6e-10 |
 
-For each solver the two Cvxium formulations take the same number of
-iterations to the same objective value, to all printed digits: the
-arrow system solves the same Newton system as the dense one, only
-faster, so the speedup is the linear algebra alone (4.5 to 6.5 times
-for `PrimalDualSolver`, 3.6 times for `BarrierSolver`). The relative
-duality gaps follow RadOptLIB's definition, |p - d| / |p| for the
-primal objective p and the Lagrangian dual value d at the reported
-multipliers; its reference solution scores 6.2e-9. Of the two methods
-that use the arrow system, `PrimalDualSolver` is the faster here: it
-needs far fewer Newton steps than the barrier method's nested
-centering. `HsdSolver` is faster still, by skipping Phase I; it does
-not use the arrow system (see No Phase I), so the
-two formulations differ for it only in the order of the variables.
+Where both run Phase I, the two Cvxium formulations take the same
+number of iterations to the same objective value, to all printed
+digits: the arrow system solves the same Newton system as the dense
+one, only faster, so the speedup is the linear algebra alone (4.5 to
+6.5 times for `PrimalDualSolver`, 3.6 times for `BarrierSolver`, both
+in the earlier session). The dense layer does not implement the slack
+form, so it always runs Phase I. The relative duality gaps follow
+RadOptLIB's definition, |p - d| / |p| for the primal objective p and
+the Lagrangian dual value d at the reported multipliers; its reference
+solution scores 6.2e-9. Of the two methods that use the arrow system,
+`PrimalDualSolver` is the faster here: it needs far fewer Newton steps
+than the barrier method's nested centering, and without Phase I it
+takes a third less time again, within a few seconds of `HsdSolver`
+and twice as fast as Clarabel, with a strictly feasible answer.
+`HsdSolver` does not use the arrow system (see No Phase I), so the two
+formulations differ for it only in the order of the variables.
 
-Where `PrimalDualSolver`'s remaining time goes, about 1.4 seconds per
+Where `PrimalDualSolver`'s remaining time goes, about one second per
 iteration: mostly
 forming the dense corner G_b^T D G_b, a sparse product over the
 21,717 dose rows with a 3,135 × 3,135 dense result, and then the
@@ -696,10 +755,13 @@ beamlet block, so this is close to the floor for a direct method.
   corner iteratively (conjugate gradients with a low-rank
   preconditioner, using the decay of the dose matrix's singular
   values) would be the next structure to write.
-- **Phase I** is 18 of the 44 primal-dual iterations here, about 40%
-  of the time. `HsdSolver` avoids it, at the price of a solution that is
-  feasible only to the tolerance and that ends near the accuracy of its
-  normal equations (see No Phase I).
+- **Phase I** would be 18 of 44 primal-dual iterations here, about 40%
+  of the time. The slack form avoids it only for layers that implement
+  `slack_hessian_contribution`: a custom layer that does not, such as
+  the dense one, and is violated at the start still sends the solve
+  through Phase I. On an infeasible problem the infeasible start gives
+  up after about ten iterations without progress and Phase I runs
+  anyway, to certify infeasibility.
 - **One instance.** These numbers are for rt-qp-0062 alone.
 
 ## Summary
@@ -719,6 +781,8 @@ keep it so. The library does not need to know about radiotherapy:
    `scaled`, `_absorb`) and a **layer** that reports it, and report the
    objective's Hessian in the same shape. The solvers, Phase I
    included, need no changes.
-5. **Skip Phase I** when the objective is linear or quadratic and the
-   layers affine: `HsdSolver` takes the same `Problem`, needs no strictly
-   feasible start, and here halves the time again.
+5. **Skip Phase I** by giving the layer a slack Hessian, the same
+   structure with weights λ_i / s_i: `PrimalDualSolver` then starts
+   from an infeasible point and here takes a third less time. For a
+   linear or quadratic objective and affine layers, `HsdSolver` also
+   takes the same `Problem` and needs no strictly feasible start.

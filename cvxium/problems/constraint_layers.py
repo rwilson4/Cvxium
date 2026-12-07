@@ -335,6 +335,37 @@ class ConstraintLayer(ABC):
         kappa = self.grad_constraints(w).T
         return ZeroSystem(len(w)).low_rank_update(kappa, -lmbda / f)
 
+    def _low_rank_slack_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return ``_low_rank_barrier_contribution`` in slack form.
+
+        The same low-rank update on zero, with factor G^T and weights λ_i / s_i in
+        place of -λ_i / f_i; for an affine layer it is the whole slack-form
+        contribution (``slack_hessian_contribution``).
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, of length M, at which G is evaluated; need not be
+            feasible.
+         lmbda : npt.NDArray[np.float64]
+            Per-constraint weights λ, of length m, positive.
+         slack : npt.NDArray[np.float64]
+            The rows' slacks s, of length m, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            A ``ZeroSystem`` carrying the single low-rank update.
+
+        """
+        kappa = self.grad_constraints(w).T
+        return ZeroSystem(len(w)).low_rank_update(kappa, lmbda / slack)
+
     @abstractmethod
     def hessian_curvature(
         self,
@@ -378,12 +409,35 @@ class ConstraintLayer(ABC):
     In slack form the solver keeps a slack s_i > 0 for each row, with f_i(w) + s_i = 0
     as a residual it drives to zero, instead of keeping f_i(w) < 0 at every iterate.
     On a curved constraint that keeps the boundary's geometry from truncating every
-    step (issue #80). A layer that sets this to True implements
+    step (issue #80), and it lets the solve start from an infeasible point without
+    Phase I (issue #101). A layer that sets this to True implements
     ``slack_hessian_contribution`` and, when f_i has a restricted domain,
     ``slack_max_step``. The default False keeps a layer on the strictly feasible
-    path; affine layers need nothing else, since there f_i(w) + s_i stays zero along
-    every step.
+    path.
+
+    A subclass that overrides ``hessian_contribution`` without overriding
+    ``slack_hessian_contribution`` drops the opt-in (``__init_subclass__``), unless it
+    sets this attribute itself: the inherited slack form would assemble the parent's
+    structure, not the subclass's, as for a layer that replaces a rank-m low-rank
+    update with a dense n x n Hessian.
     """
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Drop an inherited slack-form opt-in that no longer matches the Hessian.
+
+        Parameters
+        ----------
+         **kwargs : object
+            Forwarded to ``object.__init_subclass__``.
+
+        """
+        super().__init_subclass__(**kwargs)
+        if (
+            "hessian_contribution" in cls.__dict__
+            and "slack_hessian_contribution" not in cls.__dict__
+            and "supports_slack_form" not in cls.__dict__
+        ):
+            cls.supports_slack_form = False
 
     def slack_hessian_contribution(
         self,

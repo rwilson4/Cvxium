@@ -329,6 +329,9 @@ class BoundsConstraintLayer(SlackConstraintLayer):
 
     """
 
+    # Affine rows: PrimalDualSolver may carry them with slacks of their own (#101).
+    supports_slack_form = True
+
     def __init__(
         self,
         lb: float | list[float] | npt.NDArray[np.float64] | None = None,
@@ -808,6 +811,58 @@ class BoundsConstraintLayer(SlackConstraintLayer):
             eta_inverse = s_up / lmbda
         return DiagonalSystem(np.asarray(eta), np.asarray(eta_inverse))
 
+    def slack_hessian_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return the slack-form contribution, the diagonal η with g = λ / s.
+
+        ``hessian_contribution`` with each room to a bound (-f_i) replaced by the row's
+        slack s_i: coordinate i receives η_i = g_lo,i + g_up,i with g = λ / s, and the
+        reciprocal of η is formed the same stable way.
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, of length M; only its length is used, so it need not be
+            feasible.
+         lmbda : npt.NDArray[np.float64]
+            Per-constraint weights λ, of length m, positive, in the layer's constraint
+            order (lower block, then upper block).
+         slack : npt.NDArray[np.float64]
+            The rows' slacks s, of length m, positive, in the same order.
+
+        Returns
+        -------
+         system : DiagonalSystem
+            The diagonal η, with its stably computed reciprocal.
+
+        """
+        M = len(w)
+        g = lmbda / slack
+        g_lo = np.zeros(M)
+        g_up = np.zeros(M)
+        if self._partial:
+            lo, hi = self._bounded(M)
+            g_lo[lo] = g[: len(lo)]
+            g_up[hi] = g[len(lo) :]
+        elif self.lb is not None and self.ub is not None:
+            g_lo, g_up = g[:M], g[M:]
+        elif self.lb is not None:
+            g_lo = g
+        else:
+            g_up = g
+        eta = g_lo + g_up
+        dominant = np.maximum(g_lo, g_up)
+        eta_inverse = np.full(M, np.inf)
+        pos = dominant > 0
+        eta_inverse[pos] = (1.0 / dominant[pos]) / (
+            g_lo[pos] / dominant[pos] + g_up[pos] / dominant[pos]
+        )
+        return DiagonalSystem(eta, eta_inverse)
+
     def hessian_curvature(
         self,
         w: npt.NDArray[np.float64],
@@ -930,6 +985,9 @@ class ImbalanceConstraintLayer(SlackConstraintLayer):
         positive for the constraints to have a strict interior.
 
     """
+
+    # Affine rows: PrimalDualSolver may carry them with slacks of their own (#101).
+    supports_slack_form = True
 
     def __init__(
         self,
@@ -1184,6 +1242,34 @@ class ImbalanceConstraintLayer(SlackConstraintLayer):
         """
         return self._low_rank_barrier_contribution(w, lmbda, shift)
 
+    def slack_hessian_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return the slack-form contribution, ∑ (λ_i / s_i) ∇f_i ∇f_i^T.
+
+        The rows are affine, so this is ``hessian_contribution`` with -f_i replaced
+        by the row's slack s_i (``ConstraintLayer.slack_hessian_contribution``).
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, of length M; need not be feasible.
+         lmbda : npt.NDArray[np.float64]
+            Per-constraint weights λ, of length m, positive.
+         slack : npt.NDArray[np.float64]
+            The rows' slacks s, of length m, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            The weighted contribution.
+
+        """
+        return self._low_rank_slack_contribution(w, lmbda, slack)
+
     def hessian_curvature(
         self,
         w: npt.NDArray[np.float64],
@@ -1335,6 +1421,9 @@ class LinearInequalityConstraintLayer(SlackConstraintLayer):
     ``ArrowLinearInequalityLayer`` assemble their Hessians without densifying A.
 
     """
+
+    # Affine rows: PrimalDualSolver may carry them with slacks of their own (#101).
+    supports_slack_form = True
 
     def __init__(
         self,
@@ -1647,6 +1736,34 @@ class LinearInequalityConstraintLayer(SlackConstraintLayer):
 
         """
         return self._low_rank_barrier_contribution(w, lmbda, shift)
+
+    def slack_hessian_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return the slack-form contribution, ∑ (λ_i / s_i) ∇f_i ∇f_i^T.
+
+        The rows are affine, so this is ``hessian_contribution`` with -f_i replaced
+        by the row's slack s_i (``ConstraintLayer.slack_hessian_contribution``).
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, of length M; need not be feasible.
+         lmbda : npt.NDArray[np.float64]
+            Per-constraint weights λ, of length m, positive.
+         slack : npt.NDArray[np.float64]
+            The rows' slacks s, of length m, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            The weighted contribution.
+
+        """
+        return self._low_rank_slack_contribution(w, lmbda, slack)
 
     def hessian_curvature(
         self,
@@ -2225,7 +2342,51 @@ class BandedLinearInequalityLayer(LinearInequalityConstraintLayer):
         """
         if lmbda is None:
             raise ValueError("BandedLinearInequalityLayer requires `lmbda`.")
-        row_weight = self._row_weights(w, lmbda, shift)
+        return self._assemble(self._row_weights(w, lmbda, shift))
+
+    def slack_hessian_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return the slack-form contribution, with row weights d_r = λ_r / s_r.
+
+        ``hessian_contribution`` with each -f_r replaced by the row's slack s_r, ridge
+        included.
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, of length M; unused, as the pair products are fixed.
+         lmbda : npt.NDArray[np.float64]
+            Per-constraint weights λ, of length m, positive.
+         slack : npt.NDArray[np.float64]
+            The rows' slacks s, of length m, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            A ``BandedSystem`` of order M and bandwidth L, in lower storage.
+
+        """
+        del w
+        return self._assemble(lmbda / slack)
+
+    def _assemble(self, row_weight: npt.NDArray[np.float64]) -> MatrixSystem:
+        """Assemble A^T diag(d) A plus the ridge from the row weights d.
+
+        Parameters
+        ----------
+         row_weight : npt.NDArray[np.float64]
+            Row weights d, of length m, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            A ``BandedSystem`` of order M and bandwidth L, in lower storage.
+
+        """
         contribution = row_weight[self._pair_row] * self._pair_prod
         ab = (
             np.bincount(
@@ -2442,7 +2603,51 @@ class ArrowLinearInequalityLayer(LinearInequalityConstraintLayer):
         """
         if lmbda is None:
             raise ValueError("ArrowLinearInequalityLayer requires `lmbda`.")
-        row_weight = self._row_weights(w, lmbda, shift)
+        return self._assemble(self._row_weights(w, lmbda, shift))
+
+    def slack_hessian_contribution(
+        self,
+        w: npt.NDArray[np.float64],
+        lmbda: npt.NDArray[np.float64],
+        slack: npt.NDArray[np.float64],
+    ) -> MatrixSystem:
+        """Return the slack-form contribution, with row weights d_r = λ_r / s_r.
+
+        ``hessian_contribution`` with each -f_r replaced by the row's slack s_r, ridge
+        included.
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            Current iterate, of length n; unused, as the pair products are fixed.
+         lmbda : npt.NDArray[np.float64]
+            Per-constraint weights λ, of length m, positive.
+         slack : npt.NDArray[np.float64]
+            The rows' slacks s, of length m, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            An ``ArrowSystem`` of order n, with a ``BandedSystem`` core of order M.
+
+        """
+        del w
+        return self._assemble(lmbda / slack)
+
+    def _assemble(self, row_weight: npt.NDArray[np.float64]) -> MatrixSystem:
+        """Assemble the banded core, border and corner of A^T diag(d) A from d.
+
+        Parameters
+        ----------
+         row_weight : npt.NDArray[np.float64]
+            Row weights d, of length m, positive.
+
+        Returns
+        -------
+         system : MatrixSystem
+            An ``ArrowSystem`` of order n, with a ``BandedSystem`` core of order M.
+
+        """
         M, K = self._M, self._K
         ridge = self._ridge_scale * float(np.max(row_weight)) + self._ridge_floor
 
