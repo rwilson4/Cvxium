@@ -50,9 +50,6 @@ import scipy.sparse.linalg
 
 from ..problems.cone import Nonneg
 from .hsd_solver import _HsdEmbedding
-import os
-_A_for_alpha: list[Any] = [None]
-_DEBUG = bool(os.environ.get('DBG103'))
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -745,7 +742,6 @@ class _NormalEquations:
             minlength=p,
         ).astype(np.float64, copy=False)
         w_rest = w[structure.rest]
-        self._w_rest = w_rest
         R = structure.R
         self._approx: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]
         # (R W R^T)_ii: how strongly each row couples through the merged columns.
@@ -953,6 +949,12 @@ class _NormalEquations:
         the split normal-equations elimination with a column right-hand side, so
         it runs through the factorizations of S_L and C that M already needs, and
         K_SS is never factored (issue #103).
+        Off S, x is recomputed from z even on rest columns, where t would also
+        give it: z_j-based values carry a relative error in each component, so a
+        column near its bound (small d_j) gets a small, accurate Δx_j, whereas t
+        carries the split elimination's absolute error. Taking every rest column
+        from t left smaller residual norms but stalled at pres 1.7e-7 on two of
+        six perturbed copies of RadOptLIB rt-qp-0062.
 
         Parameters
         ----------
@@ -979,9 +981,6 @@ class _NormalEquations:
         z, t = self._reduced(e - np.asarray(A @ df).ravel(), g)
         x = d * (np.asarray(A.T @ z).ravel() + f)
         x[quadratic.support] = t[quadratic.support_rest]
-        if os.environ.get("XFROMT"):
-            m, gi, al = quadratic.member, quadratic.member_rest, quadratic.member_alpha
-            x[m] = d[m] * (al * t[gi] / self._w_rest[gi] + f[m])
         return x, z
 
 
@@ -1062,9 +1061,6 @@ class _RestQuadratic:
     support: npt.NDArray[np.intp]
     support_rest: npt.NDArray[np.intp]
     num_rest: int
-    member: npt.NDArray[np.intp]
-    member_rest: npt.NDArray[np.intp]
-    member_alpha: npt.NDArray[np.float64]
 
     @staticmethod
     def from_structure(
@@ -1094,30 +1090,11 @@ class _RestQuadratic:
         position[cols] = np.arange(cols.size, dtype=np.intp)
         support_rest = position[support]
         assert np.all(support_rest >= 0), "P's support must be pinned rest columns."
-        merged_to_rest = np.full(structure.num_merged, -1, dtype=np.intp)
-        merged_to_rest[structure.rest] = np.arange(structure.rest.size)
-        n = int(P.shape[0])
-        valid = structure.group >= 0
-        rest_of = np.full(n, -1, dtype=np.intp)
-        rest_of[valid] = merged_to_rest[structure.group[valid]]
-        is_support = np.zeros(n, dtype=bool)
-        is_support[support] = True
-        member = np.flatnonzero((rest_of >= 0) & ~is_support).astype(np.intp)
-        member_rest = rest_of[member]
-        A = _A_for_alpha[0]
-        Ac = scipy.sparse.csc_matrix(A)
-        reps = cols[member_rest]
-        num = np.asarray(Ac[:, member].multiply(Ac[:, reps]).sum(axis=0)).ravel()
-        den = np.asarray(Ac[:, reps].multiply(Ac[:, reps]).sum(axis=0)).ravel()
-        member_alpha = num / den
         return _RestQuadratic(
             P_R=scipy.sparse.csr_matrix(P[cols][:, cols]),
             support=support,
             support_rest=support_rest,
             num_rest=int(cols.size),
-            member=member,
-            member_rest=member_rest,
-            member_alpha=member_alpha,
         )
 
 
@@ -1260,7 +1237,6 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         self._rest_quadratic: _RestQuadratic | None = None
         if self._P is not None and self._num_eq > 0:
             assert self._support is not None
-            _A_for_alpha[0] = self._A
             self._rest_quadratic = _RestQuadratic.from_structure(
                 self._P, self._support, self._structure
             )
@@ -1388,9 +1364,7 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         self._kkt_cache = (self._version, factors)
         return factors
 
-    def _iterate_factors_quadratic(
-        self, d: npt.NDArray[np.float64]
-    ) -> _IterateFactors:
+    def _iterate_factors_quadratic(self, d: npt.NDArray[np.float64]) -> _IterateFactors:
         """Build the iterate factors of a QP with equality rows.
 
         The normal equations are factored with P on the rest columns, and the
@@ -1654,26 +1628,30 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         npt.NDArray[np.float64],
         float,
     ]:
-        """Solve the Newton system of a QP, refined against equations (I) and (III).
+        """Solve the Newton system of a QP, refined against (I), (II) + (IV) and (III).
 
         The bordered elimination of ``_solve_bordered`` divides r_τ - v^T z_1, a
         difference of terms that grow like W^2, by a pivot that does not (see
         ``_iterate_factors``); near the boundary its rounding swamped Δτ and the
         primal equation (I) lost all accuracy (RadOptLIB rt-qp-0062, from iteration
-        20). Here, with z_1 = M^{-1} (rhs_p - A K^{-1} p) and
-        x_1 = K^{-1} (A^T z_1 + p), p = rhs_d + rhs_xs,
+        20). Here (x_1, z_1) solves K x_1 - A^T z_1 = p, A x_1 = rhs_p, with
+        p = rhs_d + rhs_xs, through ``_NormalEquations.augmented_solve`` (which
+        never factors K, issue #103), and
            Δτ = (rhs_g + rhs_tk / τ + c_hat^T x_1 - b^T z_1) / pivot,
            Δy = z_1 + Δτ z_2,   Δx = x_1 + Δτ x_2,
         which forms the vectors before taking inner products, and then Δs and Δκ by
-        back-substitution, which satisfies (II), (IV) and (V) exactly. Refinement
-        recomputes the residuals of the unreduced (I) and (III), which carry no ω,
-        and solves for a correction with them as the only right-hand sides, up to
+        back-substitution, which satisfies (II) and (V) exactly. The augmented
+        solve takes x on P's support from the split elimination rather than from
+        K^{-1}, so (II) + (IV), K Δx - A^T Δy + c Δτ = p, now holds only to that
+        elimination's accuracy as well. Refinement recomputes the residuals of the
+        unreduced (I), (II) + (IV) and (III), which carry no ω, and solves for a
+        correction with them as the right-hand sides, up to
         ``REFINEMENT_STEPS`` times, keeping the best step.
 
         Parameters
         ----------
          factors : _IterateFactors
-            The iterate's cached factors, with a quadratic weight.
+            The iterate's cached factors, with normal equations.
          rhs_p : npt.NDArray[np.float64]
             Right-hand side of (I).
          rhs_d : npt.NDArray[np.float64]
@@ -1716,9 +1694,7 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
 
         def residual(
             dx: npt.NDArray[np.float64], dy: npt.NDArray[np.float64], dt: float
-        ) -> tuple[
-            npt.NDArray[np.float64], npt.NDArray[np.float64], float, float, float
-        ]:
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], float, float]:
             dk = (rhs_tk - kappa * dt) / tau
             e1 = rhs_p - (np.asarray(A @ dx).ravel() - b * dt)
             e2 = p_rhs - (
@@ -1728,33 +1704,23 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
                 + c * dt
             )
             e3 = rhs_g - (float(b @ dy) - float(c_hat @ dx) - dk + corner * dt)
-            # (II) + (IV) is scaled by W: its residual in the W^2 norm is the size
-            # of the error it leaves in Δs + W^{-2} Δx, measured like (I)'s.
+            # (II) + (IV) is measured in the W^2 norm, the size of the error it
+            # leaves in the scaled complementarity W Δs + W^{-1} Δx.
             e2_norm = float(np.sqrt(e2 @ (d * e2)))
-            if os.environ.get("ACC13"):
-                return e1, e2, e3, e2_norm, float(np.linalg.norm([*e1, e3]))
-            return e1, e2, e3, e2_norm, float(np.linalg.norm([*e1, e3]) + e2_norm)
+            return e1, e2, e3, float(np.linalg.norm([*e1, e3]) + e2_norm)
 
         dx, dy, dt = solve(rhs_p, p_rhs, rhs_g, rhs_tk)
-        rhs_norm = float(
-            np.linalg.norm([*rhs_p, rhs_g]) + np.sqrt(p_rhs @ (d * p_rhs))
-        )
-        e1, e2, e3, _dbg_e2n, best = residual(dx, dy, dt)
-        if _DEBUG:
-            print("solve", np.linalg.norm(e1), _dbg_e2n, abs(e3), best, rhs_norm, pivot)
-        for _ in range(int(os.environ.get("NREF", REFINEMENT_STEPS))):
+        rhs_norm = float(np.linalg.norm([*rhs_p, rhs_g]) + np.sqrt(p_rhs @ (d * p_rhs)))
+        e1, e2, e3, best = residual(dx, dy, dt)
+        for _ in range(REFINEMENT_STEPS):
             if best <= REFINEMENT_RTOL * max(rhs_norm, 1e-300):
                 break
             cx, cy, ct = solve(e1, e2, e3, 0.0)
             cand = (dx + cx, dy + cy, dt + ct)
-            ce1, ce2, ce3, _dbg_e2n, cnorm = residual(*cand)
-            if _DEBUG:
-                print('  cand', np.linalg.norm(ce1), _dbg_e2n, abs(ce3), cnorm)
+            ce1, ce2, ce3, cnorm = residual(*cand)
             if not cnorm < best:
                 break
             (dx, dy, dt), e1, e2, e3, best = cand, ce1, ce2, ce3, cnorm
-            if _DEBUG:
-                print("  ref", np.linalg.norm(e1), _dbg_e2n, abs(e3), best)
         ATdy = np.asarray(A.T @ dy).ravel()
         ds = -ATdy + c * dt - rhs_d + np.asarray(P @ dx).ravel()
         dk = (rhs_tk - kappa * dt) / tau
