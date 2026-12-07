@@ -917,9 +917,10 @@ class NormConstraintLayerMathTest(unittest.TestCase):
         v = B @ w - c
         expected = float(np.dot(v, v)) - phi * phi
         np.testing.assert_allclose(layer.constraints(w), [expected], atol=1e-12)
-        # Non-zero shift is rejected by the squared-form encoding.
-        with self.assertRaises(AssertionError):
-            layer.constraints(w, shift=0.3)
+        # A shift relaxes the encoded value (#107).
+        np.testing.assert_allclose(
+            layer.constraints(w, shift=0.3), [expected - 0.3], atol=1e-12
+        )
 
     @parameterized.expand([(9101,), (9102,), (9103,)])
     def test_grad_consistency(self, seed: int) -> None:
@@ -1031,20 +1032,6 @@ class NormConstraintLayerMathTest(unittest.TestCase):
         boundary = np.linalg.norm(B @ (w + alpha * dw) - c)
         np.testing.assert_allclose(boundary, phi, atol=1e-9)
 
-    def test_btls_max_step_rejects_nonzero_shift_and_ds(self) -> None:
-        """Squared-form encoding asserts shift == 0 and ds == 0 in btls_max_step."""
-        rng = np.random.default_rng(11_201)
-        M, q = 5, 3
-        B = rng.standard_normal((q, M))
-        c = rng.standard_normal(q)
-        layer = NormConstraintLayer(B=B, c=c, phi=2.0)
-        w = np.asarray(np.linalg.lstsq(B, c, rcond=None)[0], dtype=np.float64)
-        dw = rng.standard_normal(M)
-        with self.assertRaises(AssertionError):
-            layer.btls_max_step(w, dw, shift=0.3)
-        with self.assertRaises(AssertionError):
-            layer.btls_max_step(w, dw, ds=0.05)
-
     def test_is_satisfied(self) -> None:
         """is_satisfied checks strict feasibility."""
         B = np.eye(3)
@@ -1121,12 +1108,45 @@ class NormConstraintLayerMathTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "out of domain"):
             layer.hessian_contribution(w, np.array([1.0]))
 
-    def test_hessian_contribution_rejects_shift(self) -> None:
-        """``hessian_contribution`` rejects a non-zero ``shift`` (squared-form)."""
-        layer = NormConstraintLayer(B=np.eye(2), c=np.zeros(2), phi=2.0)
-        w = np.array([0.5, 0.0])  # ||Bw - c||^2 = 0.25 < phi^2 = 4 (feasible)
-        with self.assertRaisesRegex(AssertionError, "non-zero shift"):
-            layer.hessian_contribution(w, np.array([1.0]), shift=0.3)
+    def test_shift_acts_on_the_encoded_value(self) -> None:
+        """A shift relaxes ‖B w - c‖^2 - φ^2 itself, as Phase I needs (#107)."""
+        B = np.array([[1.0, 2.0], [0.0, 1.0]])
+        layer = NormConstraintLayer(B=B, c=np.array([1.0, 0.0]), phi=1.0)
+        w = np.array([1.0, 0.5])  # ||Bw - c||^2 = 4.25: violated by 3.25
+        shift = 4.0
+        v = B @ w - layer.c
+        np.testing.assert_allclose(
+            layer.constraints(w, shift), [v @ v - 1.0 - shift], rtol=1e-14
+        )
+        lmbda = np.array([0.7])
+        f = float(v @ v - 1.0 - shift)
+        g = 2.0 * B.T @ v
+        expected = 0.7 * 2.0 * B.T @ B + (0.7 / -f) * np.outer(g, g)
+        np.testing.assert_allclose(
+            layer.hessian_contribution(w, lmbda, shift=shift).multiply(np.eye(2)),
+            expected,
+            rtol=1e-12,
+        )
+
+    @parameterized.expand([("growing_relaxation", 0.5), ("shrinking_relaxation", -0.5)])
+    def test_shifted_step_bound_reaches_the_shifted_boundary(
+        self, _name: str, ds: float
+    ) -> None:
+        """``btls_max_step`` with shift and ds stops on ‖B w - c‖^2 = φ^2 + shift + α ds."""
+        B = np.array([[1.0, 2.0], [0.0, 1.0]])
+        layer = NormConstraintLayer(B=B, c=np.array([1.0, 0.0]), phi=1.0)
+        w, dw, shift = np.array([1.0, 0.5]), np.array([0.3, -0.2]), 4.0
+        alpha = layer.btls_max_step(w, dw, shift=shift, ds=ds)
+        self.assertTrue(np.isfinite(alpha) and alpha > 0.0)
+        value = float(layer.constraints(w + alpha * dw, shift + alpha * ds)[0])
+        self.assertAlmostEqual(value, 0.0, places=10)
+
+    def test_shifted_step_bound_with_a_constant_norm(self) -> None:
+        """Along B dw = 0 only a shrinking relaxation (ds < 0) bounds the step."""
+        layer = NormConstraintLayer(B=np.array([[1.0, 0.0]]), c=np.zeros(1), phi=1.0)
+        w, dw = np.array([0.5, 0.0]), np.array([0.0, 1.0])  # f = -0.75 - shift
+        self.assertEqual(layer.btls_max_step(w, dw, shift=0.25, ds=0.1), np.inf)
+        self.assertAlmostEqual(layer.btls_max_step(w, dw, shift=0.25, ds=-0.5), 2.0)
 
     def test_interior_point_returns_center(self) -> None:
         """``interior_point`` returns the ellipsoid center `B^{-1} c`, strictly interior."""

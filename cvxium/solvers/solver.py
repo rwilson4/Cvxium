@@ -290,9 +290,7 @@ class Solver(ABC):
         Raises
         ------
          ValueError
-            When ``problem`` has an objective or no constraints. Also propagated from
-            ``self.solve`` when a sole ``DirectConstraintLayer`` offers no interior
-            point (see Notes).
+            When ``problem`` has an objective or no constraints.
          ProblemInfeasibleError
             When the equality constraints are inconsistent. Propagated from
             ``EqualitySolver.solve``, directly or through ``Problem.make_phase1``.
@@ -328,11 +326,12 @@ class Solver(ABC):
         ``self.solve`` seeds a Phase I problem whose start is already feasible, the call
         back here returns at once.
 
-        Case 3 exists because a sole ``DirectConstraintLayer`` leaves a direct-form
-        Phase I problem with no inequality layers (the layer is hoisted to the
-        objective), a shape the barrier and primal-dual solvers reject with
-        ``ValueError``. A layer with background layers cannot use case 3, since its own
-        interior point need not satisfy them.
+        Case 3 skips a Phase I solve when the layer knows a point in closed form. A
+        sole ``DirectConstraintLayer`` without one takes the slack form in
+        ``Problem.make_phase1`` (issue #107), since the direct form would leave no
+        inequality layer, a shape the barrier and primal-dual solvers reject. A layer
+        with background layers cannot use case 3, since its own interior point need
+        not satisfy them.
 
         """
         if problem.obj is not None:
@@ -381,10 +380,10 @@ class Solver(ABC):
         # When the active layer is the *only inequality* it may know a strictly
         # interior point in closed form (an ellipsoid's center, or an imbalance band's
         # center on the equality manifold). Taking that point certifies feasibility
-        # with no Phase I solve, and sidesteps two Phase I shapes that cannot be
-        # solved: a direct layer hoisted to the objective leaves no inequality layer,
-        # which the barrier engine rejects, and a low-rank slack layer alone has no
-        # curvature off its own rows, so its Newton system is singular. The equality
+        # with no Phase I solve, and sidesteps a Phase I shape that is hard to solve:
+        # a low-rank slack layer alone has no curvature off its own rows, so its
+        # Newton system is singular. (A direct layer alone takes the slack form, see
+        # ``Problem.make_phase1``, issue #107.) The equality
         # manifold is handed to the layer so it can return a point on it;
         # ``is_feasible`` checks only the inequalities, so the manifold residual is
         # re-checked here (the same ``is_satisfied`` gate as the x0 short-circuit)
@@ -408,7 +407,8 @@ class Solver(ABC):
         if isinstance(active, DirectConstraintLayer):
             # Direct form: ``make_phase1`` hoists the active layer to the objective;
             # ``self.solve`` then cascades the backgrounds via its own feasibility
-            # seeding (a recursion on one fewer layer).
+            # seeding (a recursion on one fewer layer). With no background layers,
+            # ``make_phase1`` builds the slack form instead (issue #107).
             return self._solve_active_phase1(
                 problem,
                 x0 if x0 is not None else np.zeros(problem.dimension),

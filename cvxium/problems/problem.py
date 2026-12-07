@@ -630,7 +630,10 @@ class Problem:
         and the rest as background layers, and dispatches on the active layer's type:
         - ``DirectConstraintLayer``: direct form. The active layer, which is also an
           ``Objective``, becomes the objective, with the background layers and the
-          equality constraint kept as constraints. No augmentation.
+          equality constraint kept as constraints. No augmentation. A direct layer
+          with no background layers (and no ``radius`` box) takes the slack form
+          instead, since the direct form would leave no inequality layer for an
+          interior-point solver to carry (issue #107).
         - ``SlackConstraintLayer``: slack form. The variable is augmented to
           w_aug = [w; s], the objective minimizes s, the background layers are lifted to
           w_aug, the active layer is relaxed to f_i(w) ≤ s, and s is bounded above (see
@@ -708,10 +711,13 @@ class Problem:
             box = BoundsConstraintLayer(lb=x0 - radius, ub=x0 + radius)
             background = [box, *background]
 
-        if isinstance(active, DirectConstraintLayer):
+        # A direct layer with nothing behind it would leave the direct form with no
+        # inequality layer at all, which the interior-point solvers reject (issue
+        # #107); the slack form keeps f(w) <= s as one, and needs no objective face.
+        if isinstance(active, DirectConstraintLayer) and background:
             return self._make_phase1_direct_form(active, background), x0
 
-        if isinstance(active, SlackConstraintLayer):
+        if isinstance(active, SlackConstraintLayer | DirectConstraintLayer):
             return self._make_phase1_slack_form(active, background, x0)
 
         raise NotImplementedError(
@@ -752,7 +758,7 @@ class Problem:
 
     def _make_phase1_slack_form(
         self,
-        active: SlackConstraintLayer,
+        active: SlackConstraintLayer | DirectConstraintLayer,
         background: list[ConstraintLayer],
         x0: npt.NDArray[np.float64],
     ) -> tuple[Problem, npt.NDArray[np.float64]]:
@@ -773,8 +779,9 @@ class Problem:
 
         Parameters
         ----------
-         active : SlackConstraintLayer
-            The layer to make feasible.
+         active : SlackConstraintLayer | DirectConstraintLayer
+            The layer to make feasible: a slack layer, or a direct layer with no
+            background layers.
          background : list[ConstraintLayer]
             The remaining inequality layers, which x0 should already satisfy strictly.
          x0 : npt.NDArray[np.float64]

@@ -70,14 +70,14 @@ class _SlackObjective(LinearObjective):
 
     Parameters
     ----------
-     active : SlackConstraintLayer
+     active : ConstraintLayer
         The original active layer, acting on w.
      base_dimension : int
         Dimension M of w; the slack sits at index M.
 
     """
 
-    def __init__(self, active: SlackConstraintLayer, base_dimension: int) -> None:
+    def __init__(self, active: ConstraintLayer, base_dimension: int) -> None:
         c = np.zeros(base_dimension + 1)
         c[base_dimension] = 1.0
         super().__init__(c=c)
@@ -428,8 +428,9 @@ class LiftedConstraintLayer(SlackConstraintLayer):
 class _SlackActiveLayer(SlackConstraintLayer):
     """Slack-relaxed active layer of a slack-form Phase I problem.
 
-    Wraps the active ``SlackConstraintLayer`` and presents it on the augmented variable
-    w_aug = [w; s]:
+    Wraps the active layer, a ``SlackConstraintLayer`` or a lone
+    ``DirectConstraintLayer`` (``Problem.make_phase1``), and presents it on the
+    augmented variable w_aug = [w; s]:
     - The constraints become f_i(w) - s ≤ 0, computed through the base layer's ``shift``
       argument: ``base.constraints(w, shift=s)`` returns f_i(w) - s.
     - The Jacobian gains a slack column of -1s.
@@ -449,7 +450,7 @@ class _SlackActiveLayer(SlackConstraintLayer):
 
     Parameters
     ----------
-     base : SlackConstraintLayer
+     base : ConstraintLayer
         The active layer, whose feasibility Phase I seeks.
      base_dimension : int
         Dimension M of the primal variable w; the slack sits at index M.
@@ -461,12 +462,15 @@ class _SlackActiveLayer(SlackConstraintLayer):
 
     def __init__(
         self,
-        base: SlackConstraintLayer,
+        base: ConstraintLayer,
         base_dimension: int,
         s_max: float | None = None,
     ) -> None:
-        self._base: SlackConstraintLayer = base
+        self._base: ConstraintLayer = base
         self._base_dim: int = base_dimension
+        # f_i(w) - s is affine exactly when f_i is: a curved base (a lone direct layer,
+        # issue #107) keeps its curvature.
+        self.is_linear: bool = base.is_linear
         # The slack upper bound that _SlackUpperBoundLayer enforces. Stored for
         # reference; no method reads it (that layer supplies the slack-slot term).
         self._s_max: float | None = s_max
@@ -731,8 +735,9 @@ class _SlackActiveLayer(SlackConstraintLayer):
         (``solve_rank_p_update``), which stays stable as c → 0.
 
         This branch rebuilds the matrix from G and μ and discards the base contribution,
-        so it relies on every base that returns a ``LowRankUpdatedSystem`` having no
-        curvature and no base matrix beyond the rank-p term.
+        so it is taken only for an affine base (``is_linear``), whose contribution has no
+        curvature and no base matrix beyond the rank-p term. A curved base, such as a
+        lone direct layer (issue #107), takes the arrow.
 
         """
         if lmbda is None:
@@ -748,7 +753,10 @@ class _SlackActiveLayer(SlackConstraintLayer):
             )
         mu = -lmbda / c  # effective rank weights; positive on the strict interior
         interior = self._base.hessian_contribution(w_inner, lmbda, shift=base_shift)
-        if isinstance(interior, LowRankUpdatedSystem):
+        # Only an affine base's contribution is the rank-p term alone; a curved one
+        # (``SquaredNormConstraintLayer`` reports a diagonal plus rank one) would lose
+        # its curvature here, so it takes the generic arrow below.
+        if isinstance(interior, LowRankUpdatedSystem) and self._base.is_linear:
             # Fold the rank-update w-block and the slack border/corner into one
             # rank-p update so the solve avoids the scalar-Schur cancellation; the
             # background diagonals and slack-upper-bound corner fold into the zero
