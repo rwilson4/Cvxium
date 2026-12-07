@@ -169,6 +169,34 @@ class ConeTest(unittest.TestCase):
         # Correct answer is 1.
         self.assertAlmostEqual(self.soc3.step_to_boundary(x, dx), 1.0, delta=1e-10)
 
+    @parameterized.expand([(1.0,), (1e-8,), (1e-12,), (1e-150,), (1e150,)])
+    def test_soc_step_scale_invariant_along_axis(self, scale: float) -> None:
+        """Shrinking s = t e_0 by ds = -(1 + ε) s reaches the apex at 1 / (1 + ε),
+        whatever t. An absolute degeneracy test once took A = ds_0^2 for zero at
+        t = 1e-8 and returned exactly 1/2, halving every HSD step on the apex-pin
+        SOCP (issue #112)."""
+        x = scale * np.array([1.0, 0.0, 0.0])
+        dx = -(1.0 + 2e-7) * x
+        self.assertAlmostEqual(
+            self.soc3.step_to_boundary(x, dx), 1.0 / (1.0 + 2e-7), delta=1e-12
+        )
+
+    def test_soc_step_scale_invariant_random(self) -> None:
+        """Scaling x and dx together leaves the step unchanged, over 300 decades."""
+        rng = np.random.default_rng(112)
+        cone = SecondOrderCone(dim=4)
+        for _ in range(200):
+            rest = rng.standard_normal(3)
+            x = np.r_[np.linalg.norm(rest) * (1.0 + rng.uniform(0.01, 2.0)), rest]
+            dx = rng.standard_normal(4) * 10 ** rng.uniform(-3, 3)
+            reference = cone.step_to_boundary(x, dx)
+            for scale in (1e-150, 1e-8, 1e8, 1e150):
+                alpha = cone.step_to_boundary(scale * x, scale * dx)
+                if np.isinf(reference):
+                    self.assertTrue(np.isinf(alpha))
+                else:
+                    self.assertAlmostEqual(alpha / reference, 1.0, delta=1e-12)
+
     def test_soc_step_wrong_shape_raises(self) -> None:
         with self.assertRaisesRegex(ValueError, "must have shape"):
             self.soc3.step_to_boundary(np.zeros(3), np.zeros(2))

@@ -276,10 +276,10 @@ class HsdSolverTest(unittest.TestCase):
 
     def test_status_one_on_soft_tolerance(self) -> None:
         """When the hard tolerance is unreachable but the soft is met, status = 1."""
-        # Hard tolerance below anything the iteration budget reaches (the apex
-        # pin's gap halves per step once pres and dres vanish, so 1e-30 is reached
-        # now that the bordered pivot no longer cancels, issue #104), and the soft
-        # one a value the long-step driver reaches.
+        # Hard tolerance below anything the 100-iteration budget reaches (the apex
+        # pin's gap falls 100-fold per step, issues #104 and #112, so 1e-30 takes
+        # 16 iterations and 1e-300 about 150), and the soft one a value the
+        # long-step driver reaches.
         solver = HsdSolver(
             cones=[SecondOrderCone(dim=3)],
             settings=OptimizationSettings(
