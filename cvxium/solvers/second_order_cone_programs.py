@@ -18,11 +18,13 @@ constraints. Otherwise the generic embedding runs, with the slack cone from
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
+import scipy.linalg
 
 from ..problems.linear_constraints import (
     EqualityConstraintLayer,
@@ -36,6 +38,7 @@ from ..solvers.hsd_solver import _HsdEmbedding
 from ..solvers.settings import (
     OptimizationSettings,
 )
+from ..solvers.sparse_hsd import REFINEMENT_RTOL, REFINEMENT_STEPS
 
 if TYPE_CHECKING:
     from ..problems.cone import SecondOrderCone
@@ -312,11 +315,7 @@ def _make_socp_structured_embedding_class(
     p_orig: int,
     F: npt.NDArray[np.float64],
     c_soc: npt.NDArray[np.float64],
-    d_soc: float,
     A_soc_diag: npt.NDArray[np.float64],
-    b_soc: npt.NDArray[np.float64],
-    g_eq: npt.NDArray[np.float64],
-    f: npt.NDArray[np.float64],
 ) -> type[_HsdEmbedding]:
     """Build an HSD embedding class specialized to a diagonal, zero-padded A_soc.
 
@@ -345,16 +344,8 @@ def _make_socp_structured_embedding_class(
         Equality constraint matrix, of shape (p, n).
      c_soc : npt.NDArray[np.float64]
         Linear coefficient in the cone constraint, of length n.
-     d_soc : float
-        Scalar in the cone constraint.
      A_soc_diag : npt.NDArray[np.float64]
         The diagonal d of A_soc, of length m.
-     b_soc : npt.NDArray[np.float64]
-        Vector in the cone constraint, of length m.
-     g_eq : npt.NDArray[np.float64]
-        Equality constraint right-hand side, of length p.
-     f : npt.NDArray[np.float64]
-        Linear objective vector, of length n.
 
     Returns
     -------
@@ -365,30 +356,28 @@ def _make_socp_structured_embedding_class(
     -----
     Write w_sq = x / s for the diagonal of W^2 on the Nonneg(n) block, and (scale, y)
     for the factors of W^2 = scale (2 y y^T - J) on the second-order cone block. The
-    reduced system in (Δy, Δτ) splits into a block A of size p + 2 (the entries of Δy
-    for the F rows and the cone-scalar row, then Δτ) and a block B of size m (the
-    entries of Δy for the u rows). The B diagonal block is diagonal plus rank one,
+    normal-equations matrix M = A_full W^2 A_full^T splits into a block A of size
+    p + 1 (the F rows and the cone-scalar row) and a block B of size m (the u rows).
+    The B diagonal block is diagonal plus rank one,
        K_BB = D + α u u^T,   D = diag(d^2 ∘ w_sq[:m]) + scale I,   α = 2 scale,
     where u = y_{1:}, so Sherman-Morrison applies its inverse in O(m) time. The Schur
     complement
-       K_AA - K_AB K_BB^{-1} K_BA,
-    of shape (p + 2) × (p + 2), is solved densely; for p = 1 it is 3 × 3.
+       M_AA - M_AB K_BB^{-1} M_AB^T,
+    of shape (p + 1) × (p + 1), is factored densely once per iterate; for p = 1 it is
+    2 × 2. The τ row and column of the HSD reduced system are eliminated by hand, as
+    in ``_HsdEmbedding.kkt_solve``, so that the bordered pivot is computed without
+    cancellation (issue #111).
 
     Per iteration this costs O(p^2 n) to form F diag(w_sq) F^T, O(p^2 m) for the Schur
-    complement, and O(p^3) for its solve, so O(p^2 n + p^3) in all (using m ≤ n). For a
-    fixed p the cost is linear in n.
+    complement, and O(p^3) for its factorization, so O(p^2 n + p^3) in all (using
+    m ≤ n). For a fixed p the cost is linear in n.
 
     """
     from ..problems.cone import SecondOrderCone
 
     F_local = F
     c_soc_local = c_soc
-    d_soc_local = float(d_soc)
     d_diag = A_soc_diag  # SOC diagonal entries
-    b_soc_local = b_soc
-    g_eq_local = g_eq
-    f_local = f
-    n_outer = p_orig + 2
     n_full = n + 1 + m
     p_full = p_orig + 1 + m
 
@@ -582,12 +571,16 @@ def _make_socp_structured_embedding_class(
             """Solve the embedded Newton system through a structured Schur complement.
 
             Solves the same system as ``_HsdEmbedding.kkt_solve`` and returns the same
-            step, but never forms the dense normal-equations matrix M or the reduced
-            matrix K. The reduced system in (Δy, Δτ) splits into a block of size p + 2
-            and a diagonal-plus-rank-one block of size m, inverted by Sherman-Morrison
-            (see ``_make_socp_structured_embedding_class``). The (p + 2) × (p + 2) Schur
-            complement is solved densely, and Δx, Δs, and Δκ follow by back-substitution
-            as in the generic solve.
+            step, but never forms the dense normal-equations matrix M. M splits into
+            a block of size p + 1 and a diagonal-plus-rank-one block of size m,
+            inverted by Sherman-Morrison (see ``_make_socp_structured_embedding_class``),
+            and ``_iterate_factors`` factors the (p + 1) × (p + 1) Schur complement
+            once per iterate. The τ border is eliminated by hand as in
+            ``_HsdEmbedding.kkt_solve``: with r = rhs_d + rhs_xs,
+               z_1 = M^{-1} (rhs_p - A W^2 r),   x_1 = W^2 (A^T z_1 + r),
+               Δτ = (rhs_g + rhs_tk / τ + c^T x_1 - b^T z_1) / pivot,
+               Δy = z_1 + Δτ z_2,   Δx = x_1 + Δτ x_2,
+            and Δs and Δκ follow by back-substitution.
 
             Parameters
             ----------
@@ -622,8 +615,68 @@ def _make_socp_structured_embedding_class(
                 When the cone block of x or s is not strictly inside the second-order
                 cone. Propagated from ``SecondOrderCone.factored_w_squared``.
              numpy.linalg.LinAlgError
-                When the Schur complement is singular. ``HsdSolver`` catches both
-                exceptions and ends its iteration loop.
+                When the Schur complement is singular or the bordered pivot
+                vanishes. ``HsdSolver`` catches both exceptions and ends its
+                iteration loop.
+
+            """
+            tau = self._tau
+            kappa = self._kappa
+            assert tau is not None and kappa is not None
+            b = self._b
+            c = self._c
+            cache = self._kkt_cache
+            if cache is None or cache[0] != self._version:
+                cache = (self._version, self._iterate_factors())
+                self._kkt_cache = cache
+            w_sq_nonneg, scale_soc, y_soc, solve_m, z2, x2, pivot = cache[1]
+
+            def w_sq(v: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+                return _apply_W_squared_full(v, w_sq_nonneg, scale_soc, y_soc)
+
+            # Eliminate the τ border by hand, as ``_HsdEmbedding.kkt_solve`` does:
+            # with r = rhs_d + rhs_xs, z_1 = M^{-1} (rhs_p - A W^2 r) and
+            # x_1 = W^2 (A^T z_1 + r), Δτ comes from vectors, not from
+            # rhs_tau - v^T z_1, whose terms grow like W^2 and cancel.
+            p_term = rhs_d + rhs_xs
+            z1 = solve_m(rhs_p - _A_matvec(w_sq(p_term)))
+            x1 = w_sq(_AT_matvec(z1) + p_term)
+            delta_tau = (rhs_g + rhs_tk / tau + float(c @ x1) - float(b @ z1)) / pivot
+            delta_y = z1 + delta_tau * z2
+            delta_x = x1 + delta_tau * x2
+            delta_s = -_AT_matvec(delta_y) + c * delta_tau - rhs_d
+            delta_kappa = (rhs_tk - kappa * delta_tau) / tau
+            return delta_x, delta_y, delta_tau, delta_s, delta_kappa
+
+        def _iterate_factors(self) -> tuple[Any, ...]:
+            """Factor M and eliminate the τ border at the current iterate.
+
+            Builds the Schur complement of M = A_full W^2 A_full^T on its first
+            p + 1 rows (the F rows and the cone-scalar row),
+               S = M_AA - M_AB K_BB^{-1} M_AB^T,
+            with K_BB = D + α u u^T inverted by Sherman-Morrison, and LU-factors it.
+            If that LU is exactly singular it refactors S + δ I with δ at the
+            rounding level of M, as ``_HsdEmbedding._factor_reduced`` does. It then
+            forms z_2 = M^{-1} (A W^2 c + b), x_2 = W^2 (A^T z_2 - c) and the pivot
+               κ / τ + x_2^T (A^T z_2 - c) + (b - A x_2)^T z_2,
+            which equals ω + v^T z_2 but does not cancel near the boundary.
+
+            Returns
+            -------
+             factors : tuple
+                (w_sq, scale, y, solve_m, z2, x2, pivot): the NT factors of the
+                Nonneg and second-order cone blocks, a function applying M^{-1} to a
+                vector of length p + 1 + m, and the border quantities.
+
+            Raises
+            ------
+             ConeBoundaryError
+                When the cone block of x or s is not strictly inside the
+                second-order cone. Propagated from
+                ``SecondOrderCone.factored_w_squared``.
+             numpy.linalg.LinAlgError
+                When S is not finite or singular, or the pivot is not finite or
+                zero.
 
             """
             x = self._x
@@ -636,8 +689,10 @@ def _make_socp_structured_embedding_class(
                 and tau is not None
                 and kappa is not None
             )
+            b = self._b
+            c = self._c
 
-            # Per-iter NT / structural factors (all O(n + m)).
+            # NT factors: diagonal on Nonneg(n), scale (2 y y^T - J) on the SOC.
             w_sq_nonneg = x[:n] / s[:n]
             soc_cone = self._cones[1]
             assert isinstance(soc_cone, SecondOrderCone)
@@ -648,146 +703,148 @@ def _make_socp_structured_embedding_class(
             D_diag = d_diag * d_diag * w_sq_nonneg[:m] + scale_soc  # (m,)
             D_inv_diag = 1.0 / D_diag
             D_inv_u = D_inv_diag * u_factor
-            denom = 1.0 + alpha * float(u_factor @ D_inv_u)
+            gamma = alpha / (1.0 + alpha * float(u_factor @ D_inv_u))
 
-            def K_BB_inv_vec(v: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-                """Apply K_BB^{-1} to a vector by the Sherman-Morrison formula.
+            def K_BB_inv(v: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+                """Apply K_BB^{-1} by the Sherman-Morrison formula.
 
                 With K_BB = D + α u u^T,
-                   K_BB^{-1} v = D^{-1} v - γ D^{-1} u,
-                   γ = α (u^T D^{-1} v) / (1 + α u^T D^{-1} u),
-                in O(m) time.
+                   K_BB^{-1} v = D^{-1} v - γ D^{-1} u (u^T D^{-1} v),
+                   γ = α / (1 + α u^T D^{-1} u),
+                in O(m) time per column.
 
                 Parameters
                 ----------
                  v : npt.NDArray[np.float64]
-                    Vector of length m.
+                    Vector of length m, or matrix with m rows.
 
                 Returns
                 -------
                  K_BB_inv_v : npt.NDArray[np.float64]
-                    The product K_BB^{-1} v, of length m.
+                    K_BB^{-1} v, of the shape of v.
 
                 """
-                coef = (alpha / denom) * float(D_inv_u @ v)
-                return D_inv_diag * v - coef * D_inv_u
+                if v.ndim == 1:
+                    return D_inv_diag * v - gamma * float(D_inv_u @ v) * D_inv_u
+                return D_inv_diag[:, None] * v - gamma * np.outer(D_inv_u, D_inv_u @ v)
 
-            # Compute Wp = W^2 (rhs_d + rhs_xs).
-            p_term = rhs_d + rhs_xs
-            Wp = _apply_W_squared_full(p_term, w_sq_nonneg, scale_soc, y_soc)
-
-            # rhs_y = rhs_p - A @ Wp (structured).
-            A_Wp = _A_matvec(Wp)
-            rhs_y = rhs_p - A_Wp
-            # rhs_tau = rhs_g + c @ Wp + rhs_tk / tau.
-            #   c = f_full = [f, 0, 0]  =>  c @ Wp = f @ Wp[:n].
-            rhs_tau = rhs_g + float(f_local @ Wp[:n]) + rhs_tk / tau
-
-            # ---- Build K_AA (n_outer x n_outer) directly from state. ----
-            # AW2c[top]   = F @ (w_sq[:n] * f),  shape (p_orig,)
-            # AW2c[mid]   = -c_soc @ (w_sq[:n] * f) + 0 (SOC contributes 0 since
-            #               c_block_soc = zeros)
-            # AW2c[bot]   = -d_diag * (w_sq[:n] * f)[:m] + 0  shape (m,)
-            # cW2c        = f @ (w_sq[:n] * f) + 0
-            wsq_f = w_sq_nonneg * f_local  # (n,)
-            AW2c_top = F_local @ wsq_f if p_orig > 0 else np.zeros(0)  # (p_orig,)
-            AW2c_mid = -float(c_soc_local @ wsq_f)
-            AW2c_bot = -d_diag * wsq_f[:m]  # (m,)
-            cW2c = float(f_local @ wsq_f)
-
-            # u = AW2c + b, v = b - AW2c.
-            #   b = b_full = [g_eq, d_soc, b_soc]
-            u_top = AW2c_top + g_eq_local if p_orig > 0 else np.zeros(0)
-            u_mid = AW2c_mid + d_soc_local
-            u_bot = AW2c_bot + b_soc_local  # (m,)
-            v_top = (g_eq_local - AW2c_top) if p_orig > 0 else np.zeros(0)
-            v_mid = d_soc_local - AW2c_mid
-            v_bot = b_soc_local - AW2c_bot  # (m,)
-            sigma = cW2c + kappa / tau
-
-            K_AA = np.zeros((n_outer, n_outer), dtype=np.float64)
+            # M_AA ((p + 1) x (p + 1)) and M_AB ((p + 1) x m), from the block rows
+            # [F 0 0], [-c_soc^T 1 0] and [-diag(d) 0 I] of A_full.
+            n_a = p_orig + 1
+            M_AA = np.zeros((n_a, n_a), dtype=np.float64)
             if p_orig > 0:
                 F_w = F_local * w_sq_nonneg  # (p_orig, n)
-                K_AA[:p_orig, :p_orig] = F_w @ F_local.T
+                M_AA[:p_orig, :p_orig] = F_w @ F_local.T
                 top_mid = -F_w @ c_soc_local  # (p_orig,)
-                K_AA[:p_orig, p_orig] = top_mid
-                K_AA[p_orig, :p_orig] = top_mid
-                K_AA[:p_orig, p_orig + 1] = -u_top
-                K_AA[p_orig + 1, :p_orig] = v_top
+                M_AA[:p_orig, p_orig] = top_mid
+                M_AA[p_orig, :p_orig] = top_mid
             # mid-mid: Nonneg sum c_soc^2 * w_sq + SOC scale*(2 y0^2 - 1).
-            K_AA[p_orig, p_orig] = float(
+            M_AA[p_orig, p_orig] = float(
                 np.dot(c_soc_local * c_soc_local, w_sq_nonneg)
             ) + scale_soc * (2.0 * y_soc[0] * y_soc[0] - 1.0)
-            K_AA[p_orig, p_orig + 1] = -u_mid
-            K_AA[p_orig + 1, p_orig] = v_mid
-            K_AA[p_orig + 1, p_orig + 1] = sigma
-
-            # ---- Build K_AB (n_outer x m) and K_BA (m x n_outer). ----
-            # M[top, bot]_{i,k} = -F[i, k] * (d_diag * w_sq)[k]   (Nonneg only)
-            # M[mid, bot]_k    = c_soc[k] * (d_diag * w_sq)[k] + 2*scale*y0*y_factor[k]
-            # K[bot, tau]      = -u[bot]
-            # K[tau, bot]      = v[bot]
             d_w = d_diag * w_sq_nonneg[:m]  # (m,)
-            soc_mid_bot = 2.0 * scale_soc * y_soc[0] * u_factor  # (m,)
-            mid_bot = c_soc_local[:m] * d_w + soc_mid_bot  # (m,)
-
-            K_AB = np.empty((n_outer, m), dtype=np.float64)
+            M_AB = np.empty((n_a, m), dtype=np.float64)
             if p_orig > 0:
-                K_AB[:p_orig, :] = -F_local[:, :m] * d_w[None, :]
-            K_AB[p_orig, :] = mid_bot
-            # K[tau, bot] = v[bot] (mirrors K_AA[p_orig + 1, :p_orig] = v_top).
-            K_AB[p_orig + 1, :] = v_bot
+                M_AB[:p_orig, :] = -F_local[:, :m] * d_w[None, :]
+            M_AB[p_orig, :] = c_soc_local[:m] * d_w + alpha * y_soc[0] * u_factor
+            schur = M_AA - M_AB @ K_BB_inv(M_AB.T)
+            if not np.all(np.isfinite(schur)):
+                raise np.linalg.LinAlgError("SOCP normal equations are not finite.")
+            with warnings.catch_warnings():
+                # Exact singularity is handled below; SciPy's warning would only
+                # duplicate it.
+                warnings.simplefilter("ignore", scipy.linalg.LinAlgWarning)
+                lu = scipy.linalg.lu_factor(schur, check_finite=False)
+                if np.any(np.diag(lu[0]) == 0.0):
+                    # As in ``_HsdEmbedding._factor_reduced``: a shift at the
+                    # rounding level of M recovers a usable step when its LU hits
+                    # an exact zero.
+                    m_scale = max(
+                        float(np.max(np.abs(np.diag(M_AA)))),
+                        float(np.max(D_diag + alpha * u_factor * u_factor)),
+                    )
+                    delta = n_full * np.finfo(np.float64).eps * m_scale
+                    lu = scipy.linalg.lu_factor(
+                        schur + delta * np.eye(n_a), check_finite=False
+                    )
+            if np.any(np.diag(lu[0]) == 0.0):
+                raise np.linalg.LinAlgError("SOCP normal equations are singular.")
 
-            # K_BA cross blocks: M is symmetric on the (top, mid) axes so
-            # K_BA[:, top] = M[bot, top] = M[top, bot].T.
-            # K[bot, tau] = -u[bot] (mirrors K_AA[:p_orig, p_orig + 1] = -u_top).
-            K_BA = np.empty((m, n_outer), dtype=np.float64)
-            if p_orig > 0:
-                K_BA[:, :p_orig] = (-F_local[:, :m] * d_w[None, :]).T
-            K_BA[:, p_orig] = mid_bot
-            K_BA[:, p_orig + 1] = -u_bot
+            def approx_solve(r: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+                """Apply the factored approximation of M^{-1} to a vector.
 
-            # ---- Schur reduction. ----
-            # rhs_A = [rhs_y[top..mid]; rhs_tau];  rhs_B = rhs_y[bot].
-            rhs_A = np.empty(n_outer, dtype=np.float64)
-            if p_orig > 0:
-                rhs_A[:p_orig] = rhs_y[:p_orig]
-            rhs_A[p_orig] = rhs_y[p_orig]
-            rhs_A[p_orig + 1] = rhs_tau
-            rhs_B = rhs_y[p_orig + 1 :]  # (m,)
+                Parameters
+                ----------
+                 r : npt.NDArray[np.float64]
+                    Vector of length p + 1 + m.
 
-            # K_BB^{-1} K_BA: apply column-by-column (n_outer cols, each O(m)).
-            K_BB_inv_K_BA = np.empty((m, n_outer), dtype=np.float64)
-            for j in range(n_outer):
-                K_BB_inv_K_BA[:, j] = K_BB_inv_vec(K_BA[:, j])
-            schur = K_AA - K_AB @ K_BB_inv_K_BA  # (n_outer, n_outer)
-            rhs_A_eff = rhs_A - K_AB @ K_BB_inv_vec(rhs_B)  # (n_outer,)
+                Returns
+                -------
+                 z : npt.NDArray[np.float64]
+                    The Schur-complement solution, of length p + 1 + m.
 
-            sol_A = np.linalg.solve(schur, rhs_A_eff)  # (n_outer,)
-            sol_B = K_BB_inv_vec(rhs_B - K_BA @ sol_A)  # (m,)
+                """
+                r_B = r[n_a:]
+                z_A = np.asarray(
+                    scipy.linalg.lu_solve(
+                        lu, r[:n_a] - M_AB @ K_BB_inv(r_B), check_finite=False
+                    ),
+                    dtype=np.float64,
+                )
+                z_B = K_BB_inv(r_B - M_AB.T @ z_A)
+                return np.concatenate([z_A, z_B])
 
-            # delta_y = [sol_A[top..mid]; sol_B];  delta_tau = sol_A[tau slot].
-            delta_y = np.empty(p_full, dtype=np.float64)
-            if p_orig > 0:
-                delta_y[:p_orig] = sol_A[:p_orig]
-            delta_y[p_orig] = sol_A[p_orig]
-            delta_y[p_orig + 1 :] = sol_B
-            delta_tau = float(sol_A[p_orig + 1])
+            def w_sq(v: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+                return _apply_W_squared_full(v, w_sq_nonneg, scale_soc, y_soc)
 
-            # Back-substitute: delta_x = W^2 (A^T delta_y - c delta_tau + p_term).
-            AT_dy = _AT_matvec(delta_y)
-            v = AT_dy.copy()
-            v[:n] -= f_local * delta_tau
-            v += p_term
-            delta_x = _apply_W_squared_full(v, w_sq_nonneg, scale_soc, y_soc)
+            def solve_m(r: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+                """Apply M^{-1} to a vector, refined against M = A W^2 A^T.
 
-            # delta_s = -A^T delta_y + c delta_tau - rhs_d.
-            delta_s = -AT_dy
-            delta_s[:n] += f_local * delta_tau
-            delta_s -= rhs_d
+                The Schur complement S cancels as W^2 grows near the boundary, and
+                the solve loses accuracy (on a random SOCP its relative residual
+                went from 1e-16 to 4e-9). That error enters the pivot through
+                (b - A x_2)^T z_2 scaled by ‖u‖, which grows like W^2, and turned
+                it negative. Refinement forms the residual with the structured
+                product A W^2 A^T, in O(p n + n + m), and corrects it up to
+                ``REFINEMENT_STEPS`` times, keeping the best solution seen.
 
-            delta_kappa = (rhs_tk - kappa * delta_tau) / tau
-            return delta_x, delta_y, delta_tau, delta_s, delta_kappa
+                Parameters
+                ----------
+                 r : npt.NDArray[np.float64]
+                    Vector of length p + 1 + m.
+
+                Returns
+                -------
+                 z : npt.NDArray[np.float64]
+                    M^{-1} r, of length p + 1 + m.
+
+                """
+                r_norm = float(np.linalg.norm(r))
+                z = approx_solve(r)
+                if r_norm == 0.0:
+                    return z
+                res = r - _A_matvec(w_sq(_AT_matvec(z)))
+                best = float(np.linalg.norm(res))
+                for _ in range(REFINEMENT_STEPS):
+                    if best <= REFINEMENT_RTOL * r_norm:
+                        break
+                    candidate = z + approx_solve(res)
+                    candidate_res = r - _A_matvec(w_sq(_AT_matvec(candidate)))
+                    candidate_norm = float(np.linalg.norm(candidate_res))
+                    if not candidate_norm < best:
+                        break
+                    z, res, best = candidate, candidate_res, candidate_norm
+                return z
+
+            z2 = solve_m(_A_matvec(w_sq(c)) + b)
+            ATz2_c = _AT_matvec(z2) - c
+            x2 = w_sq(ATz2_c)
+            pivot = kappa / tau + float(x2 @ ATz2_c) + float((b - _A_matvec(x2)) @ z2)
+            if not np.isfinite(pivot) or pivot == 0.0:
+                raise np.linalg.LinAlgError(
+                    f"SOCP bordered system is singular (pivot {pivot!r})."
+                )
+            return w_sq_nonneg, scale_soc, y_soc, solve_m, z2, x2, pivot
 
     return _SocpLinearHsdEmbedding
 
@@ -934,11 +991,7 @@ def _solve_socp_via_hsd(
             p_orig=p,
             F=F,
             c_soc=c_soc,
-            d_soc=d_soc,
             A_soc_diag=A_soc_diag_for_path,
-            b_soc=b_soc,
-            g_eq=g_eq,
-            f=f,
         )
     else:
         embedding_class = None
