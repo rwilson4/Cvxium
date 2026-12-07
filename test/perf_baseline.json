@@ -1259,6 +1259,18 @@
   "test.solvers.test_sparse_hsd.LowDegreeEliminationTest.test_diagnosis_with_epigraph_slacks": [
     9
   ],
+  "test.solvers.test_sparse_hsd.QuadraticStepTest.test_no_k_factorization_and_matches_dense_0": [
+    9,
+    9
+  ],
+  "test.solvers.test_sparse_hsd.QuadraticStepTest.test_no_k_factorization_and_matches_dense_1": [
+    9,
+    9
+  ],
+  "test.solvers.test_sparse_hsd.QuadraticStepTest.test_no_k_factorization_and_matches_dense_2": [
+    9,
+    9
+  ],
   "test.solvers.test_sparse_hsd.SparseMatchesDenseTest.test_empty_interior_partition_0": [
     7,
     7

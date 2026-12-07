@@ -8,6 +8,7 @@ import numpy.typing as npt
 import scipy.sparse
 from parameterized import parameterized
 
+from cvxium.linalg.systems import DenseSystem
 from cvxium.problems import presolve as presolve_module
 from cvxium.problems.cone import Nonneg, SecondOrderCone
 from cvxium.problems.linear_constraints import (
@@ -15,17 +16,19 @@ from cvxium.problems.linear_constraints import (
     EqualityConstraintLayer,
     LinearInequalityConstraintLayer,
 )
-from cvxium.problems.objective import LinearObjective
+from cvxium.problems.objective import LinearObjective, QuadraticObjective
 from cvxium.problems.presolve import find_implicit_equalities
 from cvxium.problems.problem import Problem
 from cvxium.problems.result import SolveResult, SolveStatus
 from cvxium.solvers import sparse_hsd
 from cvxium.solvers.hsd_solver import HsdSolver, _HsdEmbedding
+from cvxium.solvers.primal_dual_solver import PrimalDualSolver
 from cvxium.solvers.sparse_hsd import (
     _ColumnStructure,
     _factor_spd_partitioned,
     _low_degree_split,
     _NormalEquations,
+    _RestQuadratic,
     _SparseNonnegHsdEmbedding,
 )
 
@@ -104,6 +107,118 @@ class ColumnStructureTest(unittest.TestCase):
         rhs = rng.standard_normal(5)
         M = (A @ scipy.sparse.diags(d) @ A.T).toarray()
         np.testing.assert_allclose(M @ normal.approx_solve(rhs), rhs, atol=1e-10)
+
+
+def _quadratic_on(
+    columns: list[int], n: int, rng: np.random.Generator
+) -> scipy.sparse.csr_matrix:
+    """A random positive semidefinite P of order n supported on ``columns``."""
+    F = rng.standard_normal((len(columns), len(columns)))
+    P = np.zeros((n, n))
+    P[np.ix_(columns, columns)] = F @ F.T
+    return scipy.sparse.csr_matrix(P)
+
+
+class AugmentedSolveTest(unittest.TestCase):
+    """augmented_solve solves K x - A^T z = f, A x = e without factoring K (#103)."""
+
+    @parameterized.expand(
+        [("split", False), ("split_tight", True), ("row_space", None)]
+    )
+    def test_matches_a_dense_kkt_solve(self, _: str, tight: bool | None) -> None:
+        rng = np.random.default_rng(7)
+        if tight is None:
+            A = scipy.sparse.csr_matrix(rng.standard_normal((5, 12)))
+        else:
+            G = rng.standard_normal((12, 4))
+            # Append a column parallel to column 0 (merged with it unless pinned),
+            # its negative, and an empty column; P couples them with column 1.
+            extra = np.column_stack([2.0 * G[:, 0], -G[:, 0], np.zeros(12)])
+            A = scipy.sparse.hstack(
+                [_diagnosis_form(G), scipy.sparse.csr_matrix(extra)], format="csr"
+            )
+        p, n = A.shape
+        support = [1, n - 3, n - 1] if tight is not None else [0, 3, 7]
+        P = _quadratic_on(support, n, rng)
+        pinned = np.zeros(n, dtype=bool)
+        pinned[support] = True
+        structure = _ColumnStructure.from_matrix(A, pinned)
+        quadratic = _RestQuadratic.from_structure(
+            P, np.asarray(support, dtype=np.intp), structure
+        )
+        d = rng.uniform(0.5, 2.0, n)
+        if tight:
+            d[2 * 4 : 2 * 4 + 3] = 1e-12  # three rows' slack weights vanish
+        normal = _NormalEquations(structure, A, d, quadratic)
+        self.assertEqual(normal.space, "row" if tight is None else "split")
+        if tight is not None:
+            self.assertEqual(normal.num_tight, 3 if tight else 0)
+        K = np.diag(1.0 / d) + P.toarray()
+        A_dense = A.toarray()
+        kkt = np.block([[K, -A_dense.T], [A_dense, np.zeros((p, p))]])
+        f = rng.standard_normal(n)
+        e = rng.standard_normal(p)
+        x, z = normal.augmented_solve(f, e)
+        expected = np.linalg.solve(kkt, np.concatenate([f, e]))
+        np.testing.assert_allclose(x, expected[:n], rtol=1e-7, atol=1e-9)
+        np.testing.assert_allclose(z, expected[n:], rtol=1e-7, atol=1e-9)
+        with self.assertRaises(NotImplementedError):
+            normal.apply(z)
+
+
+def _sparse_qp(seed: int, bounds: bool = False) -> Problem:
+    """min 1/2 x'Px + c'x s.t. [G, -G, I] x = b, x >= 0: sparse G, dense P.
+
+    The nonnegativity is the HSD cone, or with ``bounds`` an explicit layer.
+    """
+    rng = np.random.default_rng(seed)
+    m, k = 15, 8
+    G = rng.standard_normal((m, k))
+    G[rng.uniform(size=(m, k)) < 0.5] = 0.0
+    A = _diagnosis_form(G)
+    n = A.shape[1]
+    b = A @ rng.uniform(0.5, 1.5, n)
+    F = rng.standard_normal((k, k))
+    P = np.zeros((n, n))
+    P[:k, :k] = F @ F.T
+    return Problem.minimize(
+        QuadraticObjective(
+            c=rng.standard_normal(n) + 1.0, hessian_contribution=DenseSystem(P)
+        )
+    ).subject_to(
+        eq=EqualityConstraintLayer(A, b),
+        ineq=(
+            [BoundsConstraintLayer(lb=np.zeros(n), ub=np.full(n, np.inf))]
+            if bounds
+            else []
+        ),
+    )
+
+
+class QuadraticStepTest(unittest.TestCase):
+    """A QP with equality rows never factors K = W^{-2} + P on its own (#103)."""
+
+    @parameterized.expand([(0,), (1,), (2,)])
+    def test_no_k_factorization_and_matches_dense(self, seed: int) -> None:
+        problem = _sparse_qp(seed)
+        with patch.object(
+            sparse_hsd._QuadraticWeight,
+            "__init__",
+            autospec=True,
+            side_effect=sparse_hsd._QuadraticWeight.__init__,
+        ) as init:
+            sparse = _solve(problem, _SparseNonnegHsdEmbedding)
+        init.assert_not_called()
+        # The dense embedding takes no quadratic objective: compare with the
+        # primal-dual solver on the same program.
+        reference = _sparse_qp(seed, bounds=True).solve(solver=PrimalDualSolver())
+        self.assertEqual(sparse.status, SolveStatus.OPTIMAL)
+        self.assertEqual(reference.status, SolveStatus.OPTIMAL)
+        self.assertAlmostEqual(
+            sparse.objective_value,
+            reference.objective_value,
+            delta=1e-6 * (1.0 + abs(reference.objective_value)),
+        )
 
 
 class SparseMatchesDenseTest(unittest.TestCase):

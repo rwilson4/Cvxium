@@ -694,11 +694,13 @@ class _NormalEquations:
         The equality matrix, of shape (p, n).
      d : npt.NDArray[np.float64]
         The diagonal of W^2, of length n, all positive.
-     quadratic : _QuadraticWeight | None
+     quadratic : _RestQuadratic | None
         With a quadratic objective, the column weight is K^{-1}, K = W^{-2} + P,
         rather than W^2, so M = A K^{-1} A^T. P lives on rest columns only (see
         ``_ColumnStructure.from_matrix``), so in the formulas below the rest
-        columns' weight diag(1 / w) becomes diag(1 / w) + P_R.
+        columns' weight diag(1 / w) becomes diag(1 / w) + P_R. K itself is never
+        factored: ``augmented_solve`` carries the step in the column space through
+        the same factorizations (issue #103).
 
     Raises
     ------
@@ -712,11 +714,20 @@ class _NormalEquations:
         structure: _ColumnStructure,
         A: scipy.sparse.csr_matrix,
         d: npt.NDArray[np.float64],
-        quadratic: _QuadraticWeight | None = None,
+        quadratic: _RestQuadratic | None = None,
     ) -> None:
         self._A = A
         self._d = d
         self._quadratic = quadratic
+        # Solves the reduced augmented system  Δ z + R t = h,  K_R t - R^T z = g
+        # for (z, t); set only with a quadratic objective (see ``augmented_solve``).
+        self._reduced: (
+            Callable[
+                [npt.NDArray[np.float64], npt.NDArray[np.float64]],
+                tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+            ]
+            | None
+        ) = None
         p = int(A.shape[0])
         valid = structure.group >= 0
         # ``np.bincount`` returns int64 for empty input, so cast both sums.
@@ -740,7 +751,7 @@ class _NormalEquations:
         L = np.flatnonzero(loose)
         T = np.flatnonzero(~loose)
         self.num_tight = int(T.size)
-        P_R = None if quadratic is None else quadratic.restricted(structure)
+        P_R = None if quadratic is None else quadratic.P_R
         if L.size == 0 or T.size > min(p // 2, DENSE_FACTOR_MAX):
             # Row space: few rows can be eliminated through their slacks.
             if P_R is not None:
@@ -748,9 +759,19 @@ class _NormalEquations:
                 solve_K = _factor_spd(scipy.sparse.csc_matrix(K_R))
                 RK = np.asarray(R @ solve_K(np.asarray(R.T.toarray())))
                 M_dense = np.diag(delta) + RK
-                self._approx = _factor_spd(
+                solve_M = _factor_spd(
                     scipy.sparse.csc_matrix(0.5 * (M_dense + M_dense.T))
                 )
+                self._approx = solve_M
+
+                def row_reduced(
+                    h: npt.NDArray[np.float64], g: npt.NDArray[np.float64]
+                ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+                    # t = K_R^{-1} (R^T z + g), so M z = h - R K_R^{-1} g.
+                    z = solve_M(h - np.asarray(R @ solve_K(g)))
+                    return z, solve_K(np.asarray(R.T @ z) + g)
+
+                self._reduced = row_reduced
                 self.space = "row"
                 return
             if R.nnz > DENSE_FACTOR_DENSITY * R.shape[0] * R.shape[1]:
@@ -786,6 +807,13 @@ class _NormalEquations:
                 return z
 
             self._approx = diagonal
+
+            def diagonal_reduced(
+                h: npt.NDArray[np.float64], g: npt.NDArray[np.float64]
+            ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+                return diagonal(h), np.zeros(0)
+
+            self._reduced = diagonal_reduced
             return
         core_addition: npt.NDArray[np.float64] | None = None
         if structure.R_core_dense_cols is not None and structure.low.size:
@@ -832,13 +860,19 @@ class _NormalEquations:
             C[np.diag_indices_from(C)] += delta_T
             solve_C = _factor_spd(C)
 
-        def split(rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        def split_reduced(
+            rhs: npt.NDArray[np.float64], g: npt.NDArray[np.float64] | None
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
             # With t = W R^T z, M z = rhs reads Δ z + R t = rhs, R^T z = W^{-1} t.
             # Eliminating the loose rows, z_L = Δ_L^{-1} (rhs_L - R_L t), leaves
             #   Δ_T z_T + R_T t = rhs_T,   S_L t = R_T^T z_T + R_L^T Δ_L^{-1} rhs_L,
             # and eliminating t, C z_T = rhs_T - R_T S_L^{-1} R_L^T Δ_L^{-1} rhs_L.
-            g = np.asarray(R_L.T @ _scale_rows(delta_L_inv, rhs[L]))
-            h0 = solve_S(g)
+            # A column right-hand side g (W^{-1} t - R^T z = g) adds g to the
+            # second equation's right side.
+            g_L = np.asarray(R_L.T @ _scale_rows(delta_L_inv, rhs[L]))
+            if g is not None:
+                g_L = g_L + g
+            h0 = solve_S(g_L)
             z = np.empty_like(rhs)
             if has_tight:
                 z_T = solve_C(rhs[T] - np.asarray(R_T @ h0))
@@ -847,9 +881,14 @@ class _NormalEquations:
             else:
                 t = h0
             z[L] = _scale_rows(delta_L_inv, rhs[L] - np.asarray(R_L @ t))
-            return z
+            return z, t
+
+        def split(rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+            return split_reduced(rhs, None)[0]
 
         self._approx = split
+        if quadratic is not None:
+            self._reduced = split_reduced
 
     def approx_solve(self, rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         """Apply the factored inverse, without refinement.
@@ -886,10 +925,63 @@ class _NormalEquations:
             The product.
 
         """
-        ATz = np.asarray(self._A.T @ z)
         if self._quadratic is not None:
-            return np.asarray(self._A @ self._quadratic.solve(ATz))
+            raise NotImplementedError(
+                "M = A K^{-1} A^T is not formed with a quadratic objective; "
+                "use augmented_solve."
+            )
+        ATz = np.asarray(self._A.T @ z)
         return np.asarray(self._A @ _scale_rows(self._d, ATz))
+
+    def augmented_solve(
+        self,
+        f: npt.NDArray[np.float64],
+        e: npt.NDArray[np.float64],
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Solve K x - A^T z = f, A x = e approximately, without refinement.
+
+        Only with a quadratic objective, K = W^{-2} + P. Off P's support S, K is
+        diagonal, so x_j = d_j (a_j^T z + f_j) there; substituting into A x = e
+        leaves, in rest-column coordinates, with t = x_S on S's columns and
+        t = W R^T z on the other rest columns (whose f-part moves into h),
+           Δ z + R t = h,   K_R t - R^T z = g,
+        where h = e - A diag(d) f off S and g is f_S placed on S's rest columns:
+        the split normal-equations elimination with a column right-hand side, so
+        it runs through the factorizations of S_L and C that M already needs, and
+        K_SS is never factored (issue #103).
+        Off S, x is recomputed from z even on rest columns, where t would also
+        give it: z_j-based values carry a relative error in each component, so a
+        column near its bound (small d_j) gets a small, accurate Δx_j, whereas t
+        carries the split elimination's absolute error. Taking every rest column
+        from t left smaller residual norms but stalled at pres 1.7e-7 on two of
+        six perturbed copies of RadOptLIB rt-qp-0062.
+
+        Parameters
+        ----------
+         f : npt.NDArray[np.float64]
+            Column right-hand side, of length n.
+         e : npt.NDArray[np.float64]
+            Row right-hand side, of length p.
+
+        Returns
+        -------
+         x : npt.NDArray[np.float64]
+            Of length n.
+         z : npt.NDArray[np.float64]
+            Of length p.
+
+        """
+        quadratic = self._quadratic
+        assert quadratic is not None and self._reduced is not None
+        A, d = self._A, self._d
+        df = d * f
+        df[quadratic.support] = 0.0
+        g = np.zeros(quadratic.num_rest)
+        g[quadratic.support_rest] = f[quadratic.support]
+        z, t = self._reduced(e - np.asarray(A @ df).ravel(), g)
+        x = d * (np.asarray(A.T @ z).ravel() + f)
+        x[quadratic.support] = t[quadratic.support_rest]
+        return x, z
 
 
 class _QuadraticWeight:
@@ -946,22 +1038,64 @@ class _QuadraticWeight:
         z[self.support] = self._solve_S(v[self.support])
         return z
 
-    def restricted(self, structure: _ColumnStructure) -> scipy.sparse.csr_matrix:
-        """Return P on the rest columns, in their order.
+
+@dataclass(frozen=True, eq=False)
+class _RestQuadratic:
+    """A quadratic objective's matrix P on the rest columns, found once per program.
+
+    Fields
+    ------
+     P_R : scipy.sparse.csr_matrix
+        P restricted to the rest columns, in their order, of order r.
+     support : npt.NDArray[np.intp]
+        P's support S: the columns of A its nonzeros touch. Every one is a rest
+        column of its own (``_ColumnStructure.from_matrix`` pins them).
+     support_rest : npt.NDArray[np.intp]
+        For each column in ``support``, its index among the rest columns.
+     num_rest : int
+        Number r of rest columns.
+
+    """
+
+    P_R: scipy.sparse.csr_matrix
+    support: npt.NDArray[np.intp]
+    support_rest: npt.NDArray[np.intp]
+    num_rest: int
+
+    @staticmethod
+    def from_structure(
+        P: scipy.sparse.csr_matrix,
+        support: npt.NDArray[np.intp],
+        structure: _ColumnStructure,
+    ) -> _RestQuadratic:
+        """Restrict P to the rest columns and locate its support among them.
 
         Parameters
         ----------
+         P : scipy.sparse.csr_matrix
+            The quadratic objective's matrix, of order n.
+         support : npt.NDArray[np.intp]
+            P's support, sorted.
          structure : _ColumnStructure
             The analysis of A, built with P's support pinned.
 
         Returns
         -------
-         P_R : scipy.sparse.csr_matrix
-            P restricted to the rest columns, of order r.
+         quadratic : _RestQuadratic
+            The restriction.
 
         """
         cols = structure.rest_columns
-        return scipy.sparse.csr_matrix(self.P[cols][:, cols])
+        position = np.full(int(P.shape[0]), -1, dtype=np.intp)
+        position[cols] = np.arange(cols.size, dtype=np.intp)
+        support_rest = position[support]
+        assert np.all(support_rest >= 0), "P's support must be pinned rest columns."
+        return _RestQuadratic(
+            P_R=scipy.sparse.csr_matrix(P[cols][:, cols]),
+            support=support,
+            support_rest=support_rest,
+            num_rest=int(cols.size),
+        )
 
 
 def _scale_rows(
@@ -993,16 +1127,18 @@ class _IterateFactors:
     ------
      d : npt.NDArray[np.float64]
         The diagonal of W^2.
-     u : npt.NDArray[np.float64]
-        The border column A W^2 c + b.
-     v : npt.NDArray[np.float64]
-        The border row b - A W^2 c.
-     omega : float
-        The corner c^T W^2 c + κ / τ.
+     u : npt.NDArray[np.float64] | None
+        The border column A W^2 c + b; ``None`` for a QP with equality rows,
+        whose step (``_kkt_solve_quadratic``) does not form the bordered system.
+     v : npt.NDArray[np.float64] | None
+        The border row b - A W^2 c; ``None`` when ``u`` is.
+     omega : float | None
+        The corner c^T W^2 c + κ / τ; ``None`` when ``u`` is.
      normal : _NormalEquations | None
         The factored normal equations; ``None`` without equality rows.
      z2 : npt.NDArray[np.float64]
-        M^{-1} u, unrefined.
+        M^{-1} u, unrefined; for a QP with equality rows, the z-part of the
+        augmented solve K x_2 - A^T z_2 = -c, A x_2 = b, which is the same vector.
      pivot : float
         The bordered system's pivot ω + v^T z_2.
      x2 : npt.NDArray[np.float64]
@@ -1010,14 +1146,16 @@ class _IterateFactors:
      c_hat : npt.NDArray[np.float64]
         The gap row's gradient c + 2 P x / τ (c without a quadratic objective).
      quadratic : _QuadraticWeight | None
-        The factored column weight K, or ``None`` without a quadratic objective.
+        The factored column weight K for a QP without equality rows, or ``None``
+        (with equality rows K is never factored: see
+        ``_NormalEquations.augmented_solve``).
 
     """
 
     d: npt.NDArray[np.float64]
-    u: npt.NDArray[np.float64]
-    v: npt.NDArray[np.float64]
-    omega: float
+    u: npt.NDArray[np.float64] | None
+    v: npt.NDArray[np.float64] | None
+    omega: float | None
     normal: _NormalEquations | None
     z2: npt.NDArray[np.float64]
     pivot: float
@@ -1096,6 +1234,12 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         self._structure: _ColumnStructure = _ColumnStructure.from_matrix(
             self._A, pinned
         )
+        self._rest_quadratic: _RestQuadratic | None = None
+        if self._P is not None and self._num_eq > 0:
+            assert self._support is not None
+            self._rest_quadratic = _RestQuadratic.from_structure(
+                self._P, self._support, self._structure
+            )
 
     def _store_equality_matrix(self, A: Any) -> Any:
         """Keep the equality matrix sparse, in CSR.
@@ -1153,10 +1297,15 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
                 for cone, sl in zip(self._cones, self._cone_slices, strict=True)
             ]
         )
+        if self._P is not None and self._num_eq > 0:
+            factors = self._iterate_factors_quadratic(d)
+            self._kkt_cache = (self._version, factors)
+            return factors
         quadratic: _QuadraticWeight | None = None
         c_hat = c
         corner = 0.0
         if self._P is not None:
+            # No equality rows: K is factored directly, on P's support.
             assert self._support is not None
             quadratic = _QuadraticWeight(self._P, self._support, d)
             Px = np.asarray(self._P @ x).ravel()
@@ -1171,7 +1320,7 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         omega = float(c_hat @ Kc) + kappa / tau + corner
         normal: _NormalEquations | None = None
         if self._num_eq > 0:
-            normal = _NormalEquations(self._structure, A, d, quadratic)
+            normal = _NormalEquations(self._structure, A, d)
             z2 = normal.approx_solve(u)
         else:
             z2 = np.zeros(0)
@@ -1215,6 +1364,76 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         self._kkt_cache = (self._version, factors)
         return factors
 
+    def _iterate_factors_quadratic(self, d: npt.NDArray[np.float64]) -> _IterateFactors:
+        """Build the iterate factors of a QP with equality rows.
+
+        The normal equations are factored with P on the rest columns, and the
+        second solve is the augmented one, K x_2 - A^T z_2 = -c, A x_2 = b, which
+        is z_2 = M^{-1} (A K^{-1} c + b) and x_2 = K^{-1} (A^T z_2 - c) without
+        ever applying K^{-1} (``_NormalEquations.augmented_solve``).
+
+        Parameters
+        ----------
+         d : npt.NDArray[np.float64]
+            The diagonal of W^2.
+
+        Returns
+        -------
+         factors : _IterateFactors
+            The factors, not yet cached.
+
+        Raises
+        ------
+         np.linalg.LinAlgError
+            When M cannot be factored or the pivot vanishes.
+
+        """
+        x, tau, kappa = self._x, self._tau, self._kappa
+        P = self._P
+        assert x is not None and tau is not None and kappa is not None
+        assert P is not None and self._rest_quadratic is not None
+        A, b, c = self._A, self._b, self._c
+        Px = np.asarray(P @ x).ravel()
+        # Linearizing the gap row's x^T P x / τ adds 2 P x / τ to its gradient in
+        # x and -x^T P x / τ^2 in τ (the latter moved to the left side).
+        c_hat = c + (2.0 / tau) * Px
+        normal = _NormalEquations(self._structure, A, d, self._rest_quadratic)
+        x2, z2 = normal.augmented_solve(-c, b)
+        # The pivot κ / τ + x^T P x / τ^2 + b^T z_2 - c_hat^T x_2 in the stable
+        # form of ``_iterate_factors``: with the residuals r_b = b - A x_2 and
+        # r_c = -c - (K x_2 - A^T z_2) of the approximate solve, the identity is
+        #    κ / τ + x_2^T W^{-2} x_2 + (x_2 - ξ)^T P (x_2 - ξ)
+        #        + r_b^T z_2 + r_c^T x_2,
+        # ξ = x / τ; the residual terms keep the pivot consistent with (x_2, z_2).
+        Px2 = np.asarray(P @ x2).ravel()
+        x2_w = x2 / d
+        r_b = b - np.asarray(A @ x2).ravel()
+        r_c = -c - (x2_w + Px2 - np.asarray(A.T @ z2).ravel())
+        e = x2 - x / tau
+        pivot = (
+            kappa / tau
+            + float(x2 @ x2_w)
+            + float(e @ (P @ e))
+            + float(r_b @ z2)
+            + float(r_c @ x2)
+        )
+        if not np.isfinite(pivot) or pivot == 0.0:
+            raise np.linalg.LinAlgError(
+                f"HSD bordered system is singular (pivot {pivot!r})."
+            )
+        return _IterateFactors(
+            d=d,
+            u=None,
+            v=None,
+            omega=None,
+            normal=normal,
+            z2=z2,
+            pivot=pivot,
+            x2=x2,
+            c_hat=c_hat,
+            quadratic=None,
+        )
+
     def _solve_bordered(
         self,
         factors: _IterateFactors,
@@ -1256,6 +1475,7 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         """
         p = self._num_eq
         u, v, omega = factors.u, factors.v, factors.omega
+        assert u is not None and v is not None and omega is not None
         z2, pivot = factors.z2, factors.pivot
         if p == 0 or factors.normal is None:
             return np.zeros(0), rhs_tau / pivot
@@ -1408,26 +1628,30 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         npt.NDArray[np.float64],
         float,
     ]:
-        """Solve the Newton system of a QP, refined against equations (I) and (III).
+        """Solve the Newton system of a QP, refined against (I), (II) + (IV) and (III).
 
         The bordered elimination of ``_solve_bordered`` divides r_τ - v^T z_1, a
         difference of terms that grow like W^2, by a pivot that does not (see
         ``_iterate_factors``); near the boundary its rounding swamped Δτ and the
         primal equation (I) lost all accuracy (RadOptLIB rt-qp-0062, from iteration
-        20). Here, with z_1 = M^{-1} (rhs_p - A K^{-1} p) and
-        x_1 = K^{-1} (A^T z_1 + p), p = rhs_d + rhs_xs,
+        20). Here (x_1, z_1) solves K x_1 - A^T z_1 = p, A x_1 = rhs_p, with
+        p = rhs_d + rhs_xs, through ``_NormalEquations.augmented_solve`` (which
+        never factors K, issue #103), and
            Δτ = (rhs_g + rhs_tk / τ + c_hat^T x_1 - b^T z_1) / pivot,
            Δy = z_1 + Δτ z_2,   Δx = x_1 + Δτ x_2,
         which forms the vectors before taking inner products, and then Δs and Δκ by
-        back-substitution, which satisfies (II), (IV) and (V) exactly. Refinement
-        recomputes the residuals of the unreduced (I) and (III), which carry no ω,
-        and solves for a correction with them as the only right-hand sides, up to
+        back-substitution, which satisfies (II) and (V) exactly. The augmented
+        solve takes x on P's support from the split elimination rather than from
+        K^{-1}, so (II) + (IV), K Δx - A^T Δy + c Δτ = p, now holds only to that
+        elimination's accuracy as well. Refinement recomputes the residuals of the
+        unreduced (I), (II) + (IV) and (III), which carry no ω, and solves for a
+        correction with them as the right-hand sides, up to
         ``REFINEMENT_STEPS`` times, keeping the best step.
 
         Parameters
         ----------
          factors : _IterateFactors
-            The iterate's cached factors, with a quadratic weight.
+            The iterate's cached factors, with normal equations.
          rhs_p : npt.NDArray[np.float64]
             Right-hand side of (I).
          rhs_d : npt.NDArray[np.float64]
@@ -1453,8 +1677,10 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
         assert P is not None and factors.normal is not None
         A, b, c = self._A, self._b, self._c
         normal = factors.normal
+        d = factors.d
         c_hat, x2, z2, pivot = factors.c_hat, factors.x2, factors.z2, factors.pivot
         corner = float(x @ (P @ x)) / tau**2
+        p_rhs = rhs_d + rhs_xs
 
         def solve(
             rp: npt.NDArray[np.float64],
@@ -1462,31 +1688,39 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
             rg: float,
             rtk: float,
         ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], float]:
-            z1 = normal.approx_solve(rp - np.asarray(A @ factors.solve_k(p)).ravel())
-            x1 = factors.solve_k(np.asarray(A.T @ z1).ravel() + p)
+            x1, z1 = normal.augmented_solve(p, rp)
             dt = (rg + rtk / tau + float(c_hat @ x1) - float(b @ z1)) / pivot
             return x1 + dt * x2, z1 + dt * z2, dt
 
         def residual(
             dx: npt.NDArray[np.float64], dy: npt.NDArray[np.float64], dt: float
-        ) -> tuple[npt.NDArray[np.float64], float, float]:
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], float, float]:
             dk = (rhs_tk - kappa * dt) / tau
             e1 = rhs_p - (np.asarray(A @ dx).ravel() - b * dt)
+            e2 = p_rhs - (
+                dx / d
+                + np.asarray(P @ dx).ravel()
+                - np.asarray(A.T @ dy).ravel()
+                + c * dt
+            )
             e3 = rhs_g - (float(b @ dy) - float(c_hat @ dx) - dk + corner * dt)
-            return e1, e3, float(np.hypot(np.linalg.norm(e1), e3))
+            # (II) + (IV) is measured in the W^2 norm, the size of the error it
+            # leaves in the scaled complementarity W Δs + W^{-1} Δx.
+            e2_norm = float(np.sqrt(e2 @ (d * e2)))
+            return e1, e2, e3, float(np.linalg.norm([*e1, e3]) + e2_norm)
 
-        dx, dy, dt = solve(rhs_p, rhs_d + rhs_xs, rhs_g, rhs_tk)
-        rhs_norm = float(np.hypot(np.linalg.norm(rhs_p), rhs_g))
-        e1, e3, best = residual(dx, dy, dt)
+        dx, dy, dt = solve(rhs_p, p_rhs, rhs_g, rhs_tk)
+        rhs_norm = float(np.linalg.norm([*rhs_p, rhs_g]) + np.sqrt(p_rhs @ (d * p_rhs)))
+        e1, e2, e3, best = residual(dx, dy, dt)
         for _ in range(REFINEMENT_STEPS):
             if best <= REFINEMENT_RTOL * max(rhs_norm, 1e-300):
                 break
-            cx, cy, ct = solve(e1, np.zeros_like(dx), e3, 0.0)
+            cx, cy, ct = solve(e1, e2, e3, 0.0)
             cand = (dx + cx, dy + cy, dt + ct)
-            ce1, ce3, cnorm = residual(*cand)
+            ce1, ce2, ce3, cnorm = residual(*cand)
             if not cnorm < best:
                 break
-            (dx, dy, dt), e1, e3, best = cand, ce1, ce3, cnorm
+            (dx, dy, dt), e1, e2, e3, best = cand, ce1, ce2, ce3, cnorm
         ATdy = np.asarray(A.T @ dy).ravel()
         ds = -ATdy + c * dt - rhs_d + np.asarray(P @ dx).ravel()
         dk = (rhs_tk - kappa * dt) / tau
