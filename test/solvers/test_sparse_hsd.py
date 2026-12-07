@@ -221,6 +221,58 @@ class QuadraticStepTest(unittest.TestCase):
         )
 
 
+class BorderSolveRefinementTest(unittest.TestCase):
+    """The bordering solve (x_2, z_2) is refined, not used as solved (#102)."""
+
+    @parameterized.expand([(0,), (1,), (2,)])
+    def test_border_solve_is_refined(self, seed: int) -> None:
+        """Each augmented solve is off by 1e-6 relative, yet A x_2 = b to 1e-12.
+
+        Without refining (x_2, z_2), the step's primal residual keeps Δτ times
+        its error, b - A x_2, which the step's own refinement cannot remove: on
+        RadOptLIB rt-qp-0062 that error grew tenfold per iteration near the
+        optimum, and the primal residual stalled at 1e-7. Here the solve's error
+        is injected instead.
+        """
+        rng = np.random.default_rng(100 + seed)
+        original_solve = _NormalEquations.augmented_solve
+        original_factors = _SparseNonnegHsdEmbedding._iterate_factors_quadratic
+        relative_residuals: list[float] = []
+
+        def inexact(
+            self: _NormalEquations,
+            f: npt.NDArray[np.float64],
+            e: npt.NDArray[np.float64],
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+            x, z = original_solve(self, f, e)
+            x = x * (1.0 + 1e-6 * rng.standard_normal(x.shape))
+            z = z * (1.0 + 1e-6 * rng.standard_normal(z.shape))
+            return x, z
+
+        def recording(
+            self: _SparseNonnegHsdEmbedding, d: npt.NDArray[np.float64]
+        ) -> sparse_hsd._IterateFactors:
+            factors = original_factors(self, d)
+            r_b = self._b - self._A @ factors.x2
+            relative_residuals.append(
+                float(np.linalg.norm(r_b))
+                / float(np.linalg.norm(self._A @ np.abs(factors.x2)))
+            )
+            return factors
+
+        problem = _sparse_qp(seed)
+        with (
+            patch.object(_NormalEquations, "augmented_solve", inexact),
+            patch.object(
+                _SparseNonnegHsdEmbedding, "_iterate_factors_quadratic", recording
+            ),
+        ):
+            result = _solve(problem, _SparseNonnegHsdEmbedding)
+        self.assertEqual(result.status, SolveStatus.OPTIMAL)
+        self.assertTrue(relative_residuals)
+        self.assertLess(max(relative_residuals), 1e-12)
+
+
 class SparseMatchesDenseTest(unittest.TestCase):
     """The sparse embedding reaches the dense embedding's answers."""
 
