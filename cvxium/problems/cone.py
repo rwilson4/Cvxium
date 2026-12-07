@@ -494,19 +494,30 @@ class SecondOrderCone(Cone):
                 f"x and dx must have shape ({self._dim},); got "
                 f"{x.shape} and {dx.shape}."
             )
-        x_0 = float(x[0])
-        x_rest = x[1:]
-        dx_0 = float(dx[0])
-        dx_rest = dx[1:]
+        # α is invariant under scaling x and dx together, so divide both by x_0,
+        # which is ‖x‖_∞ for x in the cone: the coefficients below are then O(1)
+        # in x, and no square under- or overflows.
+        norm = float(x[0])
+        if not norm > 0.0:
+            norm = 1.0
+        x_0 = float(x[0]) / norm
+        x_rest = x[1:] / norm
+        dx_0 = float(dx[0]) / norm
+        dx_rest = dx[1:] / norm
+        x_rest_norm = float(np.linalg.norm(x_rest))
+        dx_rest_sq = float(np.dot(dx_rest, dx_rest))
 
-        A = dx_0 * dx_0 - float(np.dot(dx_rest, dx_rest))
+        A = dx_0 * dx_0 - dx_rest_sq
         B = x_0 * dx_0 - float(np.dot(x_rest, dx_rest))
-        C = x_0 * x_0 - float(np.dot(x_rest, x_rest))
+        # Factored, C keeps its relative accuracy as x nears the boundary.
+        C = (x_0 - x_rest_norm) * (x_0 + x_rest_norm)
 
         # Magnitude condition: largest alpha >= 0 with A alpha^2 + 2 B alpha + C >= 0.
-        # Pick a relative scale for the "A is effectively zero" test.
-        scale = abs(A) + abs(B) + abs(C) + 1.0
-        if abs(A) <= 1e-15 * scale:
+        # A is "effectively zero" only below its own rounding error. (An absolute
+        # threshold made the quadratic look linear whenever dx was small: on the
+        # apex-pin SOCP, s ≈ 1e-8 e_0 with ds ≈ -s gave A ≈ 1e-16, and the linear
+        # root -C / (2 B) returned exactly 1/2 for a true step of 1, issue #112.)
+        if abs(A) <= 4.0 * np.finfo(np.float64).eps * (dx_0 * dx_0 + dx_rest_sq):
             # Linear: f(alpha) = 2 B alpha + C.
             if B >= 0.0:
                 alpha_mag = np.inf
@@ -522,22 +533,24 @@ class SecondOrderCone(Cone):
                 # except in measure-zero boundary numerics.)
                 alpha_mag = np.inf if A > 0.0 else 0.0
             else:
-                sqrt_disc = float(np.sqrt(disc))
-                r_plus = (-B + sqrt_disc) / A
-                r_minus = (-B - sqrt_disc) / A
+                # Roots q / A and C / q, with q = -(B + sign(B) sqrt(disc)): neither
+                # subtracts nearly equal numbers.
+                q = -(B + float(np.copysign(np.sqrt(disc), B)))
+                r_1 = q / A
+                r_2 = C / q if q != 0.0 else 0.0
                 if A > 0.0:
-                    # Opens up; f(0) = C >= 0 places 0 outside (r_minus, r_plus).
-                    # Both roots have the same sign (product C/A >= 0); pick
-                    # the smaller positive root, or infinity when both <= 0.
-                    if r_plus <= 0.0:
+                    # Opens up; f(0) = C >= 0 places 0 outside the roots, which
+                    # share a sign (product C/A >= 0); pick the smaller positive
+                    # root, or infinity when both are <= 0.
+                    if max(r_1, r_2) <= 0.0:
                         alpha_mag = np.inf
                     else:
-                        alpha_mag = max(r_minus, 0.0)
+                        alpha_mag = max(min(r_1, r_2), 0.0)
                 else:
                     # A < 0; opens down. f(0) >= 0 puts 0 between the roots
                     # (or at one of them). Largest alpha with f >= 0 is the
                     # larger root.
-                    alpha_mag = max(max(r_plus, r_minus), 0.0)
+                    alpha_mag = max(r_1, r_2, 0.0)
 
         # Apex condition: x_0 + alpha dx_0 >= 0.
         if dx_0 >= 0.0:

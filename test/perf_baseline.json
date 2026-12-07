@@ -1173,32 +1173,32 @@
     6
   ],
   "test.solvers.test_solve_second_order_cone_program.StructuredMatchesDenseTest.test_structured_matches_dense_00": [
-    15,
-    15
+    9,
+    9
   ],
   "test.solvers.test_solve_second_order_cone_program.StructuredMatchesDenseTest.test_structured_matches_dense_01": [
-    15,
-    15
+    10,
+    10
   ],
   "test.solvers.test_solve_second_order_cone_program.StructuredMatchesDenseTest.test_structured_matches_dense_02": [
-    15,
-    16
+    10,
+    10
   ],
   "test.solvers.test_solve_second_order_cone_program.StructuredMatchesDenseTest.test_structured_matches_dense_03": [
-    11,
-    12
+    10,
+    10
   ],
   "test.solvers.test_solve_second_order_cone_program.StructuredMatchesDenseTest.test_structured_matches_dense_04": [
-    15,
-    21
+    9,
+    9
   ],
   "test.solvers.test_solve_second_order_cone_program.StructuredMatchesDenseTest.test_structured_matches_dense_05": [
-    19,
-    19
+    9,
+    9
   ],
   "test.solvers.test_solve_second_order_cone_program.StructuredMatchesDenseTest.test_structured_matches_dense_06": [
-    18,
-    18
+    9,
+    9
   ],
   "test.solvers.test_solve_second_order_cone_program.StructuredMatchesDenseTest.test_structured_matches_dense_07": [
     8,
@@ -1209,8 +1209,8 @@
     10
   ],
   "test.solvers.test_solve_second_order_cone_program.StructuredMatchesDenseTest.test_structured_matches_dense_09": [
-    12,
-    12
+    8,
+    8
   ],
   "test.solvers.test_solve_second_order_cone_program.StructuredMatchesDenseTest.test_structured_matches_dense_10": [
     8,
