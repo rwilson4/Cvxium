@@ -1,6 +1,7 @@
 """Tests for the sparse nonnegative-orthant HSD embedding (issue #90)."""
 
 import unittest
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -8,7 +9,7 @@ import numpy.typing as npt
 import scipy.sparse
 from parameterized import parameterized
 
-from cvxium.linalg.systems import DenseSystem
+from cvxium.linalg.systems import DenseSystem, DiagonalSystem
 from cvxium.problems import presolve as presolve_module
 from cvxium.problems.cone import Nonneg, SecondOrderCone
 from cvxium.problems.linear_constraints import (
@@ -125,9 +126,18 @@ class AugmentedSolveTest(unittest.TestCase):
     """augmented_solve solves K x - A^T z = f, A x = e without factoring K (#103)."""
 
     @parameterized.expand(
-        [("split", False), ("split_tight", True), ("row_space", None)]
+        [
+            ("split", False, True),
+            ("split_tight", True, True),
+            ("row_space", None, True),
+            ("row_space_dense_k", None, False),
+        ]
     )
-    def test_matches_a_dense_kkt_solve(self, _: str, tight: bool | None) -> None:
+    def test_matches_a_dense_kkt_solve(
+        self, _: str, tight: bool | None, block_inverse: bool
+    ) -> None:
+        """In the row space K_R^{-1} is formed block by block (#122), or, when that
+        would be dense, applied through a factorization of K_R."""
         rng = np.random.default_rng(7)
         if tight is None:
             A = scipy.sparse.csr_matrix(rng.standard_normal((5, 12)))
@@ -151,8 +161,14 @@ class AugmentedSolveTest(unittest.TestCase):
         d = rng.uniform(0.5, 2.0, n)
         if tight:
             d[2 * 4 : 2 * 4 + 3] = 1e-12  # three rows' slack weights vanish
-        normal = _NormalEquations(structure, A, d, quadratic)
+        with patch.object(
+            sparse_hsd,
+            "_block_inverse",
+            wraps=sparse_hsd._block_inverse if block_inverse else lambda K: None,
+        ) as spy:
+            normal = _NormalEquations(structure, A, d, quadratic)
         self.assertEqual(normal.space, "row" if tight is None else "split")
+        self.assertEqual(spy.called, tight is None)
         if tight is not None:
             self.assertEqual(normal.num_tight, 3 if tight else 0)
         K = np.diag(1.0 / d) + P.toarray()
@@ -579,6 +595,95 @@ class DenseRowTest(unittest.TestCase):
         self.assertEqual(result.status, SolveStatus.OPTIMAL)
         self.assertAlmostEqual(
             result.objective_value, reference.objective_value, places=6
+        )
+
+
+class BlockInverseTest(unittest.TestCase):
+    """Issue #122: K_R^{-1} is formed block by block when its blocks are small."""
+
+    def test_matches_a_dense_inverse(self) -> None:
+        """Blocks of sizes 1, 2 and 3, their columns interleaved."""
+        rng = np.random.default_rng(0)
+        sizes = [1, 1, 2, 3, 2, 1, 3]
+        r = sum(sizes)
+        perm = rng.permutation(r)
+        K = np.zeros((r, r))
+        start = 0
+        for b in sizes:
+            idx = perm[start : start + b]
+            F = rng.standard_normal((b, b))
+            K[np.ix_(idx, idx)] = F @ F.T + b * np.eye(b)
+            start += b
+        K_inv = sparse_hsd._block_inverse(scipy.sparse.csr_matrix(K))
+        assert K_inv is not None
+        self.assertEqual(K_inv.nnz, sum(b * b for b in sizes))
+        np.testing.assert_allclose(K_inv.toarray(), np.linalg.inv(K), atol=1e-12)
+
+    def test_declines_large_blocks(self) -> None:
+        """A block above DENSE_FACTOR_MAX columns would make K_R^{-1} dense."""
+        K = scipy.sparse.csr_matrix(np.eye(6) + np.ones((6, 6)))
+        with patch.object(sparse_hsd, "DENSE_FACTOR_MAX", 5):
+            self.assertIsNone(sparse_hsd._block_inverse(K))
+        self.assertIsNotNone(sparse_hsd._block_inverse(K))
+
+    def test_rejects_an_indefinite_block(self) -> None:
+        for K in (np.diag([1.0, -1.0]), np.array([[1.0, 2.0], [2.0, 1.0]])):
+            with self.assertRaises(np.linalg.LinAlgError):
+                sparse_hsd._block_inverse(scipy.sparse.csr_matrix(K))
+
+    def test_media_plan_with_a_quadratic_cost(self) -> None:
+        """The media plan with a diagonal quadratic cost, with dense rows explicit,
+        reaches the row space without a dense M and the primal-dual optimum.
+        Unpatched, at 20,000 placements, this ran out of memory."""
+        rng = np.random.default_rng(3)
+        m, k = 200, 5
+        cover = rng.dirichlet(np.full(k, 0.5), size=m).T
+        u = rng.uniform(50.0, 150.0, m)
+        cost = rng.lognormal(np.log(5.0), 0.5, m)
+
+        def problem() -> Problem:
+            return Problem.minimize(
+                QuadraticObjective(
+                    c=cost / 1e3,
+                    hessian_contribution=DiagonalSystem(rng.uniform(0.5, 1.5, m) / 1e5),
+                )
+            ).subject_to(
+                ineq=[
+                    BoundsConstraintLayer(lb=np.zeros(m), ub=u),
+                    LinearInequalityConstraintLayer(cover, cl=0.3 * (cover @ u)),
+                ]
+            )
+
+        spaces: list[str] = []
+        original = _NormalEquations.__init__
+
+        def spy(self: _NormalEquations, *args: Any, **kwargs: Any) -> None:
+            original(self, *args, **kwargs)
+            spaces.append(self.space)
+
+        inverses: list[scipy.sparse.csr_matrix | None] = []
+        block_inverse = sparse_hsd._block_inverse
+
+        def record(K: scipy.sparse.spmatrix) -> scipy.sparse.csr_matrix | None:
+            inverses.append(block_inverse(K))
+            return inverses[-1]
+
+        qp = problem()
+        with (
+            patch.object(sparse_hsd, "DENSE_FACTOR_MAX", 20),
+            patch.object(_NormalEquations, "__init__", spy),
+            patch.object(sparse_hsd, "_block_inverse", record),
+        ):
+            result = qp.solve(solver=HsdSolver())
+        reference = qp.solve(solver=PrimalDualSolver())
+        self.assertEqual(len(inverses), spaces.count("row"))
+        self.assertTrue(inverses)
+        self.assertTrue(all(K_inv is not None for K_inv in inverses))
+        self.assertEqual(result.status, SolveStatus.OPTIMAL)
+        self.assertAlmostEqual(
+            result.objective_value,
+            reference.objective_value,
+            delta=1e-6 * (1.0 + abs(reference.objective_value)),
         )
 
 
