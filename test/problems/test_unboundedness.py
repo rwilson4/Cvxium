@@ -7,8 +7,16 @@ import numpy as np
 import scipy.sparse
 from parameterized import parameterized
 
+from cvxium._typing import none_throws
 from cvxium.exceptions import InteriorPointMethodError
-from cvxium.linalg.systems import DiagonalSystem
+from cvxium.linalg.systems import (
+    BandedSystem,
+    BlockDiagonalSystem,
+    DenseSystem,
+    DiagonalSystem,
+    MatrixSystem,
+    ZeroSystem,
+)
 from cvxium.problems.linear_constraints import (
     BoundsConstraintLayer,
     EqualityConstraintLayer,
@@ -18,6 +26,7 @@ from cvxium.problems.objective import LinearObjective, QuadraticObjective
 from cvxium.problems.problem import Problem
 from cvxium.problems.result import SolveStatus
 from cvxium.problems.unboundedness import (
+    _hessian_pieces,
     _needs_dual_check,
     certify_unbounded,
     find_unbounded_ray,
@@ -40,6 +49,34 @@ def _weak_descent(eps: float, as_rows: bool) -> Problem:
         return Problem.minimize(LinearObjective(c)).subject_to(ineq=[layer])
     bounds = BoundsConstraintLayer(lb=[0.0, 0.0], ub=[np.inf, 1.0])
     return Problem.minimize(LinearObjective(c)).subject_to(ineq=[bounds])
+
+
+_QP_BOUNDS = BoundsConstraintLayer(lb=[0.0, -np.inf, 0.0], ub=[np.inf, np.inf, 1.0])
+
+
+def _qp(eps: float, kind: str) -> Problem:
+    """minimize -eps w_0 + 0.3 w_1 + (1/2) wᵀ Q w over w_0 >= 0, 0 <= w_2 <= 1.
+
+    Q has no curvature along w_0, so the problem is unbounded along e_0 for every
+    eps > 0; with c_0 = +eps it is bounded. ``kind`` picks Q's structure: curvature on
+    w_1 alone, a dense block coupling w_1 and w_2, or the rank-one κ κᵀ, κ = (0, 1, 1).
+    """
+    c = np.array([-eps, 0.3, 0.0])
+    hessian: MatrixSystem
+    if kind == "diagonal":
+        hessian = DiagonalSystem(np.array([0.0, 1.0, 0.0]))
+    elif kind == "dense":
+        Q = np.zeros((3, 3))
+        Q[1:, 1:] = [[2.0, 1.0], [1.0, 1.0]]
+        hessian = DenseSystem(Q)
+    else:
+        hessian = ZeroSystem(3).low_rank_update(np.array([0.0, 1.0, 1.0]))
+    return Problem.minimize(QuadraticObjective(c, hessian)).subject_to(
+        ineq=[_QP_BOUNDS]
+    )
+
+
+_QP_KINDS = ["diagonal", "dense", "low_rank"]
 
 
 class DualFeasibilityProblemTest(unittest.TestCase):
@@ -80,11 +117,22 @@ class DualFeasibilityProblemTest(unittest.TestCase):
         self.assertEqual(find_unbounded_ray(problem).outcome, "bounded")
         self.assertEqual(find_unbounded_ray(problem).lower_bound, -1.0)
 
-    def test_rejects_a_nonlinear_objective(self) -> None:
-        problem = Problem.minimize(
-            QuadraticObjective(np.zeros(2), DiagonalSystem(np.ones(2)))
+    def test_rejects_a_nonconvex_quadratic(self) -> None:
+        # Maximizing a convex quadratic is not a convex program.
+        objective = QuadraticObjective(np.zeros(2), DiagonalSystem(np.ones(2)))
+        bounds = BoundsConstraintLayer(lb=np.zeros(2))
+        problem = Problem.maximize(objective).subject_to(ineq=[bounds])
+        with self.assertRaises(ValueError):
+            problem.make_dual_feasibility()
+
+    def test_rejects_a_negative_low_rank_weight(self) -> None:
+        # Q = I - 0.1 κ κᵀ is positive definite, but folding a negative weight into
+        # the range would be unsound in general, so it is refused.
+        hessian = DiagonalSystem(np.ones(3)).low_rank_update(
+            np.array([[0.0], [1.0], [1.0]]), np.array([-0.1])
         )
-        problem = problem.subject_to(ineq=[BoundsConstraintLayer(lb=np.zeros(2))])
+        objective = QuadraticObjective(np.array([-1.0, 0.0, 0.0]), hessian)
+        problem = Problem.minimize(objective).subject_to(ineq=[_QP_BOUNDS])
         with self.assertRaises(ValueError):
             problem.make_dual_feasibility()
 
@@ -391,6 +439,74 @@ def none(x: np.ndarray | None) -> np.ndarray:
     """Narrow an optional array for an assertion."""
     assert x is not None
     return x
+
+
+class QuadraticUnboundedTest(unittest.TestCase):
+    """A convex QP is unbounded exactly when a recession ray has P d = 0, cᵀ d < 0."""
+
+    def test_hessian_pieces_read_each_structure(self) -> None:
+        A = (
+            np.diag(np.full(5, 4.0))
+            + np.diag(np.ones(4), 1)
+            + np.diag(np.ones(4), -1)
+            + np.diag(np.full(3, 0.5), 2)
+            + np.diag(np.full(3, 0.5), -2)
+        )
+        lower = np.array([np.r_[np.diag(A, -k), np.zeros(k)] for k in range(3)])
+        upper = np.array([np.r_[np.zeros(2 - k), np.diag(A, 2 - k)] for k in range(3)])
+        for ab, is_lower in [(lower, True), (upper, False)]:
+            P, F = _hessian_pieces(BandedSystem(ab, lower=is_lower))
+            np.testing.assert_array_equal(P.toarray(), A)
+            self.assertEqual(F.shape, (5, 0))
+        kappa = np.array([1.0, 1.0])
+        blocks = BlockDiagonalSystem(
+            [DiagonalSystem(np.ones(2)), ZeroSystem(2).low_rank_update(kappa)]
+        )
+        P, F = _hessian_pieces(blocks)
+        np.testing.assert_array_equal(P.toarray(), np.diag([1.0, 1.0, 0.0, 0.0]))
+        np.testing.assert_array_equal(F.toarray().ravel(), [0.0, 0.0, 1.0, 1.0])
+
+    @parameterized.expand([(kind,) for kind in _QP_KINDS])
+    def test_curvature_free_descent_is_found(self, kind: str) -> None:
+        problem = _qp(1e-7, kind)
+        diagnosis = find_unbounded_ray(problem)
+        self.assertEqual(diagnosis.outcome, "unbounded", diagnosis.message)
+        ray = none(diagnosis.ray)
+        np.testing.assert_allclose(ray, [1e7, 0.0, 0.0])
+
+    @parameterized.expand([(kind,) for kind in _QP_KINDS])
+    def test_bounded_qp_gives_a_valid_lower_bound(self, kind: str) -> None:
+        problem = _qp(-0.5, kind)  # c_0 = +0.5 >= 0 on a lower-bounded coordinate
+        diagnosis = find_unbounded_ray(problem)
+        self.assertEqual(diagnosis.outcome, "bounded", diagnosis.message)
+        bound = none_throws(diagnosis.lower_bound)
+        result = problem.solve(solver=PrimalDualSolver(), x0=np.array([0.5, 0.0, 0.5]))
+        value = none_throws(result.objective).value
+        # Any dual-feasible point certifies a bound; the feasibility solve need not
+        # find the best one.
+        self.assertTrue(np.isfinite(bound))
+        self.assertLessEqual(bound, value + 1e-9)
+
+    def test_a_ray_with_curvature_is_rejected(self) -> None:
+        dual = _qp(1.0, "dense").make_dual_feasibility()
+        # Along e_0 - e_1 the linear cost falls, -1 - 0.3, but Q e_1 != 0.
+        self.assertIsNone(verify_ray(dual, np.array([1.0, -1.0, 0.0])))
+        self.assertIsNotNone(verify_ray(dual, np.array([1.0, 0.0, 0.0])))
+
+    @parameterized.expand(
+        [
+            (solver_type, kind, eps)
+            for (solver_type,) in _SOLVERS
+            for kind in _QP_KINDS
+            for eps in (1e-7, 1e-4)
+        ]
+    )
+    def test_solve_reports_unbounded(
+        self, solver_type: type[Solver], kind: str, eps: float
+    ) -> None:
+        x0 = None if solver_type is HsdSolver else np.array([0.5, 0.0, 0.5])
+        result = _qp(eps, kind).solve(solver=solver_type(), x0=x0)
+        self.assertIs(result.status, SolveStatus.UNBOUNDED, result.message)
 
 
 if __name__ == "__main__":

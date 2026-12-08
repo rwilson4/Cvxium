@@ -658,12 +658,14 @@ class Problem:
         return reduce(lambda left, right: left.plus(right), systems)
 
     def make_dual_feasibility(self) -> DualFeasibilityProblem:
-        """Build the feasibility system of this linear program's dual.
+        """Build the feasibility system of this linear or convex quadratic program's dual.
 
         A feasible linear program is unbounded below exactly when its dual is
         infeasible, and the Farkas certificate of that infeasibility is a recession ray
-        of this problem. The system has one variable per general inequality row and per
-        equality row, and one constraint per coordinate without both bounds; see
+        of this problem; a convex quadratic program likewise, with rays restricted to
+        the Hessian's nullspace. The system has one variable per general inequality
+        row, per equality row and per nullspace equation of the Hessian, and one
+        constraint per coordinate without both bounds; see
         ``cvxium.problems.unboundedness`` and ``find_unbounded_ray``, which solves it.
 
         Returns
@@ -675,7 +677,8 @@ class Problem:
         Raises
         ------
          ValueError
-            When the objective is not linear or some inequality layer is not affine.
+            When the objective is neither linear nor a convex quadratic whose Hessian
+            structure can be read, or some inequality layer is not affine.
 
         """
         # Imported lazily: ``unboundedness`` imports this module at top level.

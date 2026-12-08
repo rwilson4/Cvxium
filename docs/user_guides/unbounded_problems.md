@@ -118,7 +118,7 @@ establish that the model has a feasible point. The conic result's
 `solution` on this status comes from the embedding and need not
 provide that point.
 
-## Linear programs: certify through the dual
+## Linear and quadratic programs: certify through the dual
 
 A feasible linear program is unbounded below exactly when its dual is
 infeasible, and the Farkas certificate of that infeasibility *is* a
@@ -188,6 +188,41 @@ Pass `certify_unbounded=False` to keep the solver's own outcome. The
 mapping relies on the Farkas multipliers that a certified
 infeasibility verdict carries in `certificate.dual_witness`, in the
 order of the problem's layers.
+
+### Convex quadratic objectives
+
+A convex quadratic $\tfrac12 x^TQx + c^Tx$ over a nonempty polyhedron
+is unbounded below exactly when some recession ray $d$ also has
+$Qd=0$ and $c^Td<0$; otherwise the minimum is attained. The dual
+system gains free variables for the equations $Qd=0$, and the same
+check applies. The structure of $Q$ decides how many: a coordinate
+whose only curvature is its own diagonal entry needs none (like a
+boxed coordinate, a ray cannot move along it), a low-rank update
+$\kappa\kappa^T$ needs one per column of $\kappa$, and a dense or
+banded block one per coordinate it touches. A low-rank update with a
+negative weight is refused rather than approximated, since a
+too-large range of $Q$ could make the dual look feasible.
+
+*Example 4.* Minimize $-10^{-7}x_1 + 0.3x_2 + \tfrac12(x_2+x_3)^2$
+over $x_1\ge 0$, $0\le x_3\le 1$. The curvature misses $x_1$, so the
+problem is unbounded along $(1,0,0)$.
+
+```python
+from cvxium import BoundsConstraintLayer, QuadraticObjective, ZeroSystem
+
+qp = Problem.minimize(
+    QuadraticObjective(
+        np.array([-1e-7, 0.3, 0.0]),
+        ZeroSystem(3).low_rank_update(np.array([0.0, 1.0, 1.0])),
+    )
+).subject_to(
+    ineq=[BoundsConstraintLayer(lb=[0.0, -np.inf, 0.0], ub=[np.inf, np.inf, 1.0])]
+)
+diagnosis = find_unbounded_ray(qp)
+assert diagnosis.outcome == "unbounded"
+np.testing.assert_allclose(diagnosis.ray, [1e7, 0.0, 0.0])
+assert qp.solve(solver=HsdSolver()).status is SolveStatus.UNBOUNDED
+```
 
 ## When a solve ends without a descending ray
 
