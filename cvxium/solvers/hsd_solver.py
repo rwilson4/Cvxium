@@ -485,6 +485,8 @@ class HsdSolver(Solver):
         best_snapshot: tuple[Any, ...] | None = None
         best_nit = 0
         since_best = 0
+        # Whether the loop stopped on a verified infeasibility certificate.
+        certified = False
 
         for nit in range(max_iters):
             iter_start = time.time()
@@ -531,6 +533,7 @@ class HsdSolver(Solver):
                 message = cert_message
                 converged_soft = False
                 exhausted_iters = False
+                certified = True
                 break
             # Stalled: no new best for ``STALL_ITERATIONS`` iterations, and the best
             # already meets the soft tolerance. Requiring the latter keeps the loop
@@ -620,9 +623,13 @@ class HsdSolver(Solver):
         # Fall back to the best iterate when the run did not converge and the best
         # meets the soft tolerance but the final iterate is worse. A best iterate
         # that misses the soft tolerance is not restored, so the final iterate stays
-        # available for ``_build_result``'s certificate check.
+        # available for ``_build_result``'s certificate check. Nor is one restored
+        # over a verified certificate: an earlier iterate that met the soft
+        # tolerance on a nearly feasible problem would hide the proof that it is not
+        # (issue #55).
         if (
             status != 0
+            and not certified
             and best_snapshot is not None
             and best_merit < soft_tol
             and best_merit < max(mu, rel_pres, rel_dres)

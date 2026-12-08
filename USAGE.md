@@ -724,7 +724,13 @@ A solve with no feasible point raises `ProblemCertifiablyInfeasibleError`
 when the Phase I dual proves infeasibility, or
 `ProblemMarginallyFeasibleError` when no strictly feasible point could
 be found but infeasibility could not be certified (both subclass
-`ProblemInfeasibleError`). Each carries the best-effort `result`.
+`ProblemInfeasibleError`). Each carries the best-effort `result`. A
+certified verdict also carries Farkas multipliers for the problem's
+layers in `result.certificate.dual_witness` (and the equality
+multipliers in `result.equality_multipliers`), the same certificate
+`HsdSolver` returns in an `INFEASIBLE` result. For affine layers the
+multipliers are checked against the rows first, so a verdict whose
+multipliers cannot be restated carries none.
 Passing `on_infeasible="continue"` to `solve` makes `BarrierSolver`
 drive Phase I to its optimum before raising, so that `result` holds the
 least-infeasible point; the other solvers raise `NotImplementedError`
@@ -791,6 +797,30 @@ ray = Problem(
 ray_result = BarrierSolver().solve(ray, np.ones(2))
 assert ray_result.status is SolveStatus.UNBOUNDED
 d = ray_result.certificate.primal_witness  # along (1, 1)
+```
+
+A linear program can be unbounded along a ray too slight for those
+checks. For one, `problem.solve` also decides boundedness through the
+dual whenever the solve leaves it in doubt: the solver stopped short
+or broke down, reported no certified dual bound, or returned
+multipliers that leave some cost of the wrong sign unoffset. It solves
+the dual's feasibility system (`problem.make_dual_feasibility()`, one
+variable per general row and equality, one constraint per coordinate
+without both bounds) and maps an infeasibility certificate onto a ray,
+verified against the original rows. A verified ray turns the result
+into `UNBOUNDED` with the ray as `certificate.primal_witness`;
+otherwise the solver's outcome stands. Pass `certify_unbounded=False`
+to skip it. `find_unbounded_ray(problem)` runs the same check on its
+own; its `outcome` is `"unbounded"` (with `ray` and a feasible
+`point`), `"bounded"` (with a `lower_bound`), `"infeasible"`, or
+`"inconclusive"`.
+
+```python
+from cvxium import find_unbounded_ray
+
+diagnosis = find_unbounded_ray(ray)
+assert diagnosis.outcome == "unbounded"
+np.testing.assert_allclose(diagnosis.ray, [0.5, 0.5])  # scaled so c'd = -1
 ```
 
 ## 6. Initialize the barrier parameter to match the problem
