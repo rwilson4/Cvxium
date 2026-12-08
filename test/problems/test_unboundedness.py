@@ -1,11 +1,13 @@
 """Unboundedness through the dual's infeasibility (issue #55)."""
 
 import unittest
+from dataclasses import replace
 
 import numpy as np
 import scipy.sparse
 from parameterized import parameterized
 
+from cvxium.exceptions import InteriorPointMethodError
 from cvxium.linalg.systems import DiagonalSystem
 from cvxium.problems.linear_constraints import (
     BoundsConstraintLayer,
@@ -16,6 +18,8 @@ from cvxium.problems.objective import LinearObjective, QuadraticObjective
 from cvxium.problems.problem import Problem
 from cvxium.problems.result import SolveStatus
 from cvxium.problems.unboundedness import (
+    _needs_dual_check,
+    certify_unbounded,
     find_unbounded_ray,
     verify_ray,
 )
@@ -292,6 +296,95 @@ class HsdCertificatePrecedenceTest(unittest.TestCase):
         self.assertIs(result.status, SolveStatus.INFEASIBLE)
         assert result.certificate is not None
         self.assertEqual(result.certificate.kind, "infeasible")
+
+
+class SolveCertifiesUnboundedTest(unittest.TestCase):
+    """``Problem.solve`` checks a doubtful linear program's dual (issue #55)."""
+
+    @parameterized.expand(
+        [
+            (solver_type, eps, as_rows)
+            for solver_type in (PrimalDualSolver, BarrierSolver, HsdSolver)
+            for eps in (1e-7, 1e-4)
+            for as_rows in (False, True)
+        ]
+    )
+    def test_weak_descent_is_unbounded(
+        self, solver_type: type[Solver], eps: float, as_rows: bool
+    ) -> None:
+        # Each solver alone misses this ray (MAX_ITERATIONS, a raised error, or
+        # OPTIMAL/ACCEPTABLE with an uncertified bound); the dual check finds it.
+        problem = _weak_descent(eps, as_rows=as_rows)
+        x0 = None if solver_type is HsdSolver else np.array([0.5, 0.5])
+        result = problem.solve(solver=solver_type(), x0=x0)
+        self.assertIs(result.status, SolveStatus.UNBOUNDED)
+        assert result.certificate is not None
+        d = none(result.certificate.primal_witness)
+        self.assertGreater(d[0], 0.0)
+        self.assertAlmostEqual(d[1], 0.0, places=12)
+        self.assertTrue(problem.is_feasible(np.asarray(result.solution)))
+
+    def test_opting_out_keeps_the_solver_outcome(self) -> None:
+        problem = _weak_descent(1e-7, as_rows=False)
+        result = problem.solve(solver=HsdSolver(), certify_unbounded=False)
+        self.assertIs(result.status, SolveStatus.OPTIMAL)
+        with self.assertRaises(InteriorPointMethodError):
+            problem.solve(
+                solver=BarrierSolver(),
+                x0=np.array([0.5, 0.5]),
+                certify_unbounded=False,
+            )
+
+    def test_unbounded_above_when_maximizing(self) -> None:
+        problem = Problem.maximize(LinearObjective(np.array([1e-7, -1.0])))
+        problem = problem.subject_to(
+            ineq=[BoundsConstraintLayer(lb=[0.0, 0.0], ub=[np.inf, 1.0])]
+        )
+        result = problem.solve(solver=HsdSolver())
+        self.assertIs(result.status, SolveStatus.UNBOUNDED)
+
+    @parameterized.expand(_SOLVERS)
+    def test_a_bounded_solve_is_left_alone(self, solver_type: type[Solver]) -> None:
+        # minimize w_0 + w_1 over w >= 0, w_0 + w_1 >= 1, with a free w_2 that
+        # costs nothing: converged, certified, and not touched by the check.
+        problem = Problem.minimize(LinearObjective(np.array([1.0, 1.0, 0.0])))
+        problem = problem.subject_to(
+            ineq=[
+                BoundsConstraintLayer(lb=[0.0, 0.0, -np.inf]),
+                LinearInequalityConstraintLayer(
+                    np.array([[1.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+                    cl=np.array([1.0, -1.0]),
+                    cu=np.array([np.inf, 1.0]),
+                ),
+            ]
+        )
+        checked = problem.solve(solver=solver_type())
+        plain = problem.solve(solver=solver_type(), certify_unbounded=False)
+        self.assertIn(checked.status, (SolveStatus.OPTIMAL, SolveStatus.ACCEPTABLE))
+        self.assertIs(checked.status, plain.status)
+        np.testing.assert_array_equal(checked.solution, plain.solution)
+
+    def test_a_bounded_solve_that_stops_short_keeps_its_status(self) -> None:
+        # A result that stopped short sends the problem to the dual check, which
+        # finds the dual feasible: no ray, so the result stands.
+        problem = Problem.minimize(LinearObjective(np.array([1.0, 2.0])))
+        problem = problem.subject_to(
+            ineq=[
+                BoundsConstraintLayer(lb=np.zeros(2)),
+                LinearInequalityConstraintLayer(
+                    np.array([[1.0, 1.0]]), cl=np.array([1.0])
+                ),
+            ]
+        )
+        solver = PrimalDualSolver()
+        stopped = replace(
+            problem.solve(solver=solver, certify_unbounded=False),
+            status=SolveStatus.MAX_ITERATIONS,
+        )
+        dual = problem.make_dual_feasibility()
+        self.assertTrue(_needs_dual_check(dual, stopped))
+        self.assertIsNone(certify_unbounded(problem, solver, result=stopped))
+        self.assertEqual(find_unbounded_ray(problem).outcome, "bounded")
 
 
 def none(x: np.ndarray | None) -> np.ndarray:

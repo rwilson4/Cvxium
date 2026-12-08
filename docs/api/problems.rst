@@ -17,4 +17,4 @@ Unboundedness Through the Dual
 ------------------------------
 
 .. automodule:: cvxium.problems.unboundedness
-   :members: find_unbounded_ray, UnboundednessDiagnosis, DualFeasibilityProblem, verify_ray
+   :members: find_unbounded_ray, UnboundednessDiagnosis, DualFeasibilityProblem, verify_ray, certify_unbounded

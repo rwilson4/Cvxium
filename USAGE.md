@@ -799,15 +799,21 @@ assert ray_result.status is SolveStatus.UNBOUNDED
 d = ray_result.certificate.primal_witness  # along (1, 1)
 ```
 
-For a linear program, `find_unbounded_ray(problem)` decides
-boundedness through the dual instead: it solves the dual's feasibility
-system (`problem.make_dual_feasibility()`, one variable per general row
-and equality, one constraint per coordinate without both bounds) and
-maps an infeasibility certificate onto a ray that it verifies against
-the original rows. Its `outcome` is `"unbounded"` (with `ray` and a
-feasible `point`), `"bounded"` (with a `lower_bound`), `"infeasible"`, or
-`"inconclusive"`. It catches descent too slight for the solvers' own
-ray checks.
+A linear program can be unbounded along a ray too slight for those
+checks. For one, `problem.solve` also decides boundedness through the
+dual whenever the solve leaves it in doubt: the solver stopped short
+or broke down, reported no certified dual bound, or returned
+multipliers that leave some cost of the wrong sign unoffset. It solves
+the dual's feasibility system (`problem.make_dual_feasibility()`, one
+variable per general row and equality, one constraint per coordinate
+without both bounds) and maps an infeasibility certificate onto a ray,
+verified against the original rows. A verified ray turns the result
+into `UNBOUNDED` with the ray as `certificate.primal_witness`;
+otherwise the solver's outcome stands. Pass `certify_unbounded=False`
+to skip it. `find_unbounded_ray(problem)` runs the same check on its
+own; its `outcome` is `"unbounded"` (with `ray` and a feasible
+`point`), `"bounded"` (with a `lower_bound`), `"infeasible"`, or
+`"inconclusive"`.
 
 ```python
 from cvxium import find_unbounded_ray

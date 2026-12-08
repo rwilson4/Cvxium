@@ -166,7 +166,25 @@ large but exactly checkable direction. The outcome is one of:
 
 The default solver is `PrimalDualSolver`. Its Phase I certifies the
 example's dual infeasible, whereas `HsdSolver` accepts the dual system
-as feasible to its tolerance and so reports `"inconclusive"`. The
+as feasible to its tolerance and so reports `"inconclusive"`.
+
+`Problem.solve` runs this check itself whenever a linear program's
+solve leaves boundedness in doubt: the solver stopped short or broke
+down, reported no certified dual bound, or returned multipliers that
+leave some cost of the wrong sign with nothing to offset it. The
+check always uses `PrimalDualSolver` (with the calling solver's
+settings). On its own, `HsdSolver` accepts this example as optimal;
+through `Problem.solve` it comes back unbounded:
+
+```python
+from cvxium import HsdSolver
+
+result = weak.solve(solver=HsdSolver())
+assert result.status is SolveStatus.UNBOUNDED
+np.testing.assert_allclose(result.certificate.primal_witness, [1e7, 0.0])
+```
+
+Pass `certify_unbounded=False` to keep the solver's own outcome. The
 mapping relies on the Farkas multipliers that a certified
 infeasibility verdict carries in `certificate.dual_witness`, in the
 order of the problem's layers.
@@ -191,8 +209,8 @@ order of the problem's layers.
 
 A failed line search, a singular Newton system, or a run that reaches
 its iteration limit leaves boundedness unresolved by itself. For a
-linear program, `find_unbounded_ray` can then settle the question
-through the dual. If
+linear program, `Problem.solve` then settles the question through the
+dual when it can. If
 Cvxium returns a witness for a model we expected to be bounded, we
 can inspect which variables move along it and check whether the
 application calls for a missing constraint or cost.

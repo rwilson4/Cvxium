@@ -29,19 +29,19 @@ the ray against the original problem before it claims anything.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 import numpy.typing as npt
 import scipy.sparse
 import scipy.sparse.linalg
 
+from .._typing import none_throws
 from .linear_constraints import (
     BoundsConstraintLayer,
     EqualityConstraintLayer,
     LinearInequalityConstraintLayer,
 )
-from .objective import LinearObjective
 from .presolve import _affine_form
 from .problem import Problem
 
@@ -104,6 +104,12 @@ class DualFeasibilityProblem:
         rows and no equalities), where r = c and the check needs no solve.
      c : npt.NDArray[np.float64]
         The objective's linear coefficients, of length M.
+     constant : float
+        The objective's value at the origin.
+     layer_rows : tuple[tuple[int, bool], ...]
+        For each inequality layer of the original problem, its row count and whether
+        its rows are general rows (``True``) or coordinate bounds (``False``); maps a
+        solver's multipliers onto λ (``dual_point``).
      G : scipy.sparse.csr_matrix
         The general inequality rows, of shape (m, M): every affine layer but the
         coordinate bounds, stacked as G w ≤ h.
@@ -128,6 +134,8 @@ class DualFeasibilityProblem:
 
     problem: Problem | None
     c: npt.NDArray[np.float64]
+    constant: float
+    layer_rows: tuple[tuple[int, bool], ...]
     G: scipy.sparse.csr_matrix
     h: npt.NDArray[np.float64]
     A: scipy.sparse.csr_matrix | None
@@ -145,9 +153,10 @@ class DualFeasibilityProblem:
         Parameters
         ----------
          problem : Problem
-            A linear program: a ``LinearObjective`` and affine inequality layers
-            (``BoundsConstraintLayer``, ``LinearInequalityConstraintLayer`` and its
-            subclasses, ``ImbalanceConstraintLayer``).
+            A linear program: a linear objective (``is_linear``; its gradient at the
+            origin is c) and affine inequality layers (``BoundsConstraintLayer``,
+            ``LinearInequalityConstraintLayer`` and its subclasses,
+            ``ImbalanceConstraintLayer``).
 
         Returns
         -------
@@ -157,29 +166,35 @@ class DualFeasibilityProblem:
         Raises
         ------
          ValueError
-            When the objective is not a ``LinearObjective`` or some layer is not
+            When there is no objective, it is not linear, or some layer is not
             affine.
 
         """
         obj = problem.obj
-        if not isinstance(obj, LinearObjective):
+        if obj is None or not obj.is_linear:
             raise ValueError(
                 "make_dual_feasibility needs a linear objective; got "
                 f"{type(obj).__name__}."
             )
         M = problem.dimension
-        c = np.asarray(obj.c, dtype=np.float64).ravel()
+        origin = np.zeros(M)
+        c = np.asarray(obj.gradient(origin), dtype=np.float64).ravel()
+        constant = float(obj.evaluate(origin))
         lower = np.full(M, -np.inf)
         upper = np.full(M, np.inf)
         rows: list[scipy.sparse.csr_matrix] = []
         rhs: list[npt.NDArray[np.float64]] = []
+        layer_rows: list[tuple[int, bool]] = []
         for layer in problem.ineq:
+            count = layer.num_constraints(M)
             if isinstance(layer, BoundsConstraintLayer):
                 if layer.lb is not None:
                     lower = np.maximum(lower, layer._lb_array(M))
                 if layer.ub is not None:
                     upper = np.minimum(upper, layer._ub_array(M))
+                layer_rows.append((count, False))
                 continue
+            layer_rows.append((count, True))
             form = _affine_form(layer, M)
             if form is None:
                 raise ValueError(
@@ -241,6 +256,8 @@ class DualFeasibilityProblem:
         return DualFeasibilityProblem(
             problem=dual_problem,
             c=c,
+            constant=constant,
+            layer_rows=tuple(layer_rows),
             G=G,
             h=h,
             A=A,
@@ -289,8 +306,9 @@ class DualFeasibilityProblem:
 
         For λ ≥ 0 and reduced costs r = c + Gᵀ λ + Aᵀ ν of the right sign on every
         one-sided coordinate,
-           p* ≥ -hᵀ λ - bᵀ ν + Σ_i inf over [l_i, u_i] of r_i w_i,
-        each term r_i l_i or r_i u_i by the sign of r_i. A free coordinate's term is
+           p* ≥ f(0) - hᵀ λ - bᵀ ν + Σ_i inf over [l_i, u_i] of r_i w_i,
+        each term r_i l_i or r_i u_i by the sign of r_i, with f(0) the objective's
+        constant. A free coordinate's term is
         finite only when r_i = 0; it is taken as zero here, and the largest |r_i| over
         the free coordinates, relative to the magnitudes it cancels, is returned with
         the bound so the caller can judge it.
@@ -316,7 +334,7 @@ class DualFeasibilityProblem:
         r = self.reduced_costs(y)
         if np.any(r[self.lower_only] < 0.0) or np.any(r[self.upper_only] > 0.0):
             return -np.inf, 0.0
-        bound = -float(self.h @ lmbda)
+        bound = self.constant - float(self.h @ lmbda)
         if self.b is not None:
             bound -= float(self.b @ nu)
         lo, hi = self.lower, self.upper
@@ -331,6 +349,94 @@ class DualFeasibilityProblem:
             f = self.free
             residual = float(np.max(np.abs(r[f]) / np.maximum(scale[f], 1e-300)))
         return bound, residual
+
+    def dual_point(
+        self,
+        inequality_multipliers: npt.NDArray[np.float64] | None,
+        equality_multipliers: npt.NDArray[np.float64] | None,
+    ) -> npt.NDArray[np.float64] | None:
+        """Map a solver's multipliers for the original problem onto y = [λ; ν].
+
+        The bounds layers' multipliers are dropped (the reduced costs absorb them) and
+        the general rows' kept, in order.
+
+        Parameters
+        ----------
+         inequality_multipliers : npt.NDArray[np.float64] | None
+            Multipliers for every row of the original problem's inequality layers,
+            concatenated in layer order, or ``None``.
+         equality_multipliers : npt.NDArray[np.float64] | None
+            The equality multipliers, or ``None``.
+
+        Returns
+        -------
+         y : npt.NDArray[np.float64] | None
+            The dual point, of length m + p; ``None`` when the multipliers do not
+            match the problem's rows.
+
+        """
+        p = 0 if self.b is None else self.b.size
+        total = sum(count for count, _ in self.layer_rows)
+        lmbda_all = (
+            np.zeros(0)
+            if inequality_multipliers is None
+            else np.asarray(inequality_multipliers, dtype=np.float64).ravel()
+        )
+        if lmbda_all.size != total:
+            return None
+        nu = (
+            np.zeros(p)
+            if equality_multipliers is None
+            else np.asarray(equality_multipliers, dtype=np.float64).ravel()
+        )
+        if nu.size != p:
+            return None
+        parts = []
+        offset = 0
+        for count, general in self.layer_rows:
+            if general:
+                parts.append(lmbda_all[offset : offset + count])
+            offset += count
+        lmbda = np.concatenate(parts) if parts else np.zeros(0)
+        if lmbda.size != self.num_general_rows:
+            return None
+        return np.concatenate([np.maximum(lmbda, 0.0), nu])
+
+    def violation(self, y: npt.NDArray[np.float64]) -> float:
+        """Return how far y = [λ; ν] is from dual feasibility, relative to its scale.
+
+        The largest, over the coordinates, of the reduced cost's wrong-signed part
+        (|r_i| for a free coordinate, max(0, -r_i) bounded only below, max(0, r_i)
+        bounded only above) divided by the magnitudes r_i cancels,
+        |c_i| + (|G|ᵀ λ + |A|ᵀ |ν|)_i. A value near 1 means some coordinate's cost has
+        the wrong sign with nothing to offset it, the signature of a descending ray;
+        a value at the level of a solve's tolerance is centering error.
+
+        Parameters
+        ----------
+         y : npt.NDArray[np.float64]
+            The dual point, of length m + p, with λ ≥ 0.
+
+        Returns
+        -------
+         violation : float
+            The relative violation, 0 for a dual-feasible point.
+
+        """
+        m = self.num_general_rows
+        lmbda, nu = y[:m], y[m:]
+        r = self.reduced_costs(y)
+        scale = np.abs(self.c) + np.asarray(abs(self.G).T @ np.abs(lmbda)).ravel()
+        if self.A is not None:
+            scale = scale + np.asarray(abs(self.A).T @ np.abs(nu)).ravel()
+        wrong = np.zeros(r.size)
+        wrong[self.free] = np.abs(r[self.free])
+        wrong[self.lower_only] = np.maximum(-r[self.lower_only], 0.0)
+        wrong[self.upper_only] = np.maximum(r[self.upper_only], 0.0)
+        hit = wrong > 0.0
+        if not hit.any():
+            return 0.0
+        return float(np.max(wrong[hit] / np.maximum(scale[hit], 1e-300)))
 
     def ray(
         self,
@@ -533,7 +639,7 @@ def find_unbounded_ray(
     Parameters
     ----------
      problem : Problem
-        A linear program: a ``LinearObjective`` and affine layers.
+        A linear program: a linear objective and affine layers.
      solver : Solver | None
         The solver for the dual system and the primal feasibility solve; ``None``
         uses ``PrimalDualSolver``, whose Phase I certificates decide the nearly
@@ -553,15 +659,48 @@ def find_unbounded_ray(
 
     """
     # Imported lazily: the solvers import this package at top level.
+    from ..solvers.primal_dual_solver import PrimalDualSolver
+
+    engine: Solver = PrimalDualSolver() if solver is None else solver
+    return _diagnose(problem, problem.make_dual_feasibility(), engine, x0)
+
+
+def _diagnose(
+    problem: Problem,
+    dual: DualFeasibilityProblem,
+    engine: Solver,
+    x0: npt.NDArray[np.float64] | None,
+) -> UnboundednessDiagnosis:
+    """Run ``find_unbounded_ray`` on a dual system already built.
+
+    Parameters
+    ----------
+     problem : Problem
+        The linear program.
+     dual : DualFeasibilityProblem
+        Its dual feasibility system.
+     engine : Solver
+        The solver for the dual system and the primal feasibility solve.
+     x0 : npt.NDArray[np.float64] | None
+        A candidate feasible point.
+
+    Returns
+    -------
+     diagnosis : UnboundednessDiagnosis
+        As for ``find_unbounded_ray``.
+
+    """
+    # Imported lazily: the solvers import this package at top level.
+    from ..exceptions import (
+        BacktrackingLineSearchError,
+        NewtonStepError,
+        OptimizationError,
+    )
     from ..solvers.optimization import (
         ProblemCertifiablyInfeasibleError,
         ProblemMarginallyFeasibleError,
     )
-    from ..solvers.primal_dual_solver import PrimalDualSolver
     from .result import SolveStatus
-
-    engine: Solver = PrimalDualSolver() if solver is None else solver
-    dual = problem.make_dual_feasibility()
 
     candidate: npt.NDArray[np.float64] | None = None
     if dual.problem is None:
@@ -595,6 +734,18 @@ def find_unbounded_ray(
             return UnboundednessDiagnosis(
                 outcome="inconclusive",
                 message=f"The dual feasibility solve was marginal: {e}",
+            )
+        except (
+            OptimizationError,
+            NewtonStepError,
+            BacktrackingLineSearchError,
+        ) as e:
+            return UnboundednessDiagnosis(
+                outcome="inconclusive",
+                message=(
+                    "The dual feasibility solve broke down "
+                    f"({type(e).__name__}: {e})."
+                ),
             )
         certificate = result.certificate
         if certificate is None:
@@ -720,3 +871,175 @@ def _feasible_point(
     if not problem.is_feasible(x):
         return None
     return x
+
+
+_GATE_RTOL: float = 1e-3
+"""Relative violation of the solver's own multipliers that triggers the dual check.
+
+A converged solve's multipliers miss dual feasibility by centering error, far below
+this. A cost of the wrong sign that nothing offsets misses it by order 1 (see
+``DualFeasibilityProblem.violation``): the signature of a descending ray too slight for
+the solver's own tests, which ``Problem.solve`` then checks through the dual
+(``certify_unbounded``).
+"""
+
+
+def _needs_dual_check(dual: DualFeasibilityProblem, result: SolveResult) -> bool:
+    """Whether a solver's result leaves boundedness in doubt.
+
+    Parameters
+    ----------
+     dual : DualFeasibilityProblem
+        The problem's dual feasibility system.
+     result : SolveResult
+        The solver's result for the problem.
+
+    Returns
+    -------
+     needed : bool
+        True for a result that stopped short (``MAX_ITERATIONS``), one whose dual
+        value certifies nothing (absent or -inf), and one whose multipliers violate the
+        dual's sign conditions by more than ``_GATE_RTOL``; False for a certificate
+        (``UNBOUNDED`` or ``INFEASIBLE``) and otherwise.
+
+    """
+    from .result import SolveStatus
+
+    if result.status in (SolveStatus.UNBOUNDED, SolveStatus.INFEASIBLE):
+        return False
+    if result.status is SolveStatus.MAX_ITERATIONS:
+        return True
+    objective = result.objective
+    if (
+        objective is None
+        or objective.dual_value is None
+        or not np.isfinite(objective.dual_value)
+    ):
+        return True
+    duals = result.duals
+    y = dual.dual_point(
+        None if duals is None else duals.inequality_multipliers,
+        None if duals is None else duals.equality_multipliers,
+    )
+    return y is not None and dual.violation(y) > _GATE_RTOL
+
+
+def certify_unbounded(
+    problem: Problem,
+    solver: Solver,
+    result: SolveResult | None = None,
+    error: BaseException | None = None,
+) -> SolveResult | None:
+    """Turn a doubtful solve of a linear program into ``UNBOUNDED`` when the dual proves it.
+
+    ``Problem.solve`` calls this after its solver returns ``result`` or fails with a
+    numerical ``error``. For a linear program whose outcome leaves boundedness in doubt
+    (``_needs_dual_check``; any such failure does), it runs ``find_unbounded_ray`` with
+    a ``PrimalDualSolver`` on ``solver``'s settings, starting the feasible-point search
+    from the solver's own last iterate. Only a verified ray with a feasible point
+    changes the outcome: the returned result keeps the solver's diagnostics and Phase I
+    record but reports status ``UNBOUNDED``, the feasible point as its solution, and the
+    ray as ``certificate.primal_witness``. Anything else returns ``None`` and leaves the
+    solver's outcome standing; so does a failure inside the check itself, which is
+    advisory and must not replace what the solver found.
+
+    Parameters
+    ----------
+     problem : Problem
+        The problem as written (after the solver's result is restored from presolve).
+     solver : Solver
+        The solver that ran; its settings are reused.
+     result : SolveResult | None
+        The solver's result, when it returned one.
+     error : BaseException | None
+        The solver's failure, when it raised (an ``OptimizationError``,
+        ``NewtonStepError`` or ``BacktrackingLineSearchError``).
+
+    Returns
+    -------
+     unbounded : SolveResult | None
+        The ``UNBOUNDED`` result, or ``None``.
+
+    """
+    from dataclasses import replace
+
+    from .result import (
+        InfeasibilityCertificate,
+        ObjectiveOutcome,
+        SolveResult,
+        SolveStatus,
+    )
+
+    obj = problem.obj
+    if obj is None or not obj.is_linear:
+        return None
+    # A solver outside Cvxium (or a test double) may hand back something else; only a
+    # real result can be judged.
+    if result is not None and not isinstance(cast("object", result), SolveResult):
+        return None
+    try:
+        dual = problem.make_dual_feasibility()
+    except ValueError:
+        return None
+    if result is not None and not _needs_dual_check(dual, result):
+        return None
+    base = result if result is not None else getattr(error, "result", None)
+    last = getattr(error, "last_iterate", None)
+    start = None
+    if base is not None:
+        start = np.asarray(base.solution, dtype=np.float64)
+    elif last is not None:
+        start = np.asarray(last, dtype=np.float64)
+    if start is not None and (
+        start.shape != (problem.dimension,) or not np.all(np.isfinite(start))
+    ):
+        start = None
+    # Imported lazily: the solvers import this package at top level.
+    from ..solvers.primal_dual_solver import PrimalDualSolver
+
+    try:
+        diagnosis = _diagnose(
+            problem, dual, PrimalDualSolver(settings=solver.settings), start
+        )
+    except Exception:
+        return None
+    if diagnosis.outcome != "unbounded":
+        return None
+    point = none_throws(diagnosis.point)
+    ray = none_throws(diagnosis.ray)
+    reason = (
+        "the solver stopped short"
+        if error is not None
+        or (result is not None and result.status is SolveStatus.MAX_ITERATIONS)
+        else "the solver's multipliers left a cost of the wrong sign unoffset"
+    )
+    message = (
+        f"Certified unbounded through the dual ({reason}): the dual feasibility "
+        "system is infeasible, and its certificate is a verified recession ray, "
+        "attached as the certificate's primal_witness (scaled so that c'd = -1)."
+    )
+    outcome = ObjectiveOutcome(
+        value=float(obj.evaluate(point)),
+        suboptimality=float("inf"),
+        dual_value=float("-inf"),
+    )
+    certificate = InfeasibilityCertificate(kind="unbounded", primal_witness=ray)
+    if base is not None:
+        return replace(
+            base,
+            solution=point,
+            status=SolveStatus.UNBOUNDED,
+            message=message,
+            objective=outcome,
+            duals=None,
+            certificate=certificate,
+        )
+    return SolveResult(
+        solution=point,
+        status=SolveStatus.UNBOUNDED,
+        message=message,
+        solver=type(solver).__name__,
+        n_iterations=0,
+        objective=outcome,
+        certificate=certificate,
+    )

@@ -28,6 +28,11 @@ import numpy as np
 import numpy.typing as npt
 import scipy.sparse
 
+from ..exceptions import (
+    BacktrackingLineSearchError,
+    NewtonStepError,
+    OptimizationError,
+)
 from ..problems.constraint_layers import (
     ConstraintLayer,
     DirectConstraintLayer,
@@ -444,6 +449,7 @@ class Problem:
         x0: npt.NDArray[np.float64] | None = None,
         on_infeasible: OnInfeasible = "raise",
         presolve: bool = True,
+        certify_unbounded: bool = True,
     ) -> SolveResult:
         """Run a solver on this problem, reporting the result in this problem's sense.
 
@@ -459,8 +465,19 @@ class Problem:
         back (``PresolvedProblem.restore``), so the result reads as a solve of this
         problem. A problem with no such rows is solved as given.
 
+        For a linear program whose solve leaves boundedness in doubt (the solver stopped
+        short or broke down, reported no certified dual bound, or returned multipliers
+        that leave some cost of the wrong sign unoffset), the problem's dual feasibility
+        system is then checked (``cvxium.problems.unboundedness.certify_unbounded``,
+        issue #55). A feasible linear program is unbounded below exactly when its dual
+        is infeasible, and the dual's infeasibility certificate is a recession ray; when
+        that ray verifies, the result becomes ``UNBOUNDED`` with the ray as
+        ``certificate.primal_witness``. Otherwise the solver's outcome stands, raised
+        error included.
+
         This is the sense-aware, presolving entry point: calling
-        ``solver.solve(problem)`` directly skips both the flip and the presolve.
+        ``solver.solve(problem)`` directly skips the flip, the presolve and the dual
+        check.
 
         Parameters
         ----------
@@ -478,6 +495,11 @@ class Problem:
             Whether to move implicit equalities to the equality constraint first
             (default True). The scan costs O(nnz) per linear layer and is cached on
             the layer.
+         certify_unbounded : bool
+            Whether to check a doubtful linear program's dual for a certificate of
+            unboundedness (default True). It runs only when the outcome is in doubt,
+            and then costs a feasibility solve over one variable per general row and
+            equality.
 
         Returns
         -------
@@ -496,18 +518,33 @@ class Problem:
             Propagated from the solver when it does not support the problem's shape.
          ProblemInfeasibleError
             Propagated from the solver when the problem is infeasible.
+         OptimizationError
+            Propagated from the solver when it stops short, unless the dual check
+            proves the problem unbounded.
 
         """
-        if presolve:
-            # Imported lazily: ``presolve`` imports this module at top level.
-            from .presolve import presolve as presolve_problem
+        # Imported lazily: ``unboundedness`` imports this module at top level.
+        from .unboundedness import certify_unbounded as certify
 
-            presolved = presolve_problem(self)
-            result = presolved.restore(
-                solver.solve(presolved.problem, x0, on_infeasible=on_infeasible)
-            )
+        try:
+            if presolve:
+                # Imported lazily: ``presolve`` imports this module at top level.
+                from .presolve import presolve as presolve_problem
+
+                presolved = presolve_problem(self)
+                result = presolved.restore(
+                    solver.solve(presolved.problem, x0, on_infeasible=on_infeasible)
+                )
+            else:
+                result = solver.solve(self, x0, on_infeasible=on_infeasible)
+        except (OptimizationError, NewtonStepError, BacktrackingLineSearchError) as e:
+            unbounded = certify(self, solver, error=e) if certify_unbounded else None
+            if unbounded is None:
+                raise
+            result = unbounded
         else:
-            result = solver.solve(self, x0, on_infeasible=on_infeasible)
+            if certify_unbounded:
+                result = certify(self, solver, result=result) or result
         if self.sense is Sense.MAXIMIZE and result.objective is not None:
             return replace(result, objective=result.objective.negated())
         return result
