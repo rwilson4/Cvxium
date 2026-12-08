@@ -118,6 +118,59 @@ establish that the model has a feasible point. The conic result's
 `solution` on this status comes from the embedding and need not
 provide that point.
 
+## Linear programs: certify through the dual
+
+A feasible linear program is unbounded below exactly when its dual is
+infeasible, and the Farkas certificate of that infeasibility *is* a
+descending ray. `find_unbounded_ray` uses this. It builds the dual's
+feasibility system with `Problem.make_dual_feasibility`: one variable
+per general inequality row and per equality, and one constraint per
+coordinate that lacks a lower or an upper bound (a boxed coordinate
+adds nothing). It then hands that system to an ordinary Cvxium solver.
+An infeasibility certificate maps, row for row, onto a direction $d$,
+which is checked against the original rows before anything is
+claimed. A solution of the system instead bounds the optimal value
+below.
+
+*Example 3.* Minimize $-10^{-7}x_1 + x_2$ over $x_1\ge 0$,
+$0\le x_2\le 1$, written as general rows. The descent along
+$d=(1,0)$ is far below a solver's tolerance, so the problem sits
+$10^{-7}$ from being bounded.
+
+```python
+from cvxium import LinearInequalityConstraintLayer, LinearObjective, find_unbounded_ray
+
+weak = Problem.minimize(LinearObjective(np.array([-1e-7, 1.0]))).subject_to(
+    ineq=[
+        LinearInequalityConstraintLayer(
+            np.array([[-1.0, 0.0], [0.0, -1.0], [0.0, 1.0]]),
+            cu=np.array([0.0, 0.0, 1.0]),
+        )
+    ]
+)
+diagnosis = find_unbounded_ray(weak)
+assert diagnosis.outcome == "unbounded"
+np.testing.assert_allclose(diagnosis.ray, [1e7, 0.0])  # scaled so c'd = -1
+```
+
+The ray is scaled so that $c^T d=-1$, which turns a tiny slope into a
+large but exactly checkable direction. The outcome is one of:
+
+- `"unbounded"`: `ray` is verified and `point` is feasible.
+- `"bounded"`: the dual system has a solution, and `lower_bound` is a
+  valid (not necessarily tight) bound on the optimal value.
+- `"infeasible"`: the ray verifies but the problem has no feasible
+  point, so it is infeasible rather than unbounded.
+- `"inconclusive"`: neither could be established, for instance when
+  the dual solve ends marginally.
+
+The default solver is `PrimalDualSolver`. Its Phase I certifies the
+example's dual infeasible, whereas `HsdSolver` accepts the dual system
+as feasible to its tolerance and so reports `"inconclusive"`. The
+mapping relies on the Farkas multipliers that a certified
+infeasibility verdict carries in `certificate.dual_witness`, in the
+order of the problem's layers.
+
 ## When a solve ends without a descending ray
 
 - **Flat directions.** If a barrier centering step follows a ray
@@ -137,7 +190,9 @@ provide that point.
   ray to find.
 
 A failed line search, a singular Newton system, or a run that reaches
-its iteration limit leaves boundedness unresolved by itself. If
+its iteration limit leaves boundedness unresolved by itself. For a
+linear program, `find_unbounded_ray` can then settle the question
+through the dual. If
 Cvxium returns a witness for a model we expected to be bounded, we
 can inspect which variables move along it and check whether the
 application calls for a missing constraint or cost.

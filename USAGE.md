@@ -799,6 +799,24 @@ assert ray_result.status is SolveStatus.UNBOUNDED
 d = ray_result.certificate.primal_witness  # along (1, 1)
 ```
 
+For a linear program, `find_unbounded_ray(problem)` decides
+boundedness through the dual instead: it solves the dual's feasibility
+system (`problem.make_dual_feasibility()`, one variable per general row
+and equality, one constraint per coordinate without both bounds) and
+maps an infeasibility certificate onto a ray that it verifies against
+the original rows. Its `outcome` is `"unbounded"` (with `ray` and a
+feasible `point`), `"bounded"` (with a `lower_bound`), `"infeasible"`, or
+`"inconclusive"`. It catches descent too slight for the solvers' own
+ray checks.
+
+```python
+from cvxium import find_unbounded_ray
+
+diagnosis = find_unbounded_ray(ray)
+assert diagnosis.outcome == "unbounded"
+np.testing.assert_allclose(diagnosis.ray, [0.5, 0.5])  # scaled so c'd = -1
+```
+
 ## 6. Initialize the barrier parameter to match the problem
 
 Fast solvers come from two things: cheap Newton steps (sections 2

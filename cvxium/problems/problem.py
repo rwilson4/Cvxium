@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from ..linalg.systems import MatrixSystem
     from ..problems.result import SolveResult
     from ..solvers.solver import Solver
+    from .unboundedness import DualFeasibilityProblem
 
 
 class _SubjectToCallable(Protocol):
@@ -618,6 +619,32 @@ class Problem:
             )
             offset += n_c
         return reduce(lambda left, right: left.plus(right), systems)
+
+    def make_dual_feasibility(self) -> DualFeasibilityProblem:
+        """Build the feasibility system of this linear program's dual.
+
+        A feasible linear program is unbounded below exactly when its dual is
+        infeasible, and the Farkas certificate of that infeasibility is a recession ray
+        of this problem. The system has one variable per general inequality row and per
+        equality row, and one constraint per coordinate without both bounds; see
+        ``cvxium.problems.unboundedness`` and ``find_unbounded_ray``, which solves it.
+
+        Returns
+        -------
+         dual : DualFeasibilityProblem
+            The system, with the maps from its solutions and certificates back to this
+            problem.
+
+        Raises
+        ------
+         ValueError
+            When the objective is not linear or some inequality layer is not affine.
+
+        """
+        # Imported lazily: ``unboundedness`` imports this module at top level.
+        from .unboundedness import DualFeasibilityProblem
+
+        return DualFeasibilityProblem.from_problem(self)
 
     def make_phase1(
         self,

@@ -238,6 +238,11 @@ from .problems.result import (
     TwoBlockSolveResult,
     WrongDiagnosticsError,
 )
+from .problems.unboundedness import (
+    DualFeasibilityProblem,
+    UnboundednessDiagnosis,
+    find_unbounded_ray,
+)
 from .saddle.primal_dual_stationarity_solver import (
     PrimalDualStationaritySolver,
 )
@@ -347,6 +352,7 @@ __all__ = [
     "DenseSystem",
     "DiagonalSystem",
     "DirectConstraintLayer",
+    "DualFeasibilityProblem",
     "Duals",
     "EqualityConstrainedNewtonSolver",
     "EqualityConstraintLayer",
@@ -432,11 +438,13 @@ __all__ = [
     "TwoBlockObjective",
     "TwoBlockSolveResult",
     "TwoBlockStationaritySolver",
+    "UnboundednessDiagnosis",
     "UnconstrainedNewtonSolver",
     "WrongDiagnosticsError",
     "ZeroSystem",
     "enable_logging",
     "find_implicit_equalities",
+    "find_unbounded_ray",
     "interpolate_frontier",
     "multiply_arrow_sparsity_pattern",
     "multiply_banded",

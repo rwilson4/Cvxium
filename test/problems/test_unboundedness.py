@@ -1,0 +1,304 @@
+"""Unboundedness through the dual's infeasibility (issue #55)."""
+
+import unittest
+
+import numpy as np
+import scipy.sparse
+from parameterized import parameterized
+
+from cvxium.linalg.systems import DiagonalSystem
+from cvxium.problems.linear_constraints import (
+    BoundsConstraintLayer,
+    EqualityConstraintLayer,
+    LinearInequalityConstraintLayer,
+)
+from cvxium.problems.objective import LinearObjective, QuadraticObjective
+from cvxium.problems.problem import Problem
+from cvxium.problems.result import SolveStatus
+from cvxium.problems.unboundedness import (
+    find_unbounded_ray,
+    verify_ray,
+)
+from cvxium.solvers.barrier_solver import BarrierSolver
+from cvxium.solvers.hsd_solver import HsdSolver
+from cvxium.solvers.primal_dual_solver import PrimalDualSolver
+from cvxium.solvers.solver import Solver
+
+_SOLVERS = [(PrimalDualSolver,), (HsdSolver,), (BarrierSolver,)]
+
+
+def _weak_descent(eps: float, as_rows: bool) -> Problem:
+    """minimize -eps w_0 + w_1 over w_0 >= 0, 0 <= w_1 <= 1: unbounded along e_0."""
+    c = np.array([-eps, 1.0])
+    if as_rows:
+        G = np.array([[-1.0, 0.0], [0.0, -1.0], [0.0, 1.0]])
+        layer = LinearInequalityConstraintLayer(G, cu=np.array([0.0, 0.0, 1.0]))
+        return Problem.minimize(LinearObjective(c)).subject_to(ineq=[layer])
+    bounds = BoundsConstraintLayer(lb=[0.0, 0.0], ub=[np.inf, 1.0])
+    return Problem.minimize(LinearObjective(c)).subject_to(ineq=[bounds])
+
+
+class DualFeasibilityProblemTest(unittest.TestCase):
+    """The compressed dual system and its maps."""
+
+    def test_coordinates_are_classified_by_their_bounds(self) -> None:
+        problem = Problem.minimize(LinearObjective(np.ones(4))).subject_to(
+            eq=EqualityConstraintLayer(np.ones((1, 4)), np.array([1.0])),
+            ineq=[
+                BoundsConstraintLayer(
+                    lb=[0.0, -np.inf, 0.0, -np.inf], ub=[np.inf, 2.0, 1.0, np.inf]
+                ),
+                LinearInequalityConstraintLayer(
+                    np.array([[1.0, 1.0, 0.0, 0.0]]), cu=np.array([3.0])
+                ),
+            ],
+        )
+        dual = problem.make_dual_feasibility()
+        np.testing.assert_array_equal(dual.lower_only, [0])
+        np.testing.assert_array_equal(dual.upper_only, [1])
+        np.testing.assert_array_equal(dual.free, [3])
+        self.assertEqual(dual.num_general_rows, 1)
+        assert dual.problem is not None
+        # y = [lambda; nu]: one general row and one equality.
+        self.assertEqual(dual.problem.dimension, 2)
+        # lambda >= 0, then the lower-only row, then the upper-only row.
+        self.assertEqual(len(dual.problem.ineq), 3)
+        assert dual.problem.eq is not None
+        self.assertEqual(np.asarray(dual.problem.eq.A).shape, (1, 2))
+
+    def test_a_fully_boxed_problem_has_no_dual_constraints(self) -> None:
+        problem = Problem.minimize(LinearObjective(np.array([-1.0, 1.0])))
+        problem = problem.subject_to(
+            ineq=[BoundsConstraintLayer(lb=np.zeros(2), ub=np.ones(2))]
+        )
+        dual = problem.make_dual_feasibility()
+        self.assertIsNone(dual.problem)
+        self.assertEqual(find_unbounded_ray(problem).outcome, "bounded")
+        self.assertEqual(find_unbounded_ray(problem).lower_bound, -1.0)
+
+    def test_rejects_a_nonlinear_objective(self) -> None:
+        problem = Problem.minimize(
+            QuadraticObjective(np.zeros(2), DiagonalSystem(np.ones(2)))
+        )
+        problem = problem.subject_to(ineq=[BoundsConstraintLayer(lb=np.zeros(2))])
+        with self.assertRaises(ValueError):
+            problem.make_dual_feasibility()
+
+    def test_verify_ray_rejects_a_direction_that_leaves_the_set(self) -> None:
+        dual = _weak_descent(1.0, as_rows=True).make_dual_feasibility()
+        self.assertIsNone(verify_ray(dual, np.array([1.0, 1.0])))  # w_1 <= 1
+        self.assertIsNone(verify_ray(dual, np.array([-1.0, 0.0])))  # w_0 >= 0
+        self.assertIsNone(verify_ray(dual, np.array([0.0, -1.0])))  # w_1 >= 0
+        ray = verify_ray(dual, np.array([2.0, 0.0]))
+        assert ray is not None
+        self.assertAlmostEqual(float(dual.c @ ray), -1.0)
+
+
+class FindUnboundedRayTest(unittest.TestCase):
+    """``find_unbounded_ray`` on the cases of issue #55."""
+
+    @parameterized.expand([(1e-7,), (1e-4,), (1.0,)])
+    def test_weak_descent_on_bounds(self, eps: float) -> None:
+        # No general rows: the dual has no variables, and r = c is checked directly.
+        diagnosis = find_unbounded_ray(_weak_descent(eps, as_rows=False))
+        self.assertEqual(diagnosis.outcome, "unbounded")
+        assert diagnosis.ray is not None
+        np.testing.assert_allclose(diagnosis.ray, [1.0 / eps, 0.0])
+
+    @parameterized.expand([(1e-7,), (1e-4,), (1.0,)])
+    def test_weak_descent_on_rows(self, eps: float) -> None:
+        # The default solver's Phase I certifies the dual infeasible even when the
+        # margin, eps, is below the solve tolerance.
+        problem = _weak_descent(eps, as_rows=True)
+        diagnosis = find_unbounded_ray(problem, x0=np.array([0.5, 0.5]))
+        self.assertEqual(diagnosis.outcome, "unbounded")
+        assert diagnosis.ray is not None and diagnosis.point is not None
+        np.testing.assert_allclose(diagnosis.ray, [1.0 / eps, 0.0], rtol=1e-9)
+        self.assertTrue(problem.is_feasible(diagnosis.point))
+
+    @parameterized.expand(_SOLVERS)
+    def test_unbounded_along_a_mixed_ray(self, solver_type: type[Solver]) -> None:
+        # w >= 0 and w_0 - w_1 <= 1 with c = (-1, -1): every d >= 0 with
+        # d_0 <= d_1 descends.
+        problem = Problem.minimize(LinearObjective(np.array([-1.0, -1.0])))
+        problem = problem.subject_to(
+            ineq=[
+                BoundsConstraintLayer(lb=np.zeros(2)),
+                LinearInequalityConstraintLayer(
+                    np.array([[1.0, -1.0]]), cu=np.array([1.0])
+                ),
+            ]
+        )
+        diagnosis = find_unbounded_ray(problem, solver=solver_type())
+        self.assertEqual(diagnosis.outcome, "unbounded")
+        d = diagnosis.ray
+        assert d is not None
+        self.assertGreaterEqual(float(d.min()), 0.0)
+        self.assertLessEqual(float(d[0] - d[1]), 1e-12)
+        self.assertAlmostEqual(float(np.array([-1.0, -1.0]) @ d), -1.0)
+
+    @parameterized.expand(_SOLVERS)
+    def test_bounded_lp_gives_a_valid_lower_bound(
+        self, solver_type: type[Solver]
+    ) -> None:
+        # minimize w_0 + w_1 over w >= 0, w_0 + w_1 >= 1: p* = 1.
+        problem = Problem.minimize(LinearObjective(np.array([1.0, 1.0])))
+        problem = problem.subject_to(
+            ineq=[
+                BoundsConstraintLayer(lb=np.zeros(2)),
+                LinearInequalityConstraintLayer(
+                    np.array([[1.0, 1.0]]), cl=np.array([1.0])
+                ),
+            ]
+        )
+        diagnosis = find_unbounded_ray(problem, solver=solver_type())
+        self.assertEqual(diagnosis.outcome, "bounded")
+        assert diagnosis.lower_bound is not None
+        self.assertLessEqual(diagnosis.lower_bound, 1.0 + 1e-12)
+        self.assertIsNone(diagnosis.ray)
+
+    @parameterized.expand(_SOLVERS)
+    def test_infeasible_primal_is_not_unbounded(
+        self, solver_type: type[Solver]
+    ) -> None:
+        # The descending ray (1, 1) exists, but w_0 - w_1 >= 1 and <= -1 cannot
+        # both hold: dual infeasibility alone must not give "unbounded".
+        problem = Problem.minimize(LinearObjective(np.array([-1.0, -1.0])))
+        problem = problem.subject_to(
+            ineq=[
+                BoundsConstraintLayer(lb=np.zeros(2)),
+                LinearInequalityConstraintLayer(
+                    np.array([[1.0, -1.0]]), cl=np.array([1.0])
+                ),
+                LinearInequalityConstraintLayer(
+                    np.array([[1.0, -1.0]]), cu=np.array([-1.0])
+                ),
+            ]
+        )
+        diagnosis = find_unbounded_ray(problem, solver=solver_type())
+        self.assertEqual(diagnosis.outcome, "infeasible")
+        self.assertIsNone(diagnosis.point)
+
+    @parameterized.expand(_SOLVERS)
+    def test_free_coordinates_with_an_equality(self, solver_type: type[Solver]) -> None:
+        # minimize w_0 - w_1 subject to w_0 + w_1 = 1, w_0 <= 5, both free:
+        # unbounded along (-1, 1).
+        problem = Problem.minimize(LinearObjective(np.array([1.0, -1.0])))
+        problem = problem.subject_to(
+            eq=EqualityConstraintLayer(np.array([[1.0, 1.0]]), np.array([1.0])),
+            ineq=[
+                LinearInequalityConstraintLayer(
+                    np.array([[1.0, 0.0]]), cu=np.array([5.0])
+                )
+            ],
+        )
+        diagnosis = find_unbounded_ray(problem, solver=solver_type())
+        self.assertEqual(diagnosis.outcome, "unbounded")
+        np.testing.assert_allclose(none(diagnosis.ray), [-0.5, 0.5], rtol=1e-9)
+
+    @parameterized.expand(_SOLVERS)
+    def test_free_lineality_space_is_bounded(self, solver_type: type[Solver]) -> None:
+        # w_1 is free but costs nothing: a lineality direction, not a descent.
+        problem = Problem.minimize(LinearObjective(np.array([1.0, 0.0])))
+        problem = problem.subject_to(
+            ineq=[
+                BoundsConstraintLayer(lb=[0.0, -np.inf]),
+                LinearInequalityConstraintLayer(
+                    np.array([[1.0, 0.0]]), cu=np.array([3.0])
+                ),
+            ]
+        )
+        diagnosis = find_unbounded_ray(problem, solver=solver_type())
+        self.assertEqual(diagnosis.outcome, "bounded")
+        assert diagnosis.lower_bound is not None
+        self.assertLessEqual(diagnosis.lower_bound, 1e-9)
+
+    def test_equality_only_dual_takes_the_least_squares_ray(self) -> None:
+        # No general rows, an equality, both coordinates free: the dual system is
+        # [1 1]^T nu = -c, infeasible for c = (1, -1).
+        problem = Problem(
+            obj=LinearObjective(np.array([1.0, -1.0])),
+            eq=EqualityConstraintLayer(np.array([[1.0, 1.0]]), np.array([1.0])),
+        )
+        dual = problem.make_dual_feasibility()
+        assert dual.problem is not None
+        self.assertEqual(dual.problem.ineq, [])
+        diagnosis = find_unbounded_ray(problem)
+        self.assertEqual(diagnosis.outcome, "unbounded")
+        np.testing.assert_allclose(none(diagnosis.ray), [-0.5, 0.5], rtol=1e-9)
+
+
+class SparseUnboundedTest(unittest.TestCase):
+    """Many coordinates, few general rows: the dual system is small."""
+
+    @parameterized.expand([(PrimalDualSolver,), (HsdSolver,)])
+    def test_a_coordinate_no_row_touches(self, solver_type: type[Solver]) -> None:
+        # Of 2,000 coordinates, 200 are bounded only below and the rest are boxed;
+        # every row pushes the open coordinates up, so only coordinate j, which no
+        # row touches and whose cost is -1e-6, descends. Its dual row is 0 >= 1e-6,
+        # so the Farkas certificate rests on a row that vanishes identically.
+        rng = np.random.default_rng(0)
+        M, m = 2000, 20
+        G = scipy.sparse.random(m, M, density=0.05, random_state=1, format="csc")
+        G.data = np.abs(G.data)
+        ub = np.ones(M)
+        open_idx = rng.choice(M, 200, replace=False)
+        ub[open_idx] = np.inf
+        j = int(open_idx[0])
+        G[:, j] = 0.0
+        G = G.tocsr()
+        G.eliminate_zeros()
+        c = rng.uniform(0.1, 1.0, M)
+        c[j] = -1e-6
+        h = np.asarray(G.sum(axis=1)).ravel() + 1.0
+        problem = Problem.minimize(LinearObjective(c)).subject_to(
+            ineq=[
+                BoundsConstraintLayer(lb=np.zeros(M), ub=ub),
+                LinearInequalityConstraintLayer(G, cu=h),
+            ]
+        )
+        dual = problem.make_dual_feasibility()
+        assert dual.problem is not None
+        self.assertEqual(dual.problem.dimension, m)
+        diagnosis = find_unbounded_ray(
+            problem, solver=solver_type(), x0=np.full(M, 0.5)
+        )
+        self.assertEqual(diagnosis.outcome, "unbounded")
+        # Any nonnegative combination of rays with negative total slope is a ray
+        # (coordinates no row touches may join e_j), so check the conditions.
+        d = none(diagnosis.ray)
+        self.assertGreater(d[j], 0.0)
+        self.assertGreaterEqual(float(d.min()), 0.0)
+        np.testing.assert_array_equal(d[ub < np.inf], 0.0)
+        self.assertLessEqual(float(np.max(G @ d)), 1e-12)
+        self.assertAlmostEqual(float(c @ d), -1.0)
+
+
+class HsdCertificatePrecedenceTest(unittest.TestCase):
+    """A verified HSD certificate is not replaced by an earlier soft iterate."""
+
+    def test_nearly_feasible_system_keeps_its_certificate(self) -> None:
+        # The dual feasibility system of minimize -1e-4 w_0 + w_1 over w >= 0,
+        # w_1 <= 1 (rows, not bounds): infeasible by 1e-4, so an early iterate
+        # meets the soft tolerance before τ collapses onto a certificate.
+        G = np.array([[-1.0, 0.0], [0.0, -1.0], [0.0, 1.0]])
+        problem = Problem.minimize(LinearObjective(np.array([-1e-4, 1.0])))
+        problem = problem.subject_to(
+            ineq=[LinearInequalityConstraintLayer(G, cu=np.array([0.0, 0.0, 1.0]))]
+        )
+        dual = problem.make_dual_feasibility().problem
+        assert dual is not None
+        result = HsdSolver().solve(dual)
+        self.assertIs(result.status, SolveStatus.INFEASIBLE)
+        assert result.certificate is not None
+        self.assertEqual(result.certificate.kind, "infeasible")
+
+
+def none(x: np.ndarray | None) -> np.ndarray:
+    """Narrow an optional array for an assertion."""
+    assert x is not None
+    return x
+
+
+if __name__ == "__main__":
+    unittest.main()
