@@ -724,7 +724,13 @@ A solve with no feasible point raises `ProblemCertifiablyInfeasibleError`
 when the Phase I dual proves infeasibility, or
 `ProblemMarginallyFeasibleError` when no strictly feasible point could
 be found but infeasibility could not be certified (both subclass
-`ProblemInfeasibleError`). Each carries the best-effort `result`.
+`ProblemInfeasibleError`). Each carries the best-effort `result`. A
+certified verdict also carries Farkas multipliers for the problem's
+layers in `result.certificate.dual_witness` (and the equality
+multipliers in `result.equality_multipliers`), the same certificate
+`HsdSolver` returns in an `INFEASIBLE` result. For affine layers the
+multipliers are checked against the rows first, so a verdict whose
+multipliers cannot be restated carries none.
 Passing `on_infeasible="continue"` to `solve` makes `BarrierSolver`
 drive Phase I to its optimum before raising, so that `result` holds the
 least-infeasible point; the other solvers raise `NotImplementedError`

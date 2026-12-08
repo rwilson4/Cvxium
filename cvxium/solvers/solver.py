@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import scipy.sparse
+import scipy.sparse.linalg
 
 from .._typing import none_throws
 from ..exceptions import (
@@ -38,18 +39,21 @@ from ..linalg.numerical_helpers import (
 )
 from ..linalg.systems import DiagonalSystem
 from ..problems.constraint_layers import (
+    ConstraintLayer,
     DirectConstraintLayer,
 )
 from ..problems.linear_constraints import (
     EqualityConstraintLayer,
     LinearInequalityConstraintLayer,
 )
+from ..problems.presolve import _affine_form
 from ..problems.problem import (
     OnInfeasible,
     Problem,
 )
 from ..problems.result import (
     BarrierDiagnostics,
+    InfeasibilityCertificate,
     ObjectiveOutcome,
     SolveResult,
     SolveStatus,
@@ -61,6 +65,11 @@ from ..solvers.optimization import (
     _certifies_infeasibility,
     _configure_verbose_logging,
     _duals_from,
+)
+from ..solvers.phase1 import (
+    LiftedConstraintLayer,
+    _SlackActiveLayer,
+    _SlackUpperBoundLayer,
 )
 from ..solvers.settings import (
     OptimizationSettings,
@@ -107,6 +116,255 @@ def _follows_flat_ray(error: BaseException) -> bool:
             return not cause.unbounded
         cause = cause.__cause__
     return False
+
+
+_FARKAS_RTOL: float = 1e-6
+"""Relative stationarity tolerance for an affine Farkas certificate.
+
+A mapped certificate (λ, ν) for affine layers G w ≤ h and A w = b is kept when
+v = hᵀ λ + bᵀ ν < 0 and the residual r = Gᵀ λ + Aᵀ ν has ‖r‖∞ at most this
+fraction of max(‖|G|ᵀ λ + |A|ᵀ |ν|‖∞, |v|) (see ``_affine_farkas``). Since
+λᵀ (G w - h) + νᵀ (A w - b) = rᵀ w - v, such a certificate proves that no feasible
+w has ‖w‖₁ < |v| / ‖r‖∞: far outside the region of interest when r is at this
+level. Taking |v| into the scale admits certificates carried by rows that vanish
+identically (0 ≤ -1, say), whose cancelling magnitudes are all zero.
+"""
+
+
+_FARKAS_NOISE: float = 1e-9
+"""Multipliers below this fraction of the largest are also tried at zero.
+
+See ``_affine_farkas``: an interior-point iterate leaves every multiplier positive,
+and the smallest are noise rather than part of the certificate.
+"""
+
+
+def _farkas_certificate(
+    result: SolveResult,
+    source: Problem,
+    target: Problem,
+    direct_active: ConstraintLayer | None = None,
+) -> SolveResult:
+    """Attach a Farkas certificate over ``target``'s layers to an infeasibility result.
+
+    The certificate follows ``HsdSolver``'s convention: ``certificate.dual_witness``
+    holds nonnegative multipliers λ for the rows of ``target.ineq``, concatenated in
+    layer order, and ``duals`` holds λ and the equality multipliers ν. For convex
+    layers f_i and equality rows A w = b they prove infeasibility through
+       inf_w  λᵀ f(w) + νᵀ (A w - b) > 0.
+    The result's multipliers belong to ``source``, a problem whose layers are
+    ``target``'s own or wrap them:
+    - When ``result`` already carries an infeasibility certificate (raised by a
+      deeper level of the feasibility cascade), its λ is remapped by layer identity.
+    - Otherwise ``result.duals`` holds the raw multipliers of ``source``, a Phase I
+      problem. Its lifted background layers and its relaxed active layer map onto the
+      layers they wrap. The slack bound s ≤ s_max is dropped: s-stationarity gives
+      Σ λ_active = 1 + μ, so the Phase I dual value is inf_w (λᵀ f + νᵀ (A w - b))
+      - μ s_max, and s_max > 0 (the seed violates the active layer) makes the
+      remaining Lagrangian positive whenever the dual value is. A direct-form Phase
+      I minimizes ``direct_active`` itself, which takes multiplier 1.
+    Any other layer of ``source`` (the box of a boxed retry, say) is not one of
+    ``target``'s. When ``target`` is all affine its multipliers are dropped and the
+    check below decides whether the rest still proves ``target`` infeasible, so a
+    box that took no part in the verdict does not void it; otherwise the layer leaves
+    ``result`` without a certificate. When every layer of ``target`` is affine the
+    certificate is also checked against the rows
+    (``_FARKAS_RTOL``), after the stationarity correction of ``_affine_farkas``,
+    and dropped if it fails.
+
+    Parameters
+    ----------
+     result : SolveResult
+        The result an infeasibility error carries.
+     source : Problem
+        The problem whose multipliers ``result`` holds.
+     target : Problem
+        The problem the certificate should speak for.
+     direct_active : ConstraintLayer | None
+        The active layer of a direct-form Phase I, whose value was the objective; only
+        used with raw multipliers.
+
+    Returns
+    -------
+     result : SolveResult
+        ``result`` with the certificate, its multipliers as ``duals`` and its solution
+        truncated to ``target``'s dimension; ``result`` unchanged when no certificate
+        could be formed.
+
+    """
+    certificate = result.certificate
+    duals = result.duals
+    raw = certificate is None
+    if certificate is not None:
+        if certificate.kind != "infeasible" or certificate.dual_witness is None:
+            return result
+        lmbda_src = np.asarray(certificate.dual_witness, dtype=np.float64)
+    elif duals is not None and duals.inequality_multipliers is not None:
+        lmbda_src = np.asarray(duals.inequality_multipliers, dtype=np.float64)
+    else:
+        return result
+    nu_src = (
+        np.zeros(0)
+        if duals is None or duals.equality_multipliers is None
+        else np.asarray(duals.equality_multipliers, dtype=np.float64)
+    )
+    counts = [layer.num_constraints(source.dimension) for layer in source.ineq]
+    if sum(counts) != lmbda_src.size:
+        return result
+    index = {id(layer): k for k, layer in enumerate(target.ineq)}
+    parts = [np.zeros(layer.num_constraints(target.dimension)) for layer in target.ineq]
+    offset = 0
+    for layer, count in zip(source.ineq, counts, strict=True):
+        segment = lmbda_src[offset : offset + count]
+        offset += count
+        base: ConstraintLayer = layer
+        if raw and isinstance(layer, LiftedConstraintLayer | _SlackActiveLayer):
+            base = layer._base
+        k = index.get(id(base))
+        if k is None:
+            if raw and isinstance(layer, _SlackUpperBoundLayer):
+                continue
+            if not _all_affine(target):
+                return result
+            # A layer of the Phase I problem alone, such as the box of a boxed
+            # retry: its multipliers are dropped, and the affine check below decides
+            # whether what remains still proves ``target`` infeasible.
+            continue
+        if parts[k].size != count:
+            return result
+        parts[k] = parts[k] + segment
+    if raw and direct_active is not None:
+        k_active = index.get(id(direct_active))
+        if k_active is None or parts[k_active].size != 1:
+            return result
+        parts[k_active] = parts[k_active] + 1.0
+    lmbda = np.maximum(np.concatenate(parts) if parts else np.zeros(0), 0.0)
+    if target.eq is None:
+        nu = np.zeros(0)
+    elif nu_src.size == target.eq.b.size:
+        nu = nu_src
+    elif source.eq is None:
+        nu = np.zeros(target.eq.b.size)
+    else:
+        return result
+    checked = _affine_farkas(target, lmbda, nu) if lmbda.any() else None
+    if checked is None:
+        return result
+    lmbda, nu = checked
+    return replace(
+        result,
+        solution=np.asarray(result.solution)[: target.dimension],
+        certificate=InfeasibilityCertificate(kind="infeasible", dual_witness=lmbda),
+        duals=_duals_from(nu, lmbda),
+    )
+
+
+def _all_affine(problem: Problem) -> bool:
+    """Whether every inequality layer of the problem has an affine form.
+
+    Parameters
+    ----------
+     problem : Problem
+        The problem.
+
+    Returns
+    -------
+     affine : bool
+        True when ``_affine_form`` writes every layer as G w ≤ h.
+
+    """
+    M = problem.dimension
+    return all(_affine_form(layer, M) is not None for layer in problem.ineq)
+
+
+def _affine_farkas(
+    problem: Problem,
+    lmbda: npt.NDArray[np.float64],
+    nu: npt.NDArray[np.float64],
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None:
+    """Check, and if need be correct, an affine Farkas certificate (λ, ν).
+
+    For affine layers G w ≤ h and A w = b, nonnegative (λ, ν) prove infeasibility when
+    Gᵀ λ + Aᵀ ν = 0 and hᵀ λ + bᵀ ν < 0. Interior-point multipliers are stationary
+    only to the centering error; the barrier's dual bound corrects them first
+    (``_BarrierAdapter._corrected_dual``) but reports the uncorrected ones. The same
+    correction is applied here: the smallest change δλ = Λ^{1/2} z, δν in the norm
+    ‖z‖² + ‖δν‖² that cancels the residual r, found by LSQR on
+       Gᵀ Λ^{1/2} z + Aᵀ δν = -r,
+    which leaves zero multipliers at zero and changes each λ_i in proportion to its
+    size. The corrected λ is clamped at zero and the conditions are rechecked. Each
+    step is tried on λ as given and on λ with the entries below ``_FARKAS_NOISE`` of
+    the largest set to zero.
+
+    Parameters
+    ----------
+     problem : Problem
+        The feasibility problem.
+     lmbda : npt.NDArray[np.float64]
+        Nonnegative multipliers for the rows of ``problem.ineq``, in layer order.
+     nu : npt.NDArray[np.float64]
+        Equality multipliers (empty without an equality layer).
+
+    Returns
+    -------
+     certificate : tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None
+        (λ, ν), corrected when needed, that satisfy the conditions to
+        ``_FARKAS_RTOL`` (of the magnitudes they cancel, or of |hᵀ λ + bᵀ ν| when
+        larger); the inputs unchanged when
+        some layer is not affine, which this check cannot examine; ``None`` when no
+        correction passes.
+
+    """
+    M = problem.dimension
+    forms = [_affine_form(layer, M) for layer in problem.ineq]
+    if any(form is None for form in forms):
+        return lmbda, nu
+    G = scipy.sparse.vstack([none_throws(form)[0] for form in forms], format="csr")
+    h = np.concatenate([none_throws(form)[1] for form in forms])
+    A = None if problem.eq is None else scipy.sparse.csr_matrix(problem.eq.A)
+    b = None if problem.eq is None else np.asarray(problem.eq.b, dtype=np.float64)
+
+    def residual(
+        lm: npt.NDArray[np.float64], n: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        r = np.asarray(G.T @ lm).ravel()
+        if A is not None:
+            r = r + np.asarray(A.T @ n).ravel()
+        return r
+
+    def holds(lm: npt.NDArray[np.float64], n: npt.NDArray[np.float64]) -> bool:
+        scale = np.asarray(abs(G).T @ lm).ravel()
+        value = float(h @ lm)
+        if A is not None and b is not None:
+            scale = scale + np.asarray(abs(A).T @ np.abs(n)).ravel()
+            value += float(b @ n)
+        size = max(float(np.max(scale, initial=0.0)), -value)
+        gap = float(np.max(np.abs(residual(lm, n)), initial=0.0))
+        return value < 0.0 and gap <= _FARKAS_RTOL * size
+
+    # Multipliers far below the largest are centering noise; on rows that cannot
+    # cancel one another (bounds of one sign on one coordinate, say) they leave a
+    # residual that no correction at nonnegative λ removes, so they are also tried
+    # at zero.
+    floor = _FARKAS_NOISE * float(np.max(lmbda, initial=0.0))
+    trimmed = np.where(lmbda < floor, 0.0, lmbda)
+    candidates = [lmbda] if not np.any(trimmed != lmbda) else [lmbda, trimmed]
+    for lm in candidates:
+        if holds(lm, nu):
+            return lm, nu
+    for lm in candidates:
+        root = np.sqrt(lm)
+        K = G.T @ scipy.sparse.diags(root)
+        if A is not None:
+            K = scipy.sparse.hstack([K, A.T], format="csr")
+        step = scipy.sparse.linalg.lsqr(
+            scipy.sparse.csr_matrix(K), -residual(lm, nu), atol=1e-14, btol=1e-14
+        )[0]
+        corrected = np.maximum(lm + root * step[: lm.size], 0.0)
+        corrected_nu = nu + step[lm.size :] if A is not None else nu
+        if holds(corrected, corrected_nu):
+            return corrected, corrected_nu
+    return None
 
 
 def _numerical_breakdown(
@@ -420,14 +678,19 @@ class Solver(ABC):
         background = problem.ineq[:-1]
         background_result: SolveResult | None = None
         if background:
-            background_result = self._solve_feasibility(
-                Problem(
-                    eq=problem.eq,
-                    ineq=background,
-                ),
-                x0,
-                on_infeasible=on_infeasible,
-            )
+            background_problem = Problem(eq=problem.eq, ineq=background)
+            try:
+                background_result = self._solve_feasibility(
+                    background_problem, x0, on_infeasible=on_infeasible
+                )
+            except ProblemCertifiablyInfeasibleError as e:
+                # The background layers alone are infeasible: the same certificate,
+                # with zero multipliers on the active layer, speaks for ``problem``.
+                if e.result.certificate is not None:
+                    e.result = _farkas_certificate(
+                        e.result, background_problem, problem
+                    )
+                raise
             seed = np.asarray(background_result.solution)
         else:
             seed = x0 if x0 is not None else np.zeros(problem.dimension)
@@ -589,11 +852,15 @@ class Solver(ABC):
             solve fails other than with an infeasibility verdict.
          ProblemInfeasibleError
             Propagated from the unboxed solve.
+         ProblemCertifiablyInfeasibleError
+            Propagated from a boxed solve whose certificate, with the box's
+            multipliers dropped, still proves ``problem`` infeasible (an affine
+            problem only; see ``_farkas_certificate``).
          ProblemMarginallyFeasibleError
             Propagated from a boxed solve whose point lies well inside the box, or
-            raised when every boxed solve ends with an infeasibility verdict. (A
-            boxed certificate is not propagated, since the box may be what made the
-            problem infeasible.)
+            raised when every boxed solve ends with an infeasibility verdict. (Any
+            other boxed certificate is not propagated, since the box may be what
+            made the problem infeasible.)
 
         """
         phase1_problem, x0_phase1 = problem.make_phase1(seed)
@@ -622,6 +889,11 @@ class Solver(ABC):
                     raise
                 verdict = e
             except ProblemCertifiablyInfeasibleError as e:
+                if e.result.certificate is not None:
+                    # A certificate restated over ``problem``'s own layers, the box's
+                    # multipliers dropped, and checked against its rows: the box
+                    # did not make the problem infeasible.
+                    raise
                 verdict = e
             except ProblemInfeasibleError:
                 pass
@@ -823,8 +1095,26 @@ class Solver(ABC):
                     n_iterations=0,
                 ),
             )
+        # The active layer of a direct-form Phase I is the objective itself.
+        direct_active = None if slack_form else problem.ineq[-1]
         try:
             result = self.solve(transformed, x0_phase1, on_infeasible=on_infeasible)
+        except ProblemCertifiablyInfeasibleError as e:
+            # Raised inside the solve: by the engine's own dual test on this Phase
+            # I, or by a deeper level of the cascade, whose certificate (if any) is
+            # remapped by layer. A slack-form start is feasible by construction, so
+            # there a verdict without one is this Phase I's and its raw multipliers
+            # are read as such. A direct-form solve seeds its background layers
+            # first, so there a verdict without a certificate may be theirs, and its
+            # multipliers are not reinterpreted.
+            if slack_form or e.result.certificate is not None:
+                e.result = _farkas_certificate(
+                    e.result,
+                    transformed,
+                    problem,
+                    direct_active=direct_active,
+                )
+            raise
         except (
             NewtonStepError,
             BacktrackingLineSearchError,
@@ -911,7 +1201,9 @@ class Solver(ABC):
                         "feasible for the original problem; the problem is "
                         f"infeasible (Phase I dual value: {dual_value:.3e} > 0)."
                     ),
-                    result=result,
+                    result=_farkas_certificate(
+                        result, transformed, problem, direct_active=direct_active
+                    ),
                 )
             raise ProblemMarginallyFeasibleError(
                 message=(
