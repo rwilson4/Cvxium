@@ -1132,6 +1132,10 @@ def _pd_solveresult(
     """
     certificate = None
     result_status = _legacy_solve_status(status)
+    if not np.isfinite(dual_value):
+        # Without a finite dual value nothing bounds the gap to the optimum; the
+        # surrogate gap measures centering, not suboptimality (issue #55).
+        suboptimality = float("inf")
     if direction is not None:
         result_status = SolveStatus.UNBOUNDED
         certificate = InfeasibilityCertificate(

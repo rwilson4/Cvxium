@@ -2949,6 +2949,33 @@ class WideLowRankUpdateTest(unittest.TestCase):
             isinstance(system._prep, systems_module._StackedDiagonalFactor), direct
         )
 
+    @parameterized.expand([("zero_base", 0), ("partly_zero_base", 4)])
+    def test_a_semidefinite_base_with_a_wide_update_is_factored_directly(
+        self, _name: str, positive: int
+    ) -> None:
+        # Issue #55: Phase I of a dual system with 25 variables and 80,000 rows put
+        # a p × p capacitance matrix, p = 80,000, in the semidefinite-base path.
+        rng = np.random.default_rng(4)
+        n, p = 12, 400
+        eta = np.r_[np.full(positive, 3.0), np.zeros(n - positive)]
+        kappa = rng.standard_normal((n, p))
+        d = 10.0 ** rng.uniform(-8, 8, p)
+        system = LowRankUpdatedSystem(DiagonalSystem(eta), kappa, d)
+        b = rng.standard_normal(n)
+        x = system.solve(b)
+        self.assertIsInstance(system._prep, systems_module._StackedDiagonalFactor)
+        H = np.diag(eta) + (kappa * d) @ kappa.T
+        np.testing.assert_allclose(H @ x, b, rtol=1e-6, atol=1e-9 * np.abs(b).max())
+        self.assertTrue(system.is_positive_definite())
+
+    def test_a_rank_deficient_wide_update_on_a_zero_base_is_refused(self) -> None:
+        kappa = np.zeros((3, 5))
+        kappa[0] = 1.0
+        system = LowRankUpdatedSystem(DiagonalSystem(np.zeros(3)), kappa, None)
+        with self.assertRaises(NewtonStepError):
+            system.solve(np.ones(3))
+        self.assertFalse(system.is_positive_definite())
+
 
 class SingularDenseBaseLowRankUpdateTest(unittest.TestCase):
     """A low-rank update on a singular dense base is folded into it (#61).

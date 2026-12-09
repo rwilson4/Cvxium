@@ -389,6 +389,19 @@ class SolveCertifiesUnboundedTest(unittest.TestCase):
                 certify_unbounded=False,
             )
 
+    def test_no_finite_dual_value_bounds_nothing(self) -> None:
+        # PD stops short on the weak descent; its dual value is -inf, so its
+        # suboptimality cannot be the (finite) surrogate gap.
+        problem = _weak_descent(1e-7, as_rows=False)
+        result = problem.solve(
+            solver=PrimalDualSolver(),
+            x0=np.array([0.5, 0.5]),
+            certify_unbounded=False,
+        )
+        objective = none_throws(result.objective)
+        self.assertEqual(objective.dual_value, -np.inf)
+        self.assertEqual(objective.suboptimality, np.inf)
+
     def test_unbounded_above_when_maximizing(self) -> None:
         problem = Problem.maximize(LinearObjective(np.array([1e-7, -1.0])))
         problem = problem.subject_to(
@@ -597,6 +610,67 @@ class QuadraticConstraintTest(unittest.TestCase):
         y = np.array([1.0, 0.0])  # min y over x² <= y: λ = 1 bounds it by 0
         self.assertEqual(dual.lower_bound(y), (0.0, 0.0))
         self.assertFalse(dual.zero_weight_curvature(y))
+
+
+def _many_free(unbounded: str) -> tuple[Problem, npt.NDArray[np.float64]]:
+    """200 free coordinates, 100 nonnegative ones, 3 sparse rows and 2 equalities.
+
+    ``unbounded`` is "no" (c is in the dual cone), "one_sided" (a nonnegative
+    coordinate no row touches has cost -1e-6) or "free" (a free coordinate no row
+    touches has cost 1e-6, so the ray moves it alone).
+    """
+    rng = np.random.default_rng(3)
+    M, n_free, m, p = 300, 200, 3, 2
+    G = rng.standard_normal((m, M))
+    A = rng.standard_normal((p, M))
+    lb = np.r_[np.full(n_free, -np.inf), np.zeros(M - n_free)]
+    slack = np.r_[np.zeros(n_free), rng.random(M - n_free)]
+    c = -(G.T @ rng.random(m)) - A.T @ rng.standard_normal(p) + slack
+    if unbounded != "no":
+        j = M - 1 if unbounded == "one_sided" else 0
+        G[:, j] = 0.0
+        A[:, j] = 0.0
+        c[j] = -1e-6 if unbounded == "one_sided" else 1e-6
+    x0 = np.r_[np.zeros(n_free), np.ones(M - n_free)]
+    problem = Problem.minimize(LinearObjective(c)).subject_to(
+        ineq=[
+            BoundsConstraintLayer(lb=lb),
+            LinearInequalityConstraintLayer(G, cu=G @ x0 + 1.0),
+        ],
+        eq=EqualityConstraintLayer(A, A @ x0),
+    )
+    return problem, x0
+
+
+class ManyFreeCoordinatesTest(unittest.TestCase):
+    """The free coordinates' rows are reduced to at most m + p independent ones."""
+
+    def test_the_equality_block_has_independent_rows(self) -> None:
+        problem, _ = _many_free("no")
+        dual = problem.make_dual_feasibility()
+        eq = none_throws(none_throws(dual.problem).eq)
+        self.assertLessEqual(eq.A.shape[0], 5)
+        self.assertEqual(eq.A.shape[1], 5)
+
+    @parameterized.expand(
+        [
+            ("no", "bounded"),
+            ("one_sided", "unbounded"),
+            ("free", "unbounded"),
+        ]
+    )
+    def test_verdicts(self, kind: str, outcome: str) -> None:
+        problem, x0 = _many_free(kind)
+        for solver in (PrimalDualSolver(), HsdSolver()):
+            diagnosis = find_unbounded_ray(problem, solver=solver, x0=x0)
+            self.assertEqual(diagnosis.outcome, outcome, diagnosis.message)
+        if outcome == "unbounded":
+            # Rays are not unique; the planted coordinate must move the right way.
+            ray = none(diagnosis.ray)
+            if kind == "free":
+                self.assertLess(ray[0], 0.0)
+            else:
+                self.assertGreater(ray[299], 0.0)
 
 
 if __name__ == "__main__":

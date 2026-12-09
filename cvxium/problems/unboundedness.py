@@ -121,6 +121,17 @@ _DENSE_EQUALITY_ENTRIES: int = 1_000_000
 for the solvers with a sparse KKT path.
 """
 
+_FREE_ROWS_COLUMNS: int = 4_000
+"""Most dual variables for which ``_reduce_free_rows`` forms the n_y × n_y Gram matrix."""
+
+_FREE_ROWS_RTOL: float = 1e-13
+"""Smallest eigenvalue of D_Fᵀ D_F, relative to the largest, kept as a direction.
+
+The eigenvalues are squared singular values, so this keeps singular values above about
+3e-7 of the largest; dropping a nearly dependent direction can only make the dual
+system easier to satisfy, and its verdicts are checked on the original data.
+"""
+
 _DENSE_HESSIAN_DIMENSION: int = 2_000
 """Largest order of an unstructured Hessian that ``_hessian_pieces`` multiplies out.
 
@@ -354,6 +365,55 @@ def _nullspace_rows(
     return N, W, tuple(segments)
 
 
+def _reduce_free_rows(
+    D_free: scipy.sparse.csr_matrix, c_free: npt.NDArray[np.float64]
+) -> (
+    tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]
+    | None
+):
+    """Replace the free coordinates' equations D_F y = -c_F by independent rows.
+
+    Every free coordinate gives an equation, but at most rank(D_F) ≤ n_y of them are
+    independent; carried as they are, n_free rows over n_y dual variables make the
+    solvers' KKT systems n_free wide (issue #55: 10,000 free coordinates over 25
+    variables). With the eigendecomposition D_Fᵀ D_F = V Λ Vᵀ, restricted to its k
+    eigenvalues above ``_FREE_ROWS_RTOL`` of the largest, U = D_F V Λ^(-1/2) is an
+    orthonormal basis of range(D_F), and Uᵀ (D_F y + c_F) = 0 reads
+       Λ^(1/2) Vᵀ y = -Λ^(-1/2) Vᵀ D_Fᵀ c_F,
+    k rows. It is equivalent to D_F y = -c_F when c_F lies in range(D_F); the part of
+    c_F outside it is itself a descending ray, which ``least_squares_ray`` finds and
+    ``_diagnose`` tries first. Nothing here is trusted: a ray is verified on the
+    original rows and a bound carries the original residual.
+
+    Parameters
+    ----------
+     D_free : scipy.sparse.csr_matrix
+        The free coordinates' rows of D, n_free × n_y.
+     c_free : npt.NDArray[np.float64]
+        Their costs.
+
+    Returns
+    -------
+     reduced : tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]] | None
+        (E, rhs, Z): the k × n_y rows Λ^(1/2) Vᵀ, their right-hand side, and the map
+        Z = V Λ^(-1/2) with U = D_F Z; ``None`` when n_y exceeds
+        ``_FREE_ROWS_COLUMNS`` and the rows stay as they are.
+
+    """
+    n_y = D_free.shape[1]
+    if n_y > _FREE_ROWS_COLUMNS:
+        return None
+    gram = np.asarray((D_free.T @ D_free).toarray(), dtype=np.float64)
+    values, vectors = np.linalg.eigh(gram)
+    top = float(np.max(values, initial=0.0))
+    keep = values > _FREE_ROWS_RTOL * top if top > 0.0 else np.zeros(n_y, dtype=bool)
+    root = np.sqrt(values[keep])
+    V = vectors[:, keep]
+    E = root[:, None] * V.T
+    rhs = -(V.T @ np.asarray(D_free.T @ c_free).ravel()) / root
+    return E, rhs, V / root
+
+
 @dataclass(frozen=True, eq=False)
 class DualFeasibilityProblem:
     """The feasibility system of a linear or convex quadratic program's dual.
@@ -421,6 +481,11 @@ class DualFeasibilityProblem:
         λ of the quadratic constraint whose Hessian the segment covers; ``support`` is
         the coordinate support S of that curvature's sparse part, whose rows open
         the segment (the Gram factor's columns follow).
+     free_map : npt.NDArray[np.float64] | None
+        When the free coordinates' equations r_F = 0 were reduced to an equivalent
+        system with independent rows (``_reduce_free_rows``), the n_y × k map Z with
+        U = D_F Z the orthonormal basis of range(D_F) the reduced rows Uᵀ come from;
+        ``None`` when the equality layer holds D_F itself.
 
     """
 
@@ -442,6 +507,7 @@ class DualFeasibilityProblem:
     curved: npt.NDArray[np.intp]
     curvature: npt.NDArray[np.float64]
     eta_blocks: tuple[tuple[int, int, int, npt.NDArray[np.intp]], ...]
+    free_map: npt.NDArray[np.float64] | None = None
 
     @staticmethod
     def from_problem(problem: Problem) -> DualFeasibilityProblem:
@@ -554,6 +620,7 @@ class DualFeasibilityProblem:
         p = 0 if A is None else A.shape[0]
         k = N.shape[0]
         dual_problem: Problem | None = None
+        free_map: npt.NDArray[np.float64] | None = None
         if m + p + k > 0:
             # D = [G^T A^T N^T], so that r = c + D y; row i is coordinate i.
             blocks = [G.T] if A is None else [G.T, A.T]
@@ -572,15 +639,23 @@ class DualFeasibilityProblem:
                 ineq.append(
                     LinearInequalityConstraintLayer(D[upper_only], cu=-c[upper_only])
                 )
-            # The barrier's equality projection is dense-only, so a small equality
-            # block stays dense; a large one keeps D's sparsity.
-            D_free = D[free]
-            eq_matrix = (
-                D_free.toarray()
-                if D_free.shape[0] * D_free.shape[1] <= _DENSE_EQUALITY_ENTRIES
-                else D_free
-            )
-            eq = EqualityConstraintLayer(eq_matrix, -c[free]) if free.size else None
+            eq = None
+            if free.size:
+                D_free = D[free]
+                reduced = _reduce_free_rows(D_free, c[free])
+                if reduced is not None:
+                    E, free_rhs, free_map = reduced
+                    if E.shape[0]:
+                        eq = EqualityConstraintLayer(E, free_rhs)
+                else:
+                    # The barrier's equality projection is dense-only, so a small
+                    # equality block stays dense; a large one keeps D's sparsity.
+                    eq_matrix = (
+                        D_free.toarray()
+                        if D_free.shape[0] * D_free.shape[1] <= _DENSE_EQUALITY_ENTRIES
+                        else D_free
+                    )
+                    eq = EqualityConstraintLayer(eq_matrix, -c[free])
             if ineq or eq is not None:
                 dual_problem = Problem(obj=None, ineq=list(ineq), eq=eq)
         return DualFeasibilityProblem(
@@ -602,6 +677,7 @@ class DualFeasibilityProblem:
             curved=curved,
             curvature=diagonal[curved],
             eta_blocks=eta_blocks,
+            free_map=free_map,
         )
 
     @property
@@ -925,7 +1001,8 @@ class DualFeasibilityProblem:
         equality rows. Stationarity of μ and η in λ and ν reads G d ≤ 0 and A d = 0,
         and their positive Lagrangian reads cᵀ d < 0, for
            d_i = μ_i (lower only),   d_i = -μ_i (upper only),   d_i = -η_i (free),
-        and d_i = 0 on the boxed coordinates.
+        and d_i = 0 on the boxed coordinates. With reduced free rows (``free_map``) η
+        is first mapped back onto the original ones.
 
         Parameters
         ----------
@@ -947,16 +1024,24 @@ class DualFeasibilityProblem:
         d[self.lower_only] = multipliers[offset : offset + n_lo]
         d[self.upper_only] = -multipliers[offset + n_lo : offset + n_lo + n_hi]
         if self.free.size and equality_multipliers is not None:
-            d[self.free] = -np.asarray(equality_multipliers, dtype=np.float64)
+            omega = np.asarray(equality_multipliers, dtype=np.float64)
+            if self.free_map is not None:
+                # The reduced rows are Uᵀ (D_F y + c_F) = 0, so a multiplier ω on them
+                # is U ω on the original rows, and U ω = D_F Z ω.
+                z = self.free_map @ omega
+                omega = (self.reduced_costs(z) - self.c)[self.free]
+            d[self.free] = -omega
         return d
 
     def least_squares_ray(self) -> npt.NDArray[np.float64]:
-        """Return the ray of an equality-only dual system, the free part of -c off D.
+        """Return the free part of -c off the range of D_F, a candidate ray.
 
-        Without general rows and one-sided coordinates the dual system is
-        D_F y = -c_F, infeasible exactly when c_F has a component in the null space of
-        D_Fᵀ = [G_F; A_F] restricted to the free coordinates. That component, with its
-        sign flipped, is the candidate d_F.
+        The free coordinates' equations D_F y = -c_F are infeasible exactly when c_F
+        has a component in the null space of D_Fᵀ = [G_F; A_F; N_F] restricted to the
+        free coordinates. That component, with its sign flipped, is the candidate d_F:
+        G d = 0, A d = 0 and N d = 0, and cᵀ d = -|d_F|² < 0. Without general rows and
+        one-sided coordinates it is the only way the dual can fail; otherwise it is a
+        sufficient one, tried before the dual is solved.
 
         Returns
         -------
@@ -972,9 +1057,14 @@ class DualFeasibilityProblem:
         if B.shape[0] == 0:
             d[f] = -cf
             return d
-        # Project c_F onto the row space of B and keep the rest.
-        z = scipy.sparse.linalg.lsqr(B.T, cf, atol=1e-14, btol=1e-14)[0]
-        d[f] = -(cf - np.asarray(B.T @ z).ravel())
+        # Project c_F onto the row space of B and keep the rest, twice: a weak
+        # descent is a small difference of large terms, and the second pass removes
+        # the rounding the first leaves at the scale of |c_F|.
+        rest = cf
+        for _ in range(2):
+            z = scipy.sparse.linalg.lsqr(B.T, rest, atol=1e-14, btol=1e-14)[0]
+            rest = rest - np.asarray(B.T @ z).ravel()
+        d[f] = -rest
         return d
 
 
@@ -1034,7 +1124,12 @@ def verify_ray(
     nullspace rows are then
     made exactly tight to rounding by the smallest correction on the support of d
     (LSQR), which may change no entry by more than ``_RAY_REPAIR_RTOL`` of the
-    largest; the result must satisfy every condition to ``_RAY_RTOL``.
+    largest; the result must satisfy every condition to ``_RAY_RTOL``. When that
+    fails, it is tried once more with entries below ``_RAY_REPAIR_RTOL`` of the
+    largest set to zero: an interior-point certificate carries noise at the level of
+    its tolerance on coordinates the ray does not use, and the repair can push that
+    noise across a sign condition. Only the final check is relied on, so the
+    cleaning cannot make a non-ray pass.
 
     Parameters
     ----------
@@ -1049,11 +1144,38 @@ def verify_ray(
         The verified ray, scaled so that cᵀ d = -1; ``None`` when d fails.
 
     """
+    for snap in (_RAY_RTOL, _RAY_REPAIR_RTOL):
+        ray = _verify_ray_at(dual, d, snap)
+        if ray is not None:
+            return ray
+    return None
+
+
+def _verify_ray_at(
+    dual: DualFeasibilityProblem, d: npt.NDArray[np.float64], snap: float
+) -> npt.NDArray[np.float64] | None:
+    """Run ``verify_ray`` with entries below ``snap`` of the largest set to zero.
+
+    Parameters
+    ----------
+     dual : DualFeasibilityProblem
+        The system the candidate came from.
+     d : npt.NDArray[np.float64]
+        The candidate direction.
+     snap : float
+        The relative size below which an entry is dropped.
+
+    Returns
+    -------
+     ray : npt.NDArray[np.float64] | None
+        The verified ray, scaled so that cᵀ d = -1, or ``None``.
+
+    """
     d = np.asarray(d, dtype=np.float64).copy()
     size = float(np.max(np.abs(d), initial=0.0))
     if not (np.isfinite(size) and size > 0.0):
         return None
-    d[np.abs(d) < _RAY_RTOL * size] = 0.0
+    d[np.abs(d) < snap * size] = 0.0
     boxed = np.isfinite(dual.lower) & np.isfinite(dual.upper)
     boxed[dual.curved] = True
     if np.any(d[boxed] != 0.0):
@@ -1205,7 +1327,9 @@ def _diagnose(
                 message="Every coordinate's cost has the sign its bounds allow.",
             )
         candidate = np.where(wrong, -r, 0.0)
-    elif not dual.problem.ineq:
+    elif dual.free.size:
+        # The part of c_F outside the range of D_F is a ray by itself: G_F d_F = 0,
+        # A_F d_F = 0 and N_F d_F = 0, with cᵀ d = -|d_F|² < 0.
         candidate = dual.least_squares_ray()
         if verify_ray(dual, candidate) is None:
             candidate = None

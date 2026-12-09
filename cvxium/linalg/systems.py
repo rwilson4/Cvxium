@@ -1411,20 +1411,23 @@ class LowRankUpdatedSystem(MatrixSystem):
             As described in ``_ensure_prep``.
 
         """
+        diagonal = _diagonal_entries(self._base)
+        pure = self._d is None or bool(np.all(self._d > 0))
+        if (
+            diagonal is not None
+            and pure
+            and self._kappa.shape[1] >= max(self._kappa.shape[0], 2)
+        ):
+            # A wide update: factor H itself, whether or not the diagonal vanishes
+            # somewhere. The semidefinite path's p × p capacitance matrix would cost
+            # O(p^3) for an update far wider than the dimension (issue #55).
+            return _StackedDiagonalFactor(diagonal, self._kappa, self._d)
         eta = _semidefinite_diagonal(self._base)
         if eta is not None:
             return _SemidefiniteDiagonalBase(eta, self._kappa, self._d)
         if self._kappa.shape[1] == 1:
             d = None if self._d is None else float(self._d[0])
             return _prepare_rank_one_update(self._kappa[:, 0], self._base.solve, d=d)
-        diagonal = _diagonal_entries(self._base)
-        pure = self._d is None or bool(np.all(self._d > 0))
-        if (
-            diagonal is not None
-            and pure
-            and self._kappa.shape[1] >= self._kappa.shape[0]
-        ):
-            return _StackedDiagonalFactor(diagonal, self._kappa, self._d)
         return _prepare_rank_p_update(self._kappa, self._base.solve, d=self._d)
 
     def _folded_dense(self) -> DenseSystem | None:
@@ -1758,7 +1761,7 @@ def _diagonal_entries(system: MatrixSystem) -> npt.NDArray[np.float64] | None:
 
 
 class _StackedDiagonalFactor:
-    """Solve H = diag(η) + κ diag(d) κ^T, η > 0, d > 0, by factoring H itself.
+    """Solve H = diag(η) + κ diag(d) κ^T, η ≥ 0, d > 0, by factoring H itself.
 
     For an update at least as wide as the dimension, p ≥ M, the Woodbury identity is
     the expensive way round, O(M p^2 + p^3) against O(M^2 p) here, and the inaccurate
@@ -1767,12 +1770,14 @@ class _StackedDiagonalFactor:
     interior-point method's last steps (issue #74). Instead, with
     κ_eq = κ diag(d)^{1/2}, H = N^T N for N the stack of diag(η)^{1/2} over κ_eq^T,
     so the QR factorization N = Q R gives H = R^T R without forming H, and a solve is
-    two triangular solves, accurate to about ε cond(H).
+    two triangular solves, accurate to about ε cond(H). A zero entry of η adds a zero
+    row to N and nothing else, so a semidefinite base needs no separate treatment: H
+    is positive definite exactly when R is nonsingular.
 
     Parameters
     ----------
      eta : npt.NDArray[np.float64]
-        The base's diagonal, of length M, positive.
+        The base's diagonal, of length M, nonnegative.
      kappa : npt.NDArray[np.float64]
         The update factor κ, of shape (M, p).
      d : npt.NDArray[np.float64] | None
