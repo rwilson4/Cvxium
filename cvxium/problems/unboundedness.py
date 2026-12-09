@@ -1,4 +1,4 @@
-"""Certify that a linear program is unbounded below through its dual's infeasibility.
+"""Certify that a linear or convex quadratic program is unbounded below via its dual.
 
 A linear program
    minimize    cᵀ w
@@ -24,6 +24,29 @@ solver decides it: a strictly feasible (λ, ν) gives the certified lower bound
 and an infeasibility certificate maps, row for row, onto the ray d
 (``DualFeasibilityProblem.ray``). ``find_unbounded_ray`` runs the check and verifies
 the ray against the original problem before it claims anything.
+
+A convex quadratic objective (1/2) wᵀ Q w + cᵀ w over the same polyhedron is unbounded
+below exactly when some recession ray d has Q d = 0 and cᵀ d < 0 (Eaves; otherwise
+the minimum is attained). The ray gains the equations Q d = 0, so the dual gains
+free variables for them: r = c + Gᵀ λ + Aᵀ ν + Nᵀ η with N d = 0 equivalent to
+Q d = 0, and the lower bound gains -(1/2) ηᵀ W η. ``_hessian_pieces`` reads Q's
+structure so that N stays small: Q = P + F Fᵀ splits into a sparse part and the Gram
+factor of a low-rank update (one dual variable per column, not a dense block), and a
+coordinate whose only curvature is its own diagonal entry needs no variable at all:
+like a boxed one, it absorbs any reduced cost and a ray cannot move along it.
+
+A convex quadratic constraint (1/2) wᵀ Qᵢ w + qᵢᵀ w + sᵢ ≤ 0 (``_quadratic_form``)
+enters the same way: its recession cone is {d : Qᵢ d = 0, qᵢᵀ d ≤ 0}, so it adds the
+row qᵢ ≤ -sᵢ to G, with multiplier λᵢ ≥ 0, and its nullspace equations to N. The
+system stays an LP, but it is only the closure of the Lagrangian dual: the dual may use
+the curvature Qᵢ (through ηᵢ) only where λᵢ > 0, and then the bound gains the
+perspective term -(1/2) ηᵢᵀ Wᵢ ηᵢ / λᵢ. So an infeasibility certificate is still a
+verified ray, and a solution with λᵢ > 0 wherever it uses Qᵢ still bounds the optimal
+value, but a solution that needs λᵢ = 0 bounds nothing: minimizing x over x² ≤ y has no
+descending ray, yet falls without bound along (-t, t²). That case can arise only when
+qᵢ is not in the range of Qᵢ (a paraboloid rather than a cylinder over a compact
+section); otherwise λᵢ can always be raised, by moving qᵢ into ηᵢ, and the check is
+complete.
 """
 
 from __future__ import annotations
@@ -37,13 +60,28 @@ import scipy.sparse
 import scipy.sparse.linalg
 
 from .._typing import none_throws
+from ..linalg.systems import (
+    BandedSystem,
+    BlockDiagonalSystem,
+    DenseSystem,
+    DiagonalSystem,
+    LowRankUpdatedSystem,
+    MatrixSystem,
+    ZeroSystem,
+)
 from .linear_constraints import (
     BoundsConstraintLayer,
     EqualityConstraintLayer,
     LinearInequalityConstraintLayer,
 )
+from .objective import Objective, QuadraticObjective
 from .presolve import _affine_form
 from .problem import Problem
+from .quadratic_constraints import (
+    NormConstraintLayer,
+    ObjectiveConstraintLayer,
+    SquaredNormConstraintLayer,
+)
 
 if TYPE_CHECKING:
     from ..solvers.solver import Solver
@@ -83,19 +121,253 @@ _DENSE_EQUALITY_ENTRIES: int = 1_000_000
 for the solvers with a sparse KKT path.
 """
 
+_DENSE_HESSIAN_DIMENSION: int = 2_000
+"""Largest order of an unstructured Hessian that ``_hessian_pieces`` multiplies out.
+
+A Hessian whose structure it cannot read is materialized column block by column block
+(``quadratic_matrix``); past this order that could cost a dense M × M array, so the
+dual check declines instead.
+"""
+
+
+def _objective_hessian(obj: Objective, M: int) -> MatrixSystem | None:
+    """Return a convex quadratic objective's Hessian, or ``None`` for a linear one.
+
+    Parameters
+    ----------
+     obj : Objective
+        The problem's objective, as minimized (a maximization's ``NegatedObjective``).
+     M : int
+        The problem's dimension.
+
+    Returns
+    -------
+     hessian : MatrixSystem | None
+        Q of a ``QuadraticObjective`` (1/2) wᵀ Q w + cᵀ w; ``None`` when ``is_linear``.
+
+    Raises
+    ------
+     ValueError
+        For any other objective, including a negated quadratic: maximizing
+        (1/2) wᵀ Q w + cᵀ w with Q positive semidefinite is not a convex problem.
+
+    """
+    if obj.is_linear:
+        return None
+    if isinstance(obj, QuadraticObjective) and obj.dimension == M:
+        return obj._hessian_contribution
+    raise ValueError(
+        "make_dual_feasibility needs a linear or convex quadratic objective; got "
+        f"{type(obj).__name__}."
+    )
+
+
+def _hessian_pieces(
+    system: MatrixSystem,
+) -> tuple[scipy.sparse.csr_matrix, scipy.sparse.csr_matrix]:
+    """Split a positive semidefinite Hessian Q into a sparse part and a Gram factor.
+
+    Returns P and F with Q = P + F Fᵀ, P sparse and positive semidefinite, and F an
+    M × k factor that keeps a low-rank update low rank: the dual system takes one
+    variable per column of F rather than a dense block. Reads ``ZeroSystem``,
+    ``DiagonalSystem``, ``DenseSystem``, ``BandedSystem``, ``BlockDiagonalSystem``
+    and ``LowRankUpdatedSystem`` (with nonnegative weights) directly; any other
+    system of order at most ``_DENSE_HESSIAN_DIMENSION`` is multiplied out. Only the
+    soundness of an "unbounded" verdict matters downstream, and that is checked on
+    the ray (P d = 0, Fᵀ d = 0); a negative weight is refused rather than folded in,
+    because a too-large range of Q could make the dual look feasible.
+
+    Parameters
+    ----------
+     system : MatrixSystem
+        The Hessian Q.
+
+    Returns
+    -------
+     P : scipy.sparse.csr_matrix
+        The sparse part, M × M.
+     F : scipy.sparse.csr_matrix
+        The Gram factor, M × k.
+
+    Raises
+    ------
+     ValueError
+        For a negative weight or diagonal entry, or an unreadable large system.
+
+    """
+    M = system.dimension
+    empty = scipy.sparse.csr_matrix((M, 0))
+    if isinstance(system, ZeroSystem):
+        return scipy.sparse.csr_matrix((M, M)), empty
+    if isinstance(system, DiagonalSystem):
+        eta = np.broadcast_to(np.asarray(system.eta, dtype=np.float64), (M,))
+        if np.any(eta < 0.0):
+            raise ValueError("The quadratic objective has a negative diagonal entry.")
+        return scipy.sparse.diags(eta, format="csr"), empty
+    if isinstance(system, DenseSystem):
+        return scipy.sparse.csr_matrix(np.asarray(system._matrix)), empty
+    if isinstance(system, BandedSystem):
+        ab = np.asarray(system._ab, dtype=np.float64)
+        u = ab.shape[0] - 1
+        diagonals, offsets = [], []
+        for k in range(u + 1):
+            # Lower storage: ab[k, j] = a[j + k, j]; upper: ab[u - k, j] = a[j - k, j].
+            band = ab[k, : M - k] if system._lower else ab[u - k, k:]
+            diagonals.append(band)
+            offsets.append(-k)
+        lower = scipy.sparse.diags(diagonals, offsets, shape=(M, M), format="csr")
+        strict = scipy.sparse.tril(lower, k=-1)
+        return scipy.sparse.csr_matrix(lower + strict.T), empty
+    if isinstance(system, BlockDiagonalSystem):
+        pieces = [_hessian_pieces(block) for block in system._blocks]
+        P = scipy.sparse.block_diag([piece[0] for piece in pieces], format="csr")
+        F = scipy.sparse.block_diag([piece[1] for piece in pieces], format="csr")
+        return P, scipy.sparse.csr_matrix(F)
+    if isinstance(system, LowRankUpdatedSystem):
+        kappa = np.asarray(system._kappa, dtype=np.float64).reshape(M, -1)
+        weights = system._d
+        if weights is not None:
+            weights = np.broadcast_to(
+                np.asarray(weights, dtype=np.float64), (kappa.shape[1],)
+            )
+            if np.any(weights < 0.0):
+                raise ValueError(
+                    "The quadratic objective's low-rank update has a negative weight."
+                )
+            kappa = kappa * np.sqrt(weights)
+        P, F = _hessian_pieces(system._base)
+        F = scipy.sparse.hstack([F, scipy.sparse.csr_matrix(kappa)], format="csr")
+        return P, F
+    if M <= _DENSE_HESSIAN_DIMENSION:
+        from ..solvers.hsd_standard_form import quadratic_matrix
+
+        return quadratic_matrix(system), empty
+    raise ValueError(
+        f"Cannot read the structure of a {type(system).__name__} Hessian of order "
+        f"{M}."
+    )
+
+
+def _quadratic_form(
+    layer: object, M: int
+) -> tuple[MatrixSystem | None, npt.NDArray[np.float64], float] | None:
+    """Read a convex quadratic constraint (1/2) wᵀ Q w + qᵀ w + s ≤ 0 off a layer.
+
+    Parameters
+    ----------
+     layer : object
+        An inequality layer.
+     M : int
+        The problem's dimension.
+
+    Returns
+    -------
+     form : tuple[MatrixSystem | None, npt.NDArray[np.float64], float] | None
+        (Q, q, s), with Q ``None`` for an affine constraint, for a
+        ``NormConstraintLayer`` (‖B w - c‖² - φ² ≤ 0: Q = 2 Bᵀ B, q = -2 Bᵀ c), a
+        ``SquaredNormConstraintLayer`` (wᵀ w - φ ≤ 0: Q = 2 I) or an
+        ``ObjectiveConstraintLayer`` around a linear or ``QuadraticObjective``;
+        ``None`` for any other layer.
+
+    Raises
+    ------
+     ValueError
+        For an ``ObjectiveConstraintLayer`` around any other objective.
+
+    """
+    if isinstance(layer, NormConstraintLayer):
+        B = np.asarray(layer.B, dtype=np.float64)
+        target = np.asarray(layer.c, dtype=np.float64)
+        hessian = ZeroSystem(M).low_rank_update(np.sqrt(2.0) * B.T)
+        q = -2.0 * (B.T @ target)
+        return hessian, q, float(target @ target) - layer.phi_squared
+    if isinstance(layer, SquaredNormConstraintLayer):
+        return DiagonalSystem(np.full(M, 2.0)), np.zeros(M), -layer.phi
+    if isinstance(layer, ObjectiveConstraintLayer):
+        objective = layer._f
+        origin = np.zeros(M)
+        q = np.asarray(objective.gradient(origin), dtype=np.float64).ravel()
+        offset = float(objective.evaluate(origin)) - layer._phi
+        return _objective_hessian(objective, M), q, offset
+    return None
+
+
+def _nullspace_rows(
+    blocks: list[tuple[int, scipy.sparse.csr_matrix, scipy.sparse.csr_matrix]],
+    M: int,
+) -> tuple[
+    scipy.sparse.csr_matrix,
+    scipy.sparse.csr_matrix,
+    tuple[tuple[int, int, int, npt.NDArray[np.intp]], ...],
+]:
+    """Stack the nullspace equations and weights of each curvature term.
+
+    A term (row, P, F) with Q = P + F Fᵀ contributes the rows [P[S]; Fᵀ], S the
+    support of P, so that a ray must have P d = 0 and Fᵀ d = 0, that is Q d = 0, and
+    the weight diag(P[S, S], I).
+
+    Parameters
+    ----------
+     blocks : list[tuple[int, scipy.sparse.csr_matrix, scipy.sparse.csr_matrix]]
+        (row, P, F) per curvature term, ``row`` as in ``eta_blocks``.
+     M : int
+        The problem's dimension.
+
+    Returns
+    -------
+     N : scipy.sparse.csr_matrix
+        The stacked rows, k × M.
+     W : scipy.sparse.csr_matrix
+        The block-diagonal weight, k × k.
+     eta_blocks : tuple[tuple[int, int, int, npt.NDArray[np.intp]], ...]
+        (start, stop, row, S) per nonempty term.
+
+    """
+    rows: list[scipy.sparse.csr_matrix] = []
+    weights: list[scipy.sparse.csr_matrix] = []
+    segments: list[tuple[int, int, int, npt.NDArray[np.intp]]] = []
+    start = 0
+    for row, P, F in blocks:
+        support = np.flatnonzero(np.asarray(abs(P).sum(axis=0)).ravel() > 0.0).astype(
+            np.intp
+        )
+        size = support.size + F.shape[1]
+        if size == 0:
+            continue
+        rows.append(scipy.sparse.vstack([P[support], F.T], format="csr"))
+        weights.append(
+            scipy.sparse.block_diag(
+                [P[support][:, support], scipy.sparse.identity(F.shape[1])],
+                format="csr",
+            )
+        )
+        segments.append((start, start + size, row, support))
+        start += size
+    if not rows:
+        return (
+            scipy.sparse.csr_matrix((0, M)),
+            scipy.sparse.csr_matrix((0, 0)),
+            (),
+        )
+    N = scipy.sparse.vstack(rows, format="csr")
+    W = scipy.sparse.block_diag(weights, format="csr")
+    return N, W, tuple(segments)
+
 
 @dataclass(frozen=True, eq=False)
 class DualFeasibilityProblem:
-    """The feasibility system of a linear program's dual, and its maps back.
+    """The feasibility system of a linear or convex quadratic program's dual.
 
-    Built by ``Problem.make_dual_feasibility``. The variable is y = [λ; ν], with λ of
-    length m (one per general inequality row, in the order of the layers' rows) and ν
-    of length p. The layers of ``problem`` are, in order:
+    Built by ``Problem.make_dual_feasibility``. The variable is y = [λ; ν; η], with λ
+    of length m (one per general inequality row, in the order of the layers' rows), ν
+    of length p, and η of length k (one per nullspace equation of a quadratic
+    objective, none for a linear one). The layers of ``problem`` are, in order:
     - λ ≥ 0, a ``BoundsConstraintLayer`` (absent when m = 0);
     - r_i ≥ 0 for the coordinates bounded only below (absent when there are none);
     - r_i ≤ 0 for the coordinates bounded only above (absent when there are none);
     and r_i = 0 for the unbounded coordinates is its equality layer. The rows of all
-    three use D = [G_genᵀ  Aᵀ], so that r = c + D y.
+    three use D = [G_genᵀ  Aᵀ  Nᵀ], so that r = c + D y. Boxed and ``curved``
+    coordinates take no row.
 
     Fields
     ------
@@ -129,6 +401,26 @@ class DualFeasibilityProblem:
         The coordinates with only a lower bound.
      upper_only : npt.NDArray[np.intp]
         The coordinates with only an upper bound.
+     N : scipy.sparse.csr_matrix
+        The nullspace equations of a quadratic objective, of shape (k, M): a direction
+        along which the objective can fall without bound must have P d = 0, and
+        N d = 0 says so with k rows (``_hessian_pieces``). Empty for a linear
+        objective. In the dual they act like equality rows with multipliers η.
+     W : scipy.sparse.csr_matrix
+        The k × k positive semidefinite weight of η in the lower bound,
+        -(1/2) ηᵀ W η.
+     curved : npt.NDArray[np.intp]
+        Coordinates with curvature of their own and no coupling (an isolated diagonal
+        entry of P): like the boxed ones, they absorb any reduced cost, and a ray
+        cannot move along them.
+     curvature : npt.NDArray[np.float64]
+        P_ii on the ``curved`` coordinates.
+     eta_blocks : tuple[tuple[int, int, int, npt.NDArray[np.intp]], ...]
+        The segments of η, one per curved term: (start, stop, row, support). ``row``
+        is -1 for the objective's coupled curvature P_rest and otherwise the index in
+        λ of the quadratic constraint whose Hessian the segment covers; ``support`` is
+        the coordinate support S of that curvature's sparse part, whose rows open
+        the segment (the Gram factor's columns follow).
 
     """
 
@@ -145,18 +437,27 @@ class DualFeasibilityProblem:
     free: npt.NDArray[np.intp]
     lower_only: npt.NDArray[np.intp]
     upper_only: npt.NDArray[np.intp]
+    N: scipy.sparse.csr_matrix
+    W: scipy.sparse.csr_matrix
+    curved: npt.NDArray[np.intp]
+    curvature: npt.NDArray[np.float64]
+    eta_blocks: tuple[tuple[int, int, int, npt.NDArray[np.intp]], ...]
 
     @staticmethod
     def from_problem(problem: Problem) -> DualFeasibilityProblem:
-        """Build the dual feasibility system of a linear program.
+        """Build the dual feasibility system of a linear or convex quadratic program.
 
         Parameters
         ----------
          problem : Problem
-            A linear program: a linear objective (``is_linear``; its gradient at the
-            origin is c) and affine inequality layers (``BoundsConstraintLayer``,
+            A linear objective (``is_linear``; its gradient at the origin is c) or a
+            convex ``QuadraticObjective`` whose Hessian ``_hessian_pieces`` can read,
+            and affine inequality layers (``BoundsConstraintLayer``,
             ``LinearInequalityConstraintLayer`` and its subclasses,
-            ``ImbalanceConstraintLayer``).
+            ``ImbalanceConstraintLayer``) or convex quadratic ones
+            (``NormConstraintLayer``, ``SquaredNormConstraintLayer``, and
+            ``ObjectiveConstraintLayer`` around a linear or quadratic objective;
+            ``_quadratic_form``).
 
         Returns
         -------
@@ -166,20 +467,37 @@ class DualFeasibilityProblem:
         Raises
         ------
          ValueError
-            When there is no objective, it is not linear, or some layer is not
-            affine.
+            When there is no objective, it is neither linear nor a convex quadratic
+            with a readable Hessian, or some layer is neither affine nor a readable
+            convex quadratic.
 
         """
         obj = problem.obj
-        if obj is None or not obj.is_linear:
-            raise ValueError(
-                "make_dual_feasibility needs a linear objective; got "
-                f"{type(obj).__name__}."
-            )
+        if obj is None:
+            raise ValueError("make_dual_feasibility needs an objective; got None.")
         M = problem.dimension
         origin = np.zeros(M)
         c = np.asarray(obj.gradient(origin), dtype=np.float64).ravel()
         constant = float(obj.evaluate(origin))
+        hessian = _objective_hessian(obj, M)
+        if hessian is None:
+            P_mat = scipy.sparse.csr_matrix((M, M))
+            F = scipy.sparse.csr_matrix((M, 0))
+        else:
+            P_mat, F = _hessian_pieces(hessian)
+        # A coordinate whose only curvature is its own diagonal entry is "curved":
+        # its reduced cost is absorbed, like a boxed coordinate's.
+        diagonal = P_mat.diagonal()
+        off = P_mat - scipy.sparse.diags(diagonal)
+        off.eliminate_zeros()
+        coupled_cols = np.asarray((abs(off)).sum(axis=0)).ravel() > 0.0
+        in_factor = np.asarray(abs(F).sum(axis=1)).ravel() > 0.0
+        curved_mask = (diagonal > 0.0) & ~coupled_cols & ~in_factor
+        curved = np.flatnonzero(curved_mask).astype(np.intp)
+        keep = scipy.sparse.diags((~curved_mask).astype(np.float64))
+        P_rest = scipy.sparse.csr_matrix(keep @ P_mat @ keep)
+        P_rest.eliminate_zeros()
+        curvature_blocks = [(-1, P_rest, F)]
         lower = np.full(M, -np.inf)
         upper = np.full(M, np.inf)
         rows: list[scipy.sparse.csr_matrix] = []
@@ -195,6 +513,16 @@ class DualFeasibilityProblem:
                 layer_rows.append((count, False))
                 continue
             layer_rows.append((count, True))
+            quadratic = _quadratic_form(layer, M)
+            if quadratic is not None:
+                layer_hessian, q, offset = quadratic
+                row = sum(r.shape[0] for r in rows)
+                rows.append(scipy.sparse.csr_matrix(q.reshape(1, M)))
+                rhs.append(np.array([-offset]))
+                if layer_hessian is not None:
+                    P_i, F_i = _hessian_pieces(layer_hessian)
+                    curvature_blocks.append((row, P_i, F_i))
+                continue
             form = _affine_form(layer, M)
             if form is None:
                 raise ValueError(
@@ -215,22 +543,24 @@ class DualFeasibilityProblem:
             if problem.eq is None
             else np.asarray(problem.eq.b, dtype=np.float64).ravel()
         )
-        has_lower = np.isfinite(lower)
-        has_upper = np.isfinite(upper)
+        N, W, eta_blocks = _nullspace_rows(curvature_blocks, M)
+        has_lower = np.isfinite(lower) | curved_mask
+        has_upper = np.isfinite(upper) | curved_mask
         free = np.flatnonzero(~has_lower & ~has_upper).astype(np.intp)
         lower_only = np.flatnonzero(has_lower & ~has_upper).astype(np.intp)
         upper_only = np.flatnonzero(~has_lower & has_upper).astype(np.intp)
 
         m = G.shape[0]
         p = 0 if A is None else A.shape[0]
+        k = N.shape[0]
         dual_problem: Problem | None = None
-        if m + p > 0:
-            # D = [G^T A^T], so that r = c + D y; row i is coordinate i.
+        if m + p + k > 0:
+            # D = [G^T A^T N^T], so that r = c + D y; row i is coordinate i.
             blocks = [G.T] if A is None else [G.T, A.T]
-            D = scipy.sparse.hstack(blocks, format="csr")
+            D = scipy.sparse.hstack([*blocks, N.T], format="csr")
             ineq: list[BoundsConstraintLayer | LinearInequalityConstraintLayer] = []
             if m > 0:
-                lb = np.concatenate([np.zeros(m), np.full(p, -np.inf)])
+                lb = np.concatenate([np.zeros(m), np.full(p + k, -np.inf)])
                 ineq.append(BoundsConstraintLayer(lb=lb))
             if lower_only.size:
                 # r_i >= 0  <=>  D_i y >= -c_i.
@@ -267,6 +597,11 @@ class DualFeasibilityProblem:
             free=free,
             lower_only=lower_only,
             upper_only=upper_only,
+            N=N,
+            W=W,
+            curved=curved,
+            curvature=diagonal[curved],
+            eta_blocks=eta_blocks,
         )
 
     @property
@@ -282,12 +617,12 @@ class DualFeasibilityProblem:
         return int(self.G.shape[0])
 
     def reduced_costs(self, y: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-        """Return r = c + G_genᵀ λ + Aᵀ ν for y = [λ; ν].
+        """Return r = c + G_genᵀ λ + Aᵀ ν + Nᵀ η for y = [λ; ν; η].
 
         Parameters
         ----------
          y : npt.NDArray[np.float64]
-            The dual point, of length m + p.
+            The dual point, of length m + p + k.
 
         Returns
         -------
@@ -295,20 +630,74 @@ class DualFeasibilityProblem:
             The reduced costs, of length M.
 
         """
-        m = self.num_general_rows
-        r = self.c + np.asarray(self.G.T @ y[:m]).ravel()
+        lmbda, nu, eta = self._split(y)
+        r = self.c + np.asarray(self.G.T @ lmbda).ravel()
         if self.A is not None:
-            r = r + np.asarray(self.A.T @ y[m:]).ravel()
+            r = r + np.asarray(self.A.T @ nu).ravel()
+        if eta.size:
+            r = r + np.asarray(self.N.T @ eta).ravel()
         return r
 
-    def lower_bound(self, y: npt.NDArray[np.float64]) -> tuple[float, float]:
-        """Return the dual bound at y = [λ; ν] and the free coordinates' residual.
+    def _split(
+        self, y: npt.NDArray[np.float64]
+    ) -> tuple[
+        npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+    ]:
+        """Split y into λ, ν and η.
 
-        For λ ≥ 0 and reduced costs r = c + Gᵀ λ + Aᵀ ν of the right sign on every
-        one-sided coordinate,
-           p* ≥ f(0) - hᵀ λ - bᵀ ν + Σ_i inf over [l_i, u_i] of r_i w_i,
-        each term r_i l_i or r_i u_i by the sign of r_i, with f(0) the objective's
-        constant. A free coordinate's term is
+        Parameters
+        ----------
+         y : npt.NDArray[np.float64]
+            The dual point, of length m + p + k.
+
+        Returns
+        -------
+         lmbda : npt.NDArray[np.float64]
+            Its first m entries.
+         nu : npt.NDArray[np.float64]
+            The next p.
+         eta : npt.NDArray[np.float64]
+            The last k.
+
+        """
+        m = self.num_general_rows
+        p = 0 if self.b is None else self.b.size
+        return y[:m], y[m : m + p], y[m + p :]
+
+    def _scale(self, y: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Return |c| + |G|ᵀ |λ| + |A|ᵀ |ν| + |N|ᵀ |η|, the magnitudes r cancels.
+
+        Parameters
+        ----------
+         y : npt.NDArray[np.float64]
+            The dual point.
+
+        Returns
+        -------
+         scale : npt.NDArray[np.float64]
+            Per coordinate, of length M.
+
+        """
+        lmbda, nu, eta = self._split(y)
+        scale = np.abs(self.c) + np.asarray(abs(self.G).T @ np.abs(lmbda)).ravel()
+        if self.A is not None:
+            scale = scale + np.asarray(abs(self.A).T @ np.abs(nu)).ravel()
+        if eta.size:
+            scale = scale + np.asarray(abs(self.N).T @ np.abs(eta)).ravel()
+        return scale
+
+    def lower_bound(self, y: npt.NDArray[np.float64]) -> tuple[float, float]:
+        """Return the dual bound at y = [λ; ν; η] and the free coordinates' residual.
+
+        For λ ≥ 0 and reduced costs r = c + Gᵀ λ + Aᵀ ν + Nᵀ η of the right sign on
+        every one-sided coordinate,
+           p* ≥ f(0) - hᵀ λ - bᵀ ν - (1/2) ηᵀ W η + Σ_i inf over [l_i, u_i] of r_i w_i,
+        each linear term r_i l_i or r_i u_i by the sign of r_i, with f(0) the
+        objective's constant; a curved coordinate's term is the exact minimum of
+        (1/2) P_ii w_i² + r_i w_i over [l_i, u_i]. The η term bounds the coupled
+        curvature: with P = P_rest + F Fᵀ + diag(curved) and Nᵀ η = P_rest μ + F z,
+        (1/2) wᵀ P_rest w - μᵀ P_rest w ≥ -(1/2) μᵀ P_rest μ and
+        (1/2) |Fᵀ w|² - zᵀ Fᵀ w ≥ -(1/2) |z|². A free coordinate's term is
         finite only when r_i = 0; it is taken as zero here, and the largest |r_i| over
         the free coordinates, relative to the magnitudes it cancels, is returned with
         the bound so the caller can judge it.
@@ -316,7 +705,7 @@ class DualFeasibilityProblem:
         Parameters
         ----------
          y : npt.NDArray[np.float64]
-            The dual point, of length m + p.
+            The dual point, of length m + p + k.
 
         Returns
         -------
@@ -324,11 +713,11 @@ class DualFeasibilityProblem:
             The bound; -inf when λ has a negative entry or a one-sided coordinate's
             r_i has the wrong sign.
          residual : float
-            max over free i of |r_i| / (|c_i| + (|G|ᵀ |λ| + |A|ᵀ |ν|)_i), or 0.
+            max over free i of |r_i| / (|c_i| + (|G|ᵀ |λ| + |A|ᵀ |ν| + |N|ᵀ |η|)_i),
+            or 0.
 
         """
-        m = self.num_general_rows
-        lmbda, nu = y[:m], y[m:]
+        lmbda, nu, eta = self._split(y)
         if np.any(lmbda < 0.0):
             return -np.inf, 0.0
         r = self.reduced_costs(y)
@@ -337,16 +726,32 @@ class DualFeasibilityProblem:
         bound = self.constant - float(self.h @ lmbda)
         if self.b is not None:
             bound -= float(self.b @ nu)
+        for start, stop, row, _ in self.eta_blocks:
+            segment = eta[start:stop]
+            weight = self.W[start:stop, start:stop]
+            curvature = 0.5 * float(segment @ (weight @ segment))
+            if row < 0:
+                bound -= curvature
+            elif curvature > 0.0:
+                # The perspective of a constraint's curvature: finite only where the
+                # constraint's multiplier is positive.
+                if lmbda[row] <= 0.0:
+                    return -np.inf, 0.0
+                bound -= curvature / float(lmbda[row])
         lo, hi = self.lower, self.upper
-        positive = (r > 0.0) & np.isfinite(lo)
-        negative = (r < 0.0) & np.isfinite(hi)
+        linear = np.ones(r.size, dtype=bool)
+        linear[self.curved] = False
+        positive = linear & (r > 0.0) & np.isfinite(lo)
+        negative = linear & (r < 0.0) & np.isfinite(hi)
         bound += float(r[positive] @ lo[positive]) + float(r[negative] @ hi[negative])
+        if self.curved.size:
+            j, q = self.curved, self.curvature
+            w = np.clip(-r[j] / q, lo[j], hi[j])
+            bound += float(np.sum(0.5 * q * w * w + r[j] * w))
         residual = 0.0
         if self.free.size:
-            scale = np.abs(self.c) + np.asarray(abs(self.G).T @ np.abs(lmbda)).ravel()
-            if self.A is not None:
-                scale = scale + np.asarray(abs(self.A).T @ np.abs(nu)).ravel()
             f = self.free
+            scale = self._scale(y)
             residual = float(np.max(np.abs(r[f]) / np.maximum(scale[f], 1e-300)))
         return bound, residual
 
@@ -354,11 +759,15 @@ class DualFeasibilityProblem:
         self,
         inequality_multipliers: npt.NDArray[np.float64] | None,
         equality_multipliers: npt.NDArray[np.float64] | None,
+        solution: npt.NDArray[np.float64] | None = None,
     ) -> npt.NDArray[np.float64] | None:
-        """Map a solver's multipliers for the original problem onto y = [λ; ν].
+        """Map a solver's multipliers for the original problem onto y = [λ; ν; η].
 
         The bounds layers' multipliers are dropped (the reduced costs absorb them) and
-        the general rows' kept, in order.
+        the general rows' kept, in order. For a quadratic objective, stationarity
+        c + P w + Gᵀ λ + Aᵀ ν = (bound multipliers) at the solution w puts the
+        curvature term at η = W-weighted coordinates of P w: μ = w on the coupled
+        support and z = Fᵀ w, so that Nᵀ η = P_rest w + F Fᵀ w.
 
         Parameters
         ----------
@@ -367,12 +776,14 @@ class DualFeasibilityProblem:
             concatenated in layer order, or ``None``.
          equality_multipliers : npt.NDArray[np.float64] | None
             The equality multipliers, or ``None``.
+         solution : npt.NDArray[np.float64] | None
+            The solver's primal point, needed when the objective is quadratic.
 
         Returns
         -------
          y : npt.NDArray[np.float64] | None
-            The dual point, of length m + p; ``None`` when the multipliers do not
-            match the problem's rows.
+            The dual point, of length m + p + k; ``None`` when the multipliers do not
+            match the problem's rows, or a quadratic objective has no solution.
 
         """
         p = 0 if self.b is None else self.b.size
@@ -400,22 +811,90 @@ class DualFeasibilityProblem:
         lmbda = np.concatenate(parts) if parts else np.zeros(0)
         if lmbda.size != self.num_general_rows:
             return None
-        return np.concatenate([np.maximum(lmbda, 0.0), nu])
+        eta = np.zeros(0)
+        if self.N.shape[0]:
+            if solution is None or np.asarray(solution).shape != self.c.shape:
+                return None
+            eta = self._eta_from(np.asarray(solution, dtype=np.float64), lmbda)
+        return np.concatenate([np.maximum(lmbda, 0.0), nu, eta])
+
+    def zero_weight_curvature(self, y: npt.NDArray[np.float64]) -> bool:
+        """Return whether y uses a quadratic constraint's curvature at multiplier ≈ 0.
+
+        Such a point lies in the closure of the dual's feasible set but not in it:
+        its bound term -(1/2) ηᵢᵀ Wᵢ ηᵢ / λᵢ is -∞, or, from an interior-point solve
+        that only approaches λᵢ = 0, astronomically negative. When it is the only kind
+        of solution, the problem has no descending ray but may still be unbounded
+        along a curve. The test is a diagnosis for messages, not part of a proof:
+        λᵢ counts as zero below ``_DUAL_RTOL`` ² of the largest entry of y.
+
+        Parameters
+        ----------
+         y : npt.NDArray[np.float64]
+            The dual point.
+
+        Returns
+        -------
+         zero : bool
+            ``True`` when some constraint segment has ηᵢᵀ Wᵢ ηᵢ > 0 and λᵢ ≈ 0.
+
+        """
+        lmbda, _, eta = self._split(y)
+        zero = _DUAL_RTOL**2 * float(np.max(np.abs(y), initial=0.0))
+        for start, stop, row, _ in self.eta_blocks:
+            if row < 0:
+                continue
+            segment = eta[start:stop]
+            weight = self.W[start:stop, start:stop]
+            if float(segment @ (weight @ segment)) > 0.0 and lmbda[row] <= zero:
+                return True
+        return False
+
+    def _eta_from(
+        self, w: npt.NDArray[np.float64], lmbda: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        """Return η with Nᵀ η equal to the curvature terms of stationarity at w.
+
+        Each segment of N stacks a curvature's sparse part P on its support S over the
+        Gram factor's Fᵀ, with weight diag(P[S, S], I); [w_S; Fᵀ w] gives
+        P[:, S] w_S + F Fᵀ w = (P + F Fᵀ) w, since P vanishes off S. The objective's
+        segment enters at weight 1 and a quadratic constraint's at its multiplier.
+
+        Parameters
+        ----------
+         w : npt.NDArray[np.float64]
+            A primal point, of length M.
+         lmbda : npt.NDArray[np.float64]
+            The general rows' multipliers; a quadratic constraint's is its weight.
+
+        Returns
+        -------
+         eta : npt.NDArray[np.float64]
+            The segments, of total length k.
+
+        """
+        lmbda = np.maximum(lmbda, 0.0)
+        parts = []
+        for start, stop, row, support in self.eta_blocks:
+            weight = 1.0 if row < 0 else float(lmbda[row])
+            z = np.asarray(self.N[start + support.size : stop] @ w).ravel()
+            parts.append(weight * np.concatenate([w[support], z]))
+        return np.concatenate(parts) if parts else np.zeros(0)
 
     def violation(self, y: npt.NDArray[np.float64]) -> float:
-        """Return how far y = [λ; ν] is from dual feasibility, relative to its scale.
+        """Return how far y = [λ; ν; η] is from dual feasibility, relative to its scale.
 
         The largest, over the coordinates, of the reduced cost's wrong-signed part
         (|r_i| for a free coordinate, max(0, -r_i) bounded only below, max(0, r_i)
         bounded only above) divided by the magnitudes r_i cancels,
-        |c_i| + (|G|ᵀ λ + |A|ᵀ |ν|)_i. A value near 1 means some coordinate's cost has
+        |c_i| + (|G|ᵀ λ + |A|ᵀ |ν| + |N|ᵀ |η|)_i. A value near 1 means some coordinate's cost has
         the wrong sign with nothing to offset it, the signature of a descending ray;
         a value at the level of a solve's tolerance is centering error.
 
         Parameters
         ----------
          y : npt.NDArray[np.float64]
-            The dual point, of length m + p, with λ ≥ 0.
+            The dual point, of length m + p + k, with λ ≥ 0.
 
         Returns
         -------
@@ -423,12 +902,8 @@ class DualFeasibilityProblem:
             The relative violation, 0 for a dual-feasible point.
 
         """
-        m = self.num_general_rows
-        lmbda, nu = y[:m], y[m:]
         r = self.reduced_costs(y)
-        scale = np.abs(self.c) + np.asarray(abs(self.G).T @ np.abs(lmbda)).ravel()
-        if self.A is not None:
-            scale = scale + np.asarray(abs(self.A).T @ np.abs(nu)).ravel()
+        scale = self._scale(y)
         wrong = np.zeros(r.size)
         wrong[self.free] = np.abs(r[self.free])
         wrong[self.lower_only] = np.maximum(-r[self.lower_only], 0.0)
@@ -493,7 +968,7 @@ class DualFeasibilityProblem:
         f = self.free
         cf = self.c[f]
         blocks = [self.G[:, f]] if self.A is None else [self.G[:, f], self.A[:, f]]
-        B = scipy.sparse.vstack(blocks, format="csr")
+        B = scipy.sparse.vstack([*blocks, self.N[:, f]], format="csr")
         if B.shape[0] == 0:
             d[f] = -cf
             return d
@@ -552,8 +1027,11 @@ def verify_ray(
     """Clean a candidate direction and check that it is a descending recession ray.
 
     Entries below ``_RAY_RTOL`` of the largest are set to zero and the sign of each
-    one-sided coordinate is enforced (a wrong-signed entry fails). Rows that are
-    nearly tight, (G d)_i ≥ -``_RAY_RTOL`` (|G| |d|)_i, and the equality rows are then
+    one-sided coordinate is enforced (a wrong-signed entry fails); a boxed or curved
+    coordinate must be zero, and a quadratic objective's curvature must vanish,
+    N d = 0, so that P d = 0 and the objective is linear along the ray. Rows that are
+    nearly tight, (G d)_i ≥ -``_RAY_RTOL`` (|G| |d|)_i, and the equality and
+    nullspace rows are then
     made exactly tight to rounding by the smallest correction on the support of d
     (LSQR), which may change no entry by more than ``_RAY_REPAIR_RTOL`` of the
     largest; the result must satisfy every condition to ``_RAY_RTOL``.
@@ -577,6 +1055,7 @@ def verify_ray(
         return None
     d[np.abs(d) < _RAY_RTOL * size] = 0.0
     boxed = np.isfinite(dual.lower) & np.isfinite(dual.upper)
+    boxed[dual.curved] = True
     if np.any(d[boxed] != 0.0):
         return None
     if np.any(d[dual.lower_only] < 0.0) or np.any(d[dual.upper_only] > 0.0):
@@ -590,6 +1069,10 @@ def verify_ray(
             ad = np.asarray(dual.A @ v).ravel()
             a_scale = np.asarray(abs(dual.A) @ np.abs(v)).ravel()
             ok = ok and bool(np.all(np.abs(ad) <= _RAY_RTOL * a_scale))
+        if dual.N.shape[0]:
+            nd = np.asarray(dual.N @ v).ravel()
+            n_scale = np.asarray(abs(dual.N) @ np.abs(v)).ravel()
+            ok = ok and bool(np.all(np.abs(nd) <= _RAY_RTOL * n_scale))
         slope = float(dual.c @ v)
         ok = ok and slope < -_RAY_RTOL * float(np.abs(dual.c) @ np.abs(v))
         tight = gd >= -_RAY_RTOL * g_scale
@@ -602,6 +1085,8 @@ def verify_ray(
         blocks = [dual.G[tight][:, support]]
         if dual.A is not None:
             blocks.append(dual.A[:, support])
+        if dual.N.shape[0]:
+            blocks.append(dual.N[:, support])
         T = scipy.sparse.vstack(blocks, format="csr")
         target = -np.asarray(T @ d[support]).ravel()
         if T.shape[0] > 0:
@@ -764,6 +1249,19 @@ def _diagnose(
                         dual_residual=residual,
                         message="The dual feasibility system has a solution.",
                     )
+                if dual.zero_weight_curvature(y):
+                    return UnboundednessDiagnosis(
+                        outcome="inconclusive",
+                        dual_point=y,
+                        message=(
+                            "The dual feasibility system has a solution, but it uses "
+                            "a quadratic constraint's curvature at a zero multiplier, "
+                            "so it bounds nothing. The polyhedral system is only the "
+                            "closure of the dual: the problem has no descending ray, "
+                            "yet it may fall without bound along a curve (as x over "
+                            "x² ≤ y does)."
+                        ),
+                    )
             return UnboundednessDiagnosis(
                 outcome="inconclusive",
                 message=(
@@ -920,6 +1418,7 @@ def _needs_dual_check(dual: DualFeasibilityProblem, result: SolveResult) -> bool
     y = dual.dual_point(
         None if duals is None else duals.inequality_multipliers,
         None if duals is None else duals.equality_multipliers,
+        result.solution,
     )
     return y is not None and dual.violation(y) > _GATE_RTOL
 
@@ -930,10 +1429,11 @@ def certify_unbounded(
     result: SolveResult | None = None,
     error: BaseException | None = None,
 ) -> SolveResult | None:
-    """Turn a doubtful solve of a linear program into ``UNBOUNDED`` when the dual proves it.
+    """Turn a doubtful solve into ``UNBOUNDED`` when the dual proves it.
 
     ``Problem.solve`` calls this after its solver returns ``result`` or fails with a
-    numerical ``error``. For a linear program whose outcome leaves boundedness in doubt
+    numerical ``error``. For a linear or convex quadratic program (one that
+    ``Problem.make_dual_feasibility`` accepts) whose outcome leaves boundedness in doubt
     (``_needs_dual_check``; any such failure does), it runs ``find_unbounded_ray`` with
     a ``PrimalDualSolver`` on ``solver``'s settings, starting the feasible-point search
     from the solver's own last iterate. Only a verified ray with a feasible point
@@ -971,11 +1471,14 @@ def certify_unbounded(
     )
 
     obj = problem.obj
-    if obj is None or not obj.is_linear:
+    if obj is None:
         return None
     # A solver outside Cvxium (or a test double) may hand back something else; only a
     # real result can be judged.
     if result is not None and not isinstance(cast("object", result), SolveResult):
+        return None
+    if any(isinstance(layer, SquaredNormConstraintLayer) for layer in problem.ineq):
+        # A ball makes the feasible set compact: there is nothing to certify.
         return None
     try:
         dual = problem.make_dual_feasibility()
