@@ -1826,9 +1826,9 @@ class DegenerateOptimumTest(unittest.TestCase):
         result = BarrierSolver().solve(problem)
 
         self.assertEqual(result.solver, "barrier")
-        self.assertIn(
-            result.status, (SolveStatus.OPTIMAL, SolveStatus.ACCEPTABLE), result.message
-        )
+        # OPTIMAL, not merely ACCEPTABLE: a barrier whose high-t Newton solves lose
+        # accuracy stops early, short of the tolerance (issue #135).
+        self.assertEqual(result.status, SolveStatus.OPTIMAL, result.message)
         self.assertTrue(problem.is_feasible(result.solution))
         eq = none_throws(problem.eq)
         np.testing.assert_allclose(eq.A @ result.solution, eq.b, rtol=0.0, atol=1e-10)

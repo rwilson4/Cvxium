@@ -24,6 +24,7 @@ from cvxium.linalg.systems import (
     DenseSystem,
     DiagonalSystem,
     MatrixSystem,
+    SchurComplementSaddleSystem,
     SparseSaddleFactory,
     ZeroSystem,
 )
@@ -3797,9 +3798,9 @@ class FlatPhase1BoxTest(unittest.TestCase):
             result = BarrierSolver().solve(problem)
 
         self.assertEqual(result.solver, "barrier")
-        self.assertIn(
-            result.status, (SolveStatus.OPTIMAL, SolveStatus.ACCEPTABLE), result.message
-        )
+        # OPTIMAL, not merely ACCEPTABLE: a barrier whose high-t Newton solves lose
+        # accuracy stops early, short of the tolerance (issue #135).
+        self.assertEqual(result.status, SolveStatus.OPTIMAL, result.message)
         self.assertTrue(problem.is_feasible(result.solution))
         eq = none_throws(problem.eq)
         np.testing.assert_allclose(eq.A @ result.solution, eq.b, rtol=0.0, atol=1e-10)
@@ -4119,3 +4120,50 @@ class FeasibilitySolveStatusTest(unittest.TestCase):
             np.testing.assert_allclose(
                 problem.eq.A @ result.solution, problem.eq.b, atol=1e-9
             )
+
+
+class RefinedNewtonStepTest(unittest.TestCase):
+    """The barrier refines an inaccurate KKT solve (issue #135).
+
+    At high t on issue #28's degenerate LP, the structured Schur-complement solve
+    lost accuracy until a Newton step pointed uphill (with Accelerate's rounding;
+    OpenBLAS's happened to hold), and the solve stopped short at ACCEPTABLE. The
+    inaccuracy is injected here, so the test does not depend on the platform.
+    """
+
+    def test_an_inaccurate_saddle_solve_is_refined(self) -> None:
+        M = 6
+        rng = np.random.default_rng(0)
+        problem = Problem(
+            obj=LinearObjective(rng.standard_normal(M)),
+            eq=EqualityConstraintLayer(A=np.ones((1, M)), b=np.array([float(M)])),
+            ineq=[BoundsConstraintLayer(lb=np.zeros(M))],
+        )
+        adapter = _BarrierAdapter(problem=problem, settings=OptimizationSettings())
+        x = rng.uniform(0.5, 1.5, M)
+        x *= M / x.sum()
+        t = 10.0
+
+        # The exact step, from the dense KKT system.
+        H = adapter._barrier_hessian(x, t)
+        H_dense = np.column_stack([H.multiply(e) for e in np.eye(M)])
+        A = problem.eq.A if problem.eq is not None else np.zeros((0, M))
+        K = np.block([[H_dense, A.T], [A, np.zeros((1, 1))]])
+        rhs = np.concatenate([-adapter.gradient_barrier(x, t), adapter.b - A @ x])
+        exact = np.linalg.solve(K, rhs)[:M]
+
+        original = SchurComplementSaddleSystem.solve
+
+        def inaccurate(
+            self: SchurComplementSaddleSystem,
+            b_top: npt.NDArray[np.float64],
+            b_bottom: npt.NDArray[np.float64] | None = None,
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+            # Every solve, corrections included, is off by 1e-4 relative.
+            delta_x, nu = original(self, b_top, b_bottom)
+            return delta_x * (1.0 + 1e-4), nu * (1.0 - 1e-4)
+
+        with patch.object(SchurComplementSaddleSystem, "solve", inaccurate):
+            delta_x, _ = adapter.calculate_newton_step(x, t)
+
+        np.testing.assert_allclose(delta_x, exact, rtol=1e-10, atol=0.0)
