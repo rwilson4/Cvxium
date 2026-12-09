@@ -267,6 +267,39 @@ assert diagnosis.outcome == "unbounded"
 np.testing.assert_allclose(diagnosis.ray, [1e7, 0.0])
 ```
 
+### A bound that does not depend on the tolerance
+
+For the same programs, `Problem.solve` also reports
+`result.objective.safe_bound`. The solver's `dual_value` is computed
+from multipliers that satisfy stationarity only to the solve's
+tolerance, so it can land slightly on the wrong side of the optimum.
+The safe bound repairs those multipliers $y$ into an exactly
+dual-feasible point and evaluates the dual there, so weak duality
+makes it a bound. The repair makes the reduced costs $r=c+D^Ty$ vanish
+on unbounded coordinates and take the right sign on one-sided ones,
+using:
+
+- a minimum-norm least-squares step; or,
+- when the solution is dual degenerate and many reduced costs sit at
+  noise level on both sides of zero, the least 1-norm correction (a
+  small linear program solved by HiGHS), polished by the same step.
+
+This is the approach of Neumaier and Shcherbina. A repair that fails
+gives $-\infty$, which is the right answer for an unbounded problem.
+`safe_bound_residual` reports what is left on the coordinates without
+bounds, at rounding level whenever the bound is finite.
+
+*Example 6.* Example 3 again, with the dual check turned off.
+`HsdSolver` calls it optimal, with a finite `dual_value`, but no
+repair can make its multipliers dual feasible:
+
+```python
+result = weak.solve(solver=HsdSolver(), certify_unbounded=False)
+assert result.status is SolveStatus.OPTIMAL
+assert np.isfinite(result.dual_value)
+assert result.objective.safe_bound == -np.inf
+```
+
 ## When a solve ends without a descending ray
 
 - **Flat directions.** If a barrier centering step follows a ray

@@ -450,6 +450,7 @@ class Problem:
         on_infeasible: OnInfeasible = "raise",
         presolve: bool = True,
         certify_unbounded: bool = True,
+        safe_bound: bool = True,
     ) -> SolveResult:
         """Run a solver on this problem, reporting the result in this problem's sense.
 
@@ -475,9 +476,15 @@ class Problem:
         ``certificate.primal_witness``. Otherwise the solver's outcome stands, raised
         error included.
 
+        For the same programs, and the QCQPs the dual check reads, a returned result's
+        ``objective.safe_bound`` is a bound on the optimal value that does not depend on
+        the solve's tolerance (``cvxium.problems.unboundedness.attach_safe_bound``,
+        issue #127): the solver's multipliers, repaired into a dual-feasible point, give
+        it by weak duality.
+
         This is the sense-aware, presolving entry point: calling
-        ``solver.solve(problem)`` directly skips the flip, the presolve and the dual
-        check.
+        ``solver.solve(problem)`` directly skips the flip, the presolve, the dual
+        check and the safe bound.
 
         Parameters
         ----------
@@ -500,6 +507,11 @@ class Problem:
             unboundedness (default True). It runs only when the outcome is in doubt,
             and then costs a feasibility solve over one variable per general row and
             equality.
+         safe_bound : bool
+            Whether to compute ``objective.safe_bound`` (default True). It costs a
+            few sparse products and least-squares solves over the dual's variables,
+            and a small linear program (HiGHS) when the solver's multipliers are
+            dual degenerate.
 
         Returns
         -------
@@ -524,7 +536,21 @@ class Problem:
 
         """
         # Imported lazily: ``unboundedness`` imports this module at top level.
+        from .unboundedness import attach_safe_bound
         from .unboundedness import certify_unbounded as certify
+
+        duals: list[DualFeasibilityProblem | None] = []
+
+        def dual() -> DualFeasibilityProblem | None:
+            # Built at most once, and only when the dual check or the bound needs it.
+            if not duals:
+                try:
+                    duals.append(
+                        None if self.obj is None else self.make_dual_feasibility()
+                    )
+                except ValueError:
+                    duals.append(None)
+            return duals[0]
 
         try:
             if presolve:
@@ -538,13 +564,17 @@ class Problem:
             else:
                 result = solver.solve(self, x0, on_infeasible=on_infeasible)
         except (OptimizationError, NewtonStepError, BacktrackingLineSearchError) as e:
-            unbounded = certify(self, solver, error=e) if certify_unbounded else None
+            unbounded = None
+            if certify_unbounded and dual() is not None:
+                unbounded = certify(self, solver, error=e, dual=dual())
             if unbounded is None:
                 raise
             result = unbounded
         else:
-            if certify_unbounded:
-                result = certify(self, solver, result=result) or result
+            if certify_unbounded and dual() is not None:
+                result = certify(self, solver, result=result, dual=dual()) or result
+            if safe_bound and dual() is not None:
+                result = attach_safe_bound(self, result, dual())
         if self.sense is Sense.MAXIMIZE and result.objective is not None:
             return replace(result, objective=result.objective.negated())
         return result
