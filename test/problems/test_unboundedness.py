@@ -4,6 +4,7 @@ import unittest
 from dataclasses import replace
 
 import numpy as np
+import numpy.typing as npt
 import scipy.sparse
 from parameterized import parameterized
 
@@ -24,6 +25,11 @@ from cvxium.problems.linear_constraints import (
 )
 from cvxium.problems.objective import LinearObjective, QuadraticObjective
 from cvxium.problems.problem import Problem
+from cvxium.problems.quadratic_constraints import (
+    NormConstraintLayer,
+    ObjectiveConstraintLayer,
+    SquaredNormConstraintLayer,
+)
 from cvxium.problems.result import SolveStatus
 from cvxium.problems.unboundedness import (
     _hessian_pieces,
@@ -507,6 +513,90 @@ class QuadraticUnboundedTest(unittest.TestCase):
         x0 = None if solver_type is HsdSolver else np.array([0.5, 0.0, 0.5])
         result = _qp(eps, kind).solve(solver=solver_type(), x0=x0)
         self.assertIs(result.status, SolveStatus.UNBOUNDED, result.message)
+
+
+def _cylinder(c: npt.NDArray[np.float64]) -> Problem:
+    """minimize cᵀ w over |w_1 - 1| <= 1 (a norm layer, B = e_1ᵀ), w_0 >= 0."""
+    norm = NormConstraintLayer(np.array([[0.0, 1.0]]), np.array([1.0]), 1.0)
+    bounds = BoundsConstraintLayer(lb=[0.0, -np.inf])
+    return Problem.minimize(LinearObjective(c)).subject_to(ineq=[norm, bounds])
+
+
+def _parabola_problem(c: npt.NDArray[np.float64]) -> Problem:
+    """minimize cᵀ (x, y) over x² <= y, written as an ObjectiveConstraintLayer."""
+    f = QuadraticObjective(np.array([0.0, -1.0]), DiagonalSystem(np.array([2.0, 0.0])))
+    return Problem.minimize(LinearObjective(c)).subject_to(
+        ineq=[ObjectiveConstraintLayer(f, 0.0)]
+    )
+
+
+class QuadraticConstraintTest(unittest.TestCase):
+    """Rays and bounds through the closure of a QCQP's dual (an LP)."""
+
+    @parameterized.expand([(1e-7,), (1.0,)])
+    def test_descent_along_a_cylinder_is_found(self, eps: float) -> None:
+        problem = _cylinder(np.array([-eps, 1.0]))
+        diagnosis = find_unbounded_ray(problem, x0=np.array([1.0, 1.0]))
+        self.assertEqual(diagnosis.outcome, "unbounded", diagnosis.message)
+        np.testing.assert_allclose(none(diagnosis.ray), [1.0 / eps, 0.0])
+
+    @parameterized.expand([(PrimalDualSolver,), (BarrierSolver,)])
+    def test_solve_reports_a_slight_cylinder_descent(
+        self, solver_type: type[Solver]
+    ) -> None:
+        # Without the dual check PD stops at MAX_ITERATIONS and Barrier raises.
+        problem = _cylinder(np.array([-1e-7, 1.0]))
+        result = problem.solve(solver=solver_type(), x0=np.array([1.0, 1.0]))
+        self.assertIs(result.status, SolveStatus.UNBOUNDED, result.message)
+
+    def test_a_ray_must_keep_the_constraint_flat(self) -> None:
+        dual = _cylinder(np.array([1.0, -1.0])).make_dual_feasibility()
+        # Along e_1 the cost falls, but |w_1 - 1| grows: B d != 0.
+        self.assertIsNone(verify_ray(dual, np.array([0.0, 1.0])))
+
+    @parameterized.expand(
+        [
+            ("cylinder", _cylinder(np.array([1.0, 1.0])), 0.0),
+            ("epigraph", _parabola_problem(np.array([0.0, 1.0])), 0.0),
+        ]
+    )
+    def test_bounded_problems_give_valid_bounds(
+        self, _: str, problem: Problem, optimum: float
+    ) -> None:
+        diagnosis = find_unbounded_ray(problem)
+        self.assertEqual(diagnosis.outcome, "bounded", diagnosis.message)
+        bound = none_throws(diagnosis.lower_bound)
+        self.assertTrue(np.isfinite(bound))
+        self.assertLessEqual(bound, optimum + 1e-9)
+
+    def test_a_ball_is_bounded_and_skipped_by_solve(self) -> None:
+        objective = LinearObjective(np.array([1.0, 1.0]))
+        problem = Problem.minimize(objective).subject_to(
+            ineq=[SquaredNormConstraintLayer(1.0, 2)]
+        )
+        diagnosis = find_unbounded_ray(problem)
+        self.assertEqual(diagnosis.outcome, "bounded", diagnosis.message)
+        self.assertLessEqual(none_throws(diagnosis.lower_bound), -np.sqrt(2.0))
+        self.assertIsNone(certify_unbounded(problem, PrimalDualSolver(), error=None))
+
+    def test_a_parabola_has_no_ray_and_is_not_called_bounded(self) -> None:
+        # minimize x over x² <= y falls along (-t, t²) but along no ray; the dual's
+        # closure is feasible only with the constraint's multiplier at zero.
+        problem = _parabola_problem(np.array([1.0, 0.0]))
+        diagnosis = find_unbounded_ray(problem, x0=np.array([0.0, 1.0]))
+        self.assertEqual(diagnosis.outcome, "inconclusive")
+        self.assertIn("curve", diagnosis.message)
+
+    def test_the_perspective_term_needs_a_positive_multiplier(self) -> None:
+        dual = _parabola_problem(np.array([1.0, 0.0])).make_dual_feasibility()
+        y = np.array([0.0, -0.5])  # λ = 0, η = -1/2: in the closure only
+        np.testing.assert_allclose(dual.reduced_costs(y), [0.0, 0.0])
+        self.assertEqual(dual.lower_bound(y)[0], -np.inf)
+        self.assertTrue(dual.zero_weight_curvature(y))
+        dual = _parabola_problem(np.array([0.0, 1.0])).make_dual_feasibility()
+        y = np.array([1.0, 0.0])  # min y over x² <= y: λ = 1 bounds it by 0
+        self.assertEqual(dual.lower_bound(y), (0.0, 0.0))
+        self.assertFalse(dual.zero_weight_curvature(y))
 
 
 if __name__ == "__main__":

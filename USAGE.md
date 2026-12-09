@@ -806,8 +806,8 @@ or broke down, reported no certified dual bound, or returned
 multipliers that leave some cost of the wrong sign unoffset. It solves
 the dual's feasibility system (`problem.make_dual_feasibility()`, one
 variable per general row and equality, plus one per nullspace equation
-of a quadratic objective's Hessian, one constraint per coordinate
-without both bounds) and maps an infeasibility certificate onto a ray,
+of a quadratic objective's or quadratic constraint's Hessian, one
+constraint per coordinate without both bounds) and maps an infeasibility certificate onto a ray,
 verified against the original rows. A verified ray turns the result
 into `UNBOUNDED` with the ray as `certificate.primal_witness`;
 otherwise the solver's outcome stands. Pass `certify_unbounded=False`

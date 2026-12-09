@@ -118,7 +118,7 @@ establish that the model has a feasible point. The conic result's
 `solution` on this status comes from the embedding and need not
 provide that point.
 
-## Linear and quadratic programs: certify through the dual
+## Linear, quadratic and QCQ programs: certify through the dual
 
 A feasible linear program is unbounded below exactly when its dual is
 infeasible, and the Farkas certificate of that infeasibility *is* a
@@ -222,6 +222,49 @@ diagnosis = find_unbounded_ray(qp)
 assert diagnosis.outcome == "unbounded"
 np.testing.assert_allclose(diagnosis.ray, [1e7, 0.0, 0.0])
 assert qp.solve(solver=HsdSolver()).status is SolveStatus.UNBOUNDED
+```
+
+### Convex quadratic constraints
+
+A convex quadratic constraint $\tfrac12 x^TQ_ix + q_i^Tx + s_i\le 0$
+(`NormConstraintLayer`, `SquaredNormConstraintLayer`, or an
+`ObjectiveConstraintLayer` around a linear or quadratic objective) has
+recession directions $\{d : Q_id = 0,\ q_i^Td\le 0\}$, so the ray
+check extends directly. The constraint contributes the row $q_i$, with a
+multiplier $\lambda_i\ge 0$, and its nullspace equations, and the dual
+system remains a linear program. It is, however, only the *closure* of
+the Lagrangian dual: the dual may use $Q_i$'s curvature only where
+$\lambda_i>0$, and that curvature then costs
+$-\tfrac12\eta_i^TW_i\eta_i/\lambda_i$ in the bound. Hence:
+
+- A certificate of the system's infeasibility is still a verified ray.
+- A solution with $\lambda_i>0$ wherever it uses $Q_i$ still bounds the
+  optimal value.
+- A solution that needs $\lambda_i=0$ bounds nothing, and the outcome is
+  `"inconclusive"`. Minimizing $x$ over $x^2\le y$ is the example: it
+  has no descending ray, yet it falls without bound along $(-t,t^2)$.
+
+That last case needs $q_i\notin\operatorname{range}(Q_i)$, a paraboloid
+such as an epigraph constraint. When every constraint's linear term lies
+in the range of its Hessian, as for norm balls and cylinders, the check
+is complete: the problem is either unbounded along a verified ray or
+bounded with a certified bound.
+
+*Example 5.* Minimize $-10^{-7}x_1 + x_2$ over $x_1\ge 0$ and
+$|x_2-1|\le 1$, a cylinder along $x_1$.
+
+```python
+from cvxium import NormConstraintLayer
+
+cylinder = Problem.minimize(LinearObjective(np.array([-1e-7, 1.0]))).subject_to(
+    ineq=[
+        NormConstraintLayer(np.array([[0.0, 1.0]]), np.array([1.0]), 1.0),
+        BoundsConstraintLayer(lb=[0.0, -np.inf]),
+    ]
+)
+diagnosis = find_unbounded_ray(cylinder, x0=np.array([1.0, 1.0]))
+assert diagnosis.outcome == "unbounded"
+np.testing.assert_allclose(diagnosis.ray, [1e7, 0.0])
 ```
 
 ## When a solve ends without a descending ray
