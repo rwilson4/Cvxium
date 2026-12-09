@@ -128,6 +128,11 @@ _RAY_SNAP_RTOL: float = 1.5e-8
 # 1e-3 (an LP with its objective scaled by 1e3) must.
 _DUAL_SCALE_RANGE: float = 100.0
 
+# Sufficient decrease a Mehrotra step must make in the dual residual: the step is
+# rejected when ‖r_dual‖ at the trial point exceeds (1 - this * step) ‖r_dual‖
+# (issue #142); see ``PrimalDualSolver._safeguarded_mehrotra_step``.
+_DUAL_RESIDUAL_DECREASE: float = 1e-2
+
 
 class _StallWatch:
     """Stall detector for a primal-dual iteration that has stopped making progress.
@@ -2904,8 +2909,20 @@ class PrimalDualSolver(Solver):
         and 43. The centering fallback alone also cost a fifth more iterations on
         bound-constrained QPs, where the scaled corrector resolves every rejected step,
         and raised the failures on 60 of #80's ball-constrained QPs from 17 to 19,
-        which the scaled corrector brings to 9. Scaling the corrector in every iteration instead does not
-        stop the growth of η (242 iterations on the slab).
+        which the scaled corrector brings to 9. Scaling the corrector in every
+        iteration instead does not stop the growth of η (242 iterations on the slab).
+
+        A step must also cut the dual residual: it is rejected, with the same two
+        fallbacks, when
+           ‖r_dual(x + s Δx, λ + s Δλ, ν + s Δν)‖ > (1 - c s) ‖r_dual‖,
+        with c = ``_DUAL_RESIDUAL_DECREASE``, unless the trial residual already meets
+        the outer tolerance. For a linear or quadratic objective r_dual is affine
+        along the step and shrinks by exactly 1 - s, so the test never fires. A
+        nonlinear objective can raise it: on a Huber rake (#142) the Mehrotra and
+        scaled steps kept ‖r_dual‖ near 1e-2 for 85 iterations, some raising it
+        fivefold, while η fell; the solve took 91 iterations, against 22 with the
+        test, and other seeds hit the iteration cap. The test costs one gradient
+        evaluation per candidate step.
 
         When no step is found, or the factorization fails, the damping grows (from zero
         to ‖rhs‖ / x_scale, rhs = -r_dual - G^T (r_cent / f), times ``singular_scale``
@@ -3006,6 +3023,28 @@ class PrimalDualSolver(Solver):
         m = max(lmbda.size, 1)
         s = -f
         mu = eta / m
+        outer = (
+            self.settings if self.settings is not None else OptimizationSettings()
+        ).outer
+        r_dual_norm = float(np.linalg.norm(r_dual))
+        _, dual_scale, _ = _pd_scales(outer, problem, x, a_eq, b_eq)
+        dual_floor = outer.tolerance * dual_scale
+
+        def trial_dual_norm(
+            step: float,
+            delta_x: npt.NDArray[np.float64],
+            delta_lmbda: npt.NDArray[np.float64],
+            delta_nu: npt.NDArray[np.float64],
+        ) -> float:
+            x_trial = x + step * delta_x
+            r = (
+                none_throws(problem.obj).gradient(x_trial)
+                + _PrimalDualKernel.gradient_residual(
+                    problem, x_trial, lmbda + step * delta_lmbda
+                )
+                + a_eq.T @ (nu + step * delta_nu)
+            )
+            return float(np.linalg.norm(r))
 
         def trial_gap(
             step: float | None,
@@ -3025,13 +3064,20 @@ class PrimalDualSolver(Solver):
             step: float | None,
             delta_x: npt.NDArray[np.float64],
             delta_lmbda: npt.NDArray[np.float64],
+            delta_nu: npt.NDArray[np.float64],
         ) -> bool:
             if soft is not None:
                 # In slack form the gap may rise while the residual falls (the first
                 # step off a feasible start trades f(x) + z for the objective), so
                 # only an inadmissible step falls back.
                 return step is None
-            return not trial_gap(step, delta_x, delta_lmbda) <= eta
+            if not trial_gap(step, delta_x, delta_lmbda) <= eta:
+                return True
+            assert step is not None  # Satisfy type-checker; trial_gap was inf
+            r_trial = trial_dual_norm(step, delta_x, delta_lmbda, delta_nu)
+            return r_trial > max(
+                (1.0 - _DUAL_RESIDUAL_DECREASE * step) * r_dual_norm, dual_floor
+            )
 
         for attempt in range(lm.max_attempts):
             try:
@@ -3073,7 +3119,7 @@ class PrimalDualSolver(Solver):
                 problem, x, f, delta_x, lmbda, delta_lmbda, gamma, beta, min_step, soft
             )
             a_aff = min(a_pri, a_dual)
-            if rejected(step, delta_x, delta_lmbda) and a_aff < 1.0:
+            if rejected(step, delta_x, delta_lmbda, delta_nu) and a_aff < 1.0:
                 kind = "scaled"
                 r_cent_cor = -lmbda * f - target + a_aff * cross
                 delta_x, delta_lmbda, delta_nu = solve(-r_dual, -r_cent_cor, -r_pri)
@@ -3089,7 +3135,7 @@ class PrimalDualSolver(Solver):
                     min_step,
                     soft,
                 )
-            if rejected(step, delta_x, delta_lmbda):
+            if rejected(step, delta_x, delta_lmbda, delta_nu):
                 kind = "centering"
                 # The fixed-t KKT residual is deliberately not the acceptance test
                 # above: the corrector targets σ μ rather than 1 / t, so a good
@@ -3227,6 +3273,18 @@ class PrimalDualSolver(Solver):
            λ = (‖∇f0‖ / ‖∇φ‖) λ̂,   so that ‖G^T λ‖ = ‖∇f0‖.
         Its products λ_i (-f_i) are all equal: the start is perfectly centered.
 
+        A row on its boundary, as a warm start from an earlier solve can leave one,
+        breaks that start: its 1 / s dominates ‖∇φ‖, so the scale collapses and every
+        other λ_i with it. In PyRake's frontier sweeps (#142) a row at -f_i = 4e-17 left
+        the others near 1e-15 against a dual residual of 0.1, and solves took hundreds
+        of iterations or hit the cap. So the centered start is held to the same range:
+        when its median λ_i falls more than ``_DUAL_SCALE_RANGE`` below the uniform
+        start that matches magnitudes, λ = (‖∇f0‖ / ‖G^T 1‖) 1, that uniform start is
+        used instead. Comparing duals, not slacks, keeps the test free of units: a
+        median-relative floor on the slacks also caught rows that were merely in
+        smaller units (seven of 19 rows of a test with data scaled by 1e6, at 1e-7 of
+        the median slack) and cost those solves up to five iterations.
+
         Two alternatives were tried and rejected:
         - Rescaling whenever it helps, not only at a wrong scale: matching magnitudes
           where ∇φ points along ∇f0 doubles the dual residual, and on a
@@ -3287,6 +3345,11 @@ class PrimalDualSolver(Solver):
         if not (norm_phi > 0.0 and math.isfinite(norm_phi)):
             return ones
         lmbda: npt.NDArray[np.float64] = (norm_f0 / norm_phi) * direction
+        # A row on its boundary dominates ‖∇φ‖ through its 1 / s and collapses every
+        # other row's λ (issue #142); the uniform start at the matching scale does not.
+        uniform = norm_f0 / norm_ones
+        if float(np.median(lmbda)) < uniform / _DUAL_SCALE_RANGE:
+            return np.full(f.size, uniform)
         return lmbda
 
     def _run_equality(
