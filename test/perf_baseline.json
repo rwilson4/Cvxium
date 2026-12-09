@@ -636,7 +636,7 @@
     58
   ],
   "test.solvers.test_barrier_solver.FlatPhase1BoxTest.test_issue_28_lp_is_solved_without_primal_dual_0_seed_0": [
-    93
+    92
   ],
   "test.solvers.test_barrier_solver.FlatPhase1BoxTest.test_issue_28_lp_is_solved_without_primal_dual_1_seed_3": [
     98
@@ -732,7 +732,7 @@
   ],
   "test.solvers.test_barrier_solver.UnboundedPhase1Test.test_solves_when_phase1_must_cross_into_the_band_2_shift_50": [
     0,
-    93
+    105
   ],
   "test.solvers.test_barrier_solver.UnboundedPhase1Test.test_solves_without_a_starting_point_0_bounds_first_barrier": [
     0,
@@ -1124,7 +1124,7 @@
     13
   ],
   "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_barrier_finds_a_feasible_start_0_seed_0": [
-    93
+    92
   ],
   "test.solvers.test_primal_dual_solver.DegenerateOptimumTest.test_barrier_finds_a_feasible_start_1_seed_3": [
     98
@@ -1136,7 +1136,7 @@
     8
   ],
   "test.solvers.test_primal_dual_solver.LevenbergDampingRelaxesTest.test_the_solve_converges_rather_than_running_to_the_cap": [
-    18
+    17
   ],
   "test.solvers.test_primal_dual_solver.NewtonBreakdownFallbackTest.test_a_late_breakdown_returns_the_best_iterate_0_inequality_only": [
     8,
@@ -1595,7 +1595,7 @@
     9
   ],
   "test.solvers.test_sparse_hsd.ProjectionInverseTest.test_tall_lps_solve_through_it_0": [
-    16
+    19
   ],
   "test.solvers.test_sparse_hsd.ProjectionInverseTest.test_tall_lps_solve_through_it_1": [
     6
@@ -1676,13 +1676,13 @@
     8
   ],
   "test.solvers.test_wide_linear_layer.WideLinearLayerTest.test_the_solve_finishes_0_barrier": [
-    135
+    131
   ],
   "test.solvers.test_wide_linear_layer.WideLinearLayerTest.test_the_solve_finishes_1_primal_dual": [
     26
   ],
   "test.solvers.test_wide_linear_layer.WideLinearLayerTest.test_the_solvers_agree": [
-    135,
+    131,
     26
   ],
   "test.test_documentation.DocumentationExamplesTest.test_banded_quadratic_programs_guide_examples_run": [
@@ -1707,7 +1707,7 @@
     64,
     73,
     10,
-    87
+    89
   ],
   "test.test_documentation.DocumentationExamplesTest.test_unbounded_problems_guide_examples_run": [
     1,
