@@ -191,6 +191,20 @@ def _certified_gap(
 # it carries rounding of a few eps times their magnitude.
 _GAP_ROUNDING: float = 64.0 * sys.float_info.epsilon
 
+# Re-centering when a step's certified dual lags the barrier surrogate (issue #134).
+# Centering stops on the Newton decrement, measured in the barrier Hessian, whose
+# curvature near the bounds dwarfs the objective's; the dual bound measures the same
+# stationarity residual in the Lagrangian's curvature, so a step that is centered by
+# the decrement can still leave the certified gap well above m / t. On a step whose
+# m / t already meets the outer tolerance and whose gap exceeds _RECENTER_LAG m / t,
+# the step is re-centered from its solution with the inner tolerance set to
+# _RECENTER_TIGHTEN times the decrement it reached (floored at
+# _RECENTER_MIN_TOLERANCE), for at most _RECENTER_ROUNDS rounds.
+_RECENTER_LAG: float = 1.25
+_RECENTER_TIGHTEN: float = 1e-2
+_RECENTER_MIN_TOLERANCE: float = 1e-12
+_RECENTER_ROUNDS: int = 2
+
 
 def _gap_within(
     gap: float, threshold: float, objective_value: float, dual_value: float
@@ -1188,6 +1202,11 @@ class BaseInteriorPointMethodSolver(Optimizer):
                 )
                 break
 
+            if not feasibility_mode:
+                result = self._recenter_lagging_dual(
+                    result, t, last_step=(nit + 1 == num_steps), outer_nit=nit + 1
+                )
+
             step_elapsed = 1000 * (time.time() - step_start_time)
             step_duality_gap = result.objective_value - result.dual_value
             self.settings.trace.on_centering_done(
@@ -1432,6 +1451,123 @@ class BaseInteriorPointMethodSolver(Optimizer):
         if self.is_feasible(x):
             return replace(feasibility_result, status=SolveStatus.FEASIBLE)
         return feasibility_result
+
+    def _recenter_lagging_dual(
+        self,
+        result: _CenteringOutcome,
+        t: float,
+        last_step: bool,
+        outer_nit: int,
+    ) -> _CenteringOutcome:
+        """Re-center a step whose certified dual lags the surrogate m / t (#134).
+
+        At an exactly centered point the certified gap f0(x) - g(λ, ν) equals the
+        barrier surrogate m / t (Boyd and Vandenberghe, 2004, section 11.2.2).
+        Centering stops when the Newton decrement, measured in the barrier Hessian,
+        falls below ``inner.tolerance``; near the bounds that Hessian's curvature
+        dwarfs the Lagrangian's, in which the dual evaluator measures the same
+        stationarity residual, so a step centered by the decrement can leave the
+        certified gap well above m / t at every t. On PyRake's warm-started
+        squared-L2 rakes it settled near 1e-6 while m / t fell to 1e-8, and the
+        solve ended ACCEPTABLE.
+
+        Only a step whose surrogate m / t already meets the outer tolerance is
+        considered: it is the step that should certify convergence, and a lag at a
+        smaller t is made up by the next step. When the gap exceeds
+        ``_RECENTER_LAG`` m / t, the step is centered again from
+        its solution with the inner tolerance set to ``_RECENTER_TIGHTEN`` times the
+        decrement it reached (floored at ``_RECENTER_MIN_TOLERANCE``), for at most
+        ``_RECENTER_ROUNDS`` rounds. Starting at the center's neighborhood, Newton's
+        method converges quadratically, so a round costs a few iterations. A round
+        is kept only when it shrinks the gap, and its iterations are merged into the
+        step's statistics.
+
+        Parameters
+        ----------
+         result : _CenteringOutcome
+            The completed centering step.
+         t : float
+            The step's barrier parameter.
+         last_step : bool
+            Whether the step is the schedule's last, passed to ``centering_step``.
+         outer_nit : int
+            The one-based outer iteration, passed to ``centering_step``.
+
+        Returns
+        -------
+         result : _CenteringOutcome
+            ``result``, or a re-centered step with a smaller certified gap.
+
+        References
+        ----------
+        Boyd, Stephen and Vandenberghe, Lieven, Convex Optimization, Cambridge
+        University Press, 2004.
+
+        """
+        surrogate = self.num_ineq_constraints / t
+        # Only a step whose surrogate already meets the outer tolerance is worth
+        # re-centering: it is the step that should certify convergence, and at a
+        # smaller t the next step makes up any lag anyway.
+        if surrogate > self.settings.outer.tolerance * self._gap_scale_at(
+            result.solution
+        ):
+            return result
+        tolerance = self.settings.inner.tolerance
+        for _ in range(_RECENTER_ROUNDS):
+            if result.status != 0 or not math.isfinite(result.dual_value):
+                break
+            gap = result.objective_value - result.dual_value
+            if (
+                not gap > _RECENTER_LAG * surrogate
+                or tolerance <= _RECENTER_MIN_TOLERANCE
+            ):
+                break
+            # Tighten from the decrement the step reached, which can already be
+            # below the configured tolerance; tightening the tolerance alone would
+            # then return the same point.
+            if result.suboptimalities:
+                tolerance = min(tolerance, result.suboptimalities[-1])
+            tolerance = max(tolerance * _RECENTER_TIGHTEN, _RECENTER_MIN_TOLERANCE)
+            saved = self.settings
+            self.settings = replace(
+                saved, inner=replace(saved.inner, tolerance=tolerance)
+            )
+            try:
+                again = self.centering_step(
+                    result.solution, t, last_step=last_step, outer_nit=outer_nit
+                )
+            except CenteringStepError:
+                break
+            finally:
+                self.settings = saved
+            if not again.objective_value - again.dual_value < gap:
+                break
+            logger.debug(
+                "Re-centered at t=%.3g (inner tolerance %.0e): certified gap %.3g -> "
+                "%.3g, surrogate m / t = %.3g.",
+                t,
+                tolerance,
+                gap,
+                again.objective_value - again.dual_value,
+                surrogate,
+            )
+            offset = len(result.btls_steps)
+            result = replace(
+                again,
+                nits=result.nits + again.nits,
+                suboptimalities=result.suboptimalities + again.suboptimalities,
+                btls_steps=result.btls_steps + again.btls_steps,
+                quadratic_from=(
+                    result.quadratic_from
+                    if result.quadratic_from is not None
+                    else (
+                        None
+                        if again.quadratic_from is None
+                        else offset + again.quadratic_from
+                    )
+                ),
+            )
+        return result
 
     def _gap_scale_at(self, x: npt.NDArray[np.float64]) -> float:
         """Return the gap test's scale S at x (see ``OuterSettings.objective_scale``).
