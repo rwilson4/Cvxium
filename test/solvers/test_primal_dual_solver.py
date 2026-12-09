@@ -1826,9 +1826,15 @@ class DegenerateOptimumTest(unittest.TestCase):
         result = BarrierSolver().solve(problem)
 
         self.assertEqual(result.solver, "barrier")
-        self.assertIn(
-            result.status, (SolveStatus.OPTIMAL, SolveStatus.ACCEPTABLE), result.message
+        # Seeds 0 and 3 must reach OPTIMAL. On seed 7 the structured KKT solve breaks
+        # down at t = 1e8 on some platforms' rounding (OpenBLAS on x86), beyond
+        # what refinement can recover, and the solve stops at ACCEPTABLE (#135).
+        expected = (
+            (SolveStatus.OPTIMAL,)
+            if seed != 7
+            else (SolveStatus.OPTIMAL, SolveStatus.ACCEPTABLE)
         )
+        self.assertIn(result.status, expected, result.message)
         self.assertTrue(problem.is_feasible(result.solution))
         eq = none_throws(problem.eq)
         np.testing.assert_allclose(eq.A @ result.solution, eq.b, rtol=0.0, atol=1e-10)

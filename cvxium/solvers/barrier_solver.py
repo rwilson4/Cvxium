@@ -1237,6 +1237,19 @@ class _BarrierAdapter(InteriorPointMethodSolver):
         feasible iterate the residual is at rounding level, so the step is unchanged.
         The cost is one product A x, O(p M), against the solve's O(p^2 M).
 
+        The saddle is solved with iterative refinement (``SaddleSystem.solve_refined``).
+        At high t on a degenerate LP, the diagonal-plus-low-rank Hessian spans many
+        orders of magnitude, and the Schur-complement elimination loses accuracy
+        long before the KKT system itself is numerically singular: on issue #28's LP
+        its relative residual grows from 1e-16 at t = 1e5 to above 1 at t = 1e8, where
+        a dense LU solve still reaches 1e-15. Such a step can point uphill, ending
+        the centering step and the schedule early (issue #135). Refinement corrects
+        the step from its residual, at the cost of one product with the KKT matrix
+        when the solve is already accurate and one more solve per correction when it
+        is not. It cannot help once the solve's relative error exceeds one, since a
+        correction from the same solve then fails to reduce the residual; on issue
+        #28's LP that happens at t = 1e8 under some platforms' rounding.
+
         When the solve raises ``NewtonStepError``, it is retried once with H + δ I,
         where δ is ``_SINGULAR_DAMPING`` times the curvature r^T H r / r^T r along the
         right-hand side r = -∇ft. The case this is for is a lineality space (issue
@@ -1299,7 +1312,9 @@ class _BarrierAdapter(InteriorPointMethodSolver):
             # No equality constraints => empty nu vector.
             return system.solve(rhs), np.zeros(0)
         assert self._problem.eq is not None
-        return self._problem.eq.saddle_system(system).solve(rhs, self.b - self.A @ x)
+        return self._problem.eq.saddle_system(system).solve_refined(
+            rhs, self.b - self.A @ x
+        )
 
     def evaluate_dual(
         self,
