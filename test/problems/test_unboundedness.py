@@ -5,11 +5,11 @@ from dataclasses import replace
 
 import numpy as np
 import numpy.typing as npt
+import scipy.linalg
 import scipy.sparse
 from parameterized import parameterized
 
 from cvxium._typing import none_throws
-from cvxium.exceptions import InteriorPointMethodError
 from cvxium.linalg.systems import (
     BandedSystem,
     BlockDiagonalSystem,
@@ -38,7 +38,7 @@ from cvxium.problems.unboundedness import (
     find_unbounded_ray,
     verify_ray,
 )
-from cvxium.solvers.barrier_solver import BarrierSolver
+from cvxium.solvers.barrier_solver import BarrierSolver, _BarrierAdapter
 from cvxium.solvers.hsd_solver import HsdSolver
 from cvxium.solvers.primal_dual_solver import PrimalDualSolver
 from cvxium.solvers.solver import Solver
@@ -366,8 +366,8 @@ class SolveCertifiesUnboundedTest(unittest.TestCase):
     def test_weak_descent_is_unbounded(
         self, solver_type: type[Solver], eps: float, as_rows: bool
     ) -> None:
-        # Each solver alone misses this ray (MAX_ITERATIONS, a raised error, or
-        # OPTIMAL/ACCEPTABLE with an uncertified bound); the dual check finds it.
+        # Some solvers alone miss this ray (MAX_ITERATIONS, or OPTIMAL/ACCEPTABLE
+        # with an uncertified bound); the dual check finds it.
         problem = _weak_descent(eps, as_rows=as_rows)
         x0 = None if solver_type is HsdSolver else np.array([0.5, 0.5])
         result = problem.solve(solver=solver_type(), x0=x0)
@@ -382,12 +382,17 @@ class SolveCertifiesUnboundedTest(unittest.TestCase):
         problem = _weak_descent(1e-7, as_rows=False)
         result = problem.solve(solver=HsdSolver(), certify_unbounded=False)
         self.assertIs(result.status, SolveStatus.OPTIMAL)
-        with self.assertRaises(InteriorPointMethodError):
-            problem.solve(
-                solver=BarrierSolver(),
-                x0=np.array([0.5, 0.5]),
-                certify_unbounded=False,
-            )
+
+    def test_the_barrier_certifies_the_weak_ray_itself(self) -> None:
+        # Its own ray watch used to need exact zeros and raised a line-search error
+        # here; it now verifies through the dual's tolerance (issue #47).
+        problem = _weak_descent(1e-7, as_rows=False)
+        result = problem.solve(
+            solver=BarrierSolver(),
+            x0=np.array([0.5, 0.5]),
+            certify_unbounded=False,
+        )
+        self.assertIs(result.status, SolveStatus.UNBOUNDED)
 
     def test_no_finite_dual_value_bounds_nothing(self) -> None:
         # PD stops short on the weak descent; its dual value is -inf, so its
@@ -675,3 +680,66 @@ class ManyFreeCoordinatesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _dense_low_rank_qp(
+    shift: float = 0.0,
+) -> tuple[
+    Problem,
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+]:
+    """The example of issue #47: a dense rank-4 Q with a descending null direction.
+
+    Only 8 rows bound 12 free coordinates, so the cost falls along a direction in
+    null(Q) that keeps every row; no computed direction makes Q d exactly zero.
+    ``shift`` adds shift * I to Q, which removes the null space.
+
+    Returns the problem, a strictly feasible start, Q, c and the rows G.
+    """
+    rng = np.random.default_rng(0)
+    n = 12
+    F = rng.standard_normal((n, 4))
+    Q = F @ F.T + shift * np.eye(n)
+    G = rng.standard_normal((20, n))[:8]
+    x_c = rng.standard_normal(n)
+    h = G @ x_c + 1.0
+    c = rng.standard_normal(n)
+    problem = Problem.minimize(
+        QuadraticObjective(c=c, hessian_contribution=DenseSystem(Q))
+    ).subject_to(ineq=[LinearInequalityConstraintLayer(G, cu=h)])
+    return problem, x_c, Q, c, G
+
+
+class InSolverRayTest(unittest.TestCase):
+    """The solvers' own ray checks share ``verify_ray``'s tolerance (issue #47)."""
+
+    @parameterized.expand([(BarrierSolver,), (PrimalDualSolver,)])
+    def test_dense_low_rank_nullspace_ray_is_certified_directly(
+        self, solver_type: type[Solver]
+    ) -> None:
+        # Before: Barrier raised from its line search, and PD ran 1000 iterations
+        # to MAX_ITERATIONS with the objective at -1e248.
+        problem, x_c, Q, c, G = _dense_low_rank_qp()
+        result = solver_type().solve(problem, x_c)
+        self.assertIs(result.status, SolveStatus.UNBOUNDED, result.message)
+        self.assertLessEqual(result.n_iterations, 10)
+        d = none_throws(none_throws(result.certificate).primal_witness)
+        scale = float(np.linalg.norm(Q)) * float(np.linalg.norm(d))
+        self.assertLess(float(np.linalg.norm(Q @ d)), 1e-9 * scale)
+        self.assertLess(float(c @ d), 0.0)
+        self.assertLessEqual(float(np.max(G @ d)), 1e-9 * float(np.abs(G).sum()))
+
+    def test_curvature_along_the_ray_is_still_rejected(self) -> None:
+        # The ray certified on the rank-4 Q keeps every row; with 1e-6 I added to Q
+        # it has curvature well above rounding, the problem is bounded, and only
+        # that curvature can reject it.
+        problem, x_c, *_ = _dense_low_rank_qp()
+        result = PrimalDualSolver().solve(problem, x_c)
+        d = none_throws(none_throws(result.certificate).primal_witness)
+        d = d / float(np.linalg.norm(d))
+        self.assertIsNotNone(_BarrierAdapter(problem).recession_ray(x_c, d))
+        curved, *_ = _dense_low_rank_qp(shift=1e-6)
+        self.assertIsNone(_BarrierAdapter(curved).recession_ray(x_c, d))

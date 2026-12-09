@@ -792,11 +792,10 @@ def _verify_recession_direction(
     The candidate is the step's primal direction, and then the same direction with
     every component below ``_RAY_SNAP_RTOL`` times its largest set to zero. On an
     unbounded problem the direction's components along the ray grow without bound
-    while those on bounded coordinates stay O(1), but they are only exactly zero,
-    as the exact verification needs, once they underflow relative to the rest. Snapping
-    tests the ray as soon as it dominates. Both candidates pass the same exact test
-    (``recession_slope``), so the snap only proposes directions; it cannot
-    certify a false one.
+    while those on bounded coordinates stay O(1); snapping them to zero tests the ray
+    as soon as it dominates, even where the verification would not clean them. Both candidates pass the same test
+    (``recession_ray``; for a program the dual check reads, ``verify_ray``'s relative
+    tolerance), so the snap only proposes directions; it cannot certify a false one.
 
     Parameters
     ----------
@@ -829,10 +828,9 @@ def _verify_recession_direction(
     for candidate in candidates:
         norm = float(np.linalg.norm(candidate))
         if 0.0 < norm < math.inf:
-            d = candidate / norm
-            slope = adapter.recession_slope(x, d)
-            if slope is not None and slope < 0.0:
-                return d
+            verified = adapter.recession_ray(x, candidate / norm)
+            if verified is not None and verified[1] < 0.0:
+                return verified[0]
     witness = adapter.find_structured_recession_direction(x)
     if witness is not None:
         return witness[0]
