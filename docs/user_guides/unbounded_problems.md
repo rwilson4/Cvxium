@@ -96,11 +96,14 @@ rejects it. Curvature below it is indistinguishable from rounding. Along such a
 direction from $x$, the objective keeps falling up to a step of
 $-\nabla f(x)^Td/(d^TQd)$, which is enormous at that level.
 
-`BarrierSolver` looks for a run of centering steps that grow the
-iterate geometrically. `PrimalDualSolver` checks candidate Newton
-directions from feasible iterates. For supported low-rank quadratic
-objectives, both can also search for a ray with an auxiliary linear
-program. The search combines the objective's nullspace equations
+Both solvers check for a ray only once there is evidence of one, so a
+bounded solve pays nothing for the check. `BarrierSolver` waits for a
+run of centering steps that grow the iterate geometrically.
+`PrimalDualSolver` waits for three feasible steps in a row that each
+grow $\lVert x\rVert$ by half or more beyond $\max(\lVert x\rVert, 1)$,
+or for a breakdown of its Newton system. It then checks the Newton
+direction. For supported low-rank quadratic objectives, both can also
+search for a ray with an auxiliary linear program. The search combines the objective's nullspace equations
 with affine constraints, bounds, and supported norm equations. A
 candidate from that search goes through verification against the
 original model before Cvxium returns `UNBOUNDED`.

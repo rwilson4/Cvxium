@@ -71,6 +71,8 @@ from ..solvers.line_search import (
     mehrotra_step_cap,
 )
 from ..solvers.optimization import (
+    _RAY_GROWTH,
+    _RAY_PATIENCE,
     ProblemCertifiablyInfeasibleError,
     _certifies_infeasibility,
     _dual_scale,
@@ -780,10 +782,46 @@ def _clamp_dual_after_update(
     return lmbda
 
 
+def _ray_steps(
+    count: int, x: npt.NDArray[np.float64], step: npt.NDArray[np.float64]
+) -> int:
+    """Return the run of geometric-growth steps after taking ``step`` from x.
+
+    A primal-dual iterate following a recession ray grows geometrically, as the
+    barrier's centering iterate does (``_RAY_GROWTH``); on a bounded problem it
+    settles. Checking for a ray only after ``_RAY_PATIENCE`` steps in a row that each
+    grow ‖x‖ by ``_RAY_GROWTH`` or more keeps the check, and the auxiliary linear
+    program it may run, off bounded solves (issue #46). The trigger only decides when
+    to check; the check decides what is certified. Growth is measured against
+    max(‖x‖, 1).
+
+    Parameters
+    ----------
+     count : int
+        The run before this step.
+     x : npt.NDArray[np.float64]
+        The iterate before the step.
+     step : npt.NDArray[np.float64]
+        The step about to be taken (step length times direction).
+
+    Returns
+    -------
+     count : int
+        The run including this step: count + 1 when it grows ‖x‖ geometrically,
+        otherwise 0.
+
+    """
+    # Growth from a norm below 1 is a start settling, not a ray: a simplex start at
+    # 1/n per coordinate triples in norm on its way to a vertex.
+    scale = max(float(np.linalg.norm(x)), 1.0)
+    grew = float(np.linalg.norm(x + step)) >= _RAY_GROWTH * scale
+    return count + 1 if grew else 0
+
+
 def _verify_recession_direction(
     adapter: _BarrierAdapter,
     x: npt.NDArray[np.float64],
-    delta_x: npt.NDArray[np.float64],
+    delta_x: npt.NDArray[np.float64] | None,
     feasibility_error: float,
     tolerance: float,
 ) -> npt.NDArray[np.float64] | None:
@@ -803,8 +841,9 @@ def _verify_recession_direction(
         The problem's adapter, which verifies a candidate.
      x : npt.NDArray[np.float64]
         Feasible iterate, of length M.
-     delta_x : npt.NDArray[np.float64]
-        Candidate direction, of length M.
+     delta_x : npt.NDArray[np.float64] | None
+        Candidate direction, of length M; ``None`` after a breakdown, when only the
+        structured search runs.
      feasibility_error : float
         Largest constraint violation at ``x``.
      tolerance : float
@@ -818,10 +857,12 @@ def _verify_recession_direction(
     """
     if not feasibility_error <= tolerance:
         return None
-    delta_x = adapter.prepare_recession_direction(delta_x)
-    largest = float(np.max(np.abs(delta_x), initial=0.0))
-    candidates = [delta_x]
-    if 0.0 < largest < math.inf:
+    candidates = []
+    if delta_x is not None:
+        delta_x = adapter.prepare_recession_direction(delta_x)
+        largest = float(np.max(np.abs(delta_x), initial=0.0))
+        candidates.append(delta_x)
+    if delta_x is not None and 0.0 < largest < math.inf:
         snapped = np.where(np.abs(delta_x) <= _RAY_SNAP_RTOL * largest, 0.0, delta_x)
         if not np.array_equal(snapped, delta_x):
             candidates.append(snapped)
@@ -1689,6 +1730,9 @@ class PrimalDualSolver(Solver):
         # An infeasible start (#101) leaves the recession test to the Phase I path it
         # falls back to: the test needs a feasible iterate.
         check_ray = feasibility_threshold is None and not infeasible_start
+        # Consecutive steps that grew the iterate geometrically; the ray is checked
+        # only past ``_RAY_PATIENCE`` of them, as the barrier does (issue #46).
+        ray_steps = 0
         direction = None
         nit = 0
         for nit in range(max_iter):
@@ -1825,6 +1869,19 @@ class PrimalDualSolver(Solver):
                     soft=soft,
                 )
             except NewtonStepError as e:
+                # A breakdown is also a sign of a ray (issue #46): an unbounded
+                # problem's Newton system can fail before the iterate has grown.
+                if check_ray:
+                    direction = _verify_recession_direction(
+                        adapter, x, None, float(np.max(f_true, initial=0.0)), outer_tol
+                    )
+                    if direction is not None:
+                        status = 2
+                        message = (
+                            "Verified a feasible recession direction with negative "
+                            "slope."
+                        )
+                        break
                 # Near a degenerate optimum the Newton system can break down
                 # after the iterates are already good enough. Hand back the best
                 # one, as a stall would, rather than discard it.
@@ -1844,7 +1901,8 @@ class PrimalDualSolver(Solver):
             damping = info.next_damping
             if info.attempts > 0:
                 trace.on_pd_damping_engaged(nit, info.damping_used, info.attempts)
-            if check_ray:
+            ray_steps = _ray_steps(ray_steps, x, info.step * info.delta_x)
+            if check_ray and ray_steps >= _RAY_PATIENCE:
                 direction = _verify_recession_direction(
                     adapter,
                     x,
@@ -3351,6 +3409,9 @@ class PrimalDualSolver(Solver):
         # An infeasible start (#101) leaves the recession test to the Phase I path it
         # falls back to: the test needs a feasible iterate.
         check_ray = feasibility_threshold is None and not infeasible_start
+        # Consecutive steps that grew the iterate geometrically; the ray is checked
+        # only past ``_RAY_PATIENCE`` of them, as the barrier does (issue #46).
+        ray_steps = 0
         direction = None
         nit = 0
         for nit in range(max_iter):
@@ -3482,7 +3543,22 @@ class PrimalDualSolver(Solver):
                     soft=soft,
                 )
             except NewtonStepError as e:
-                # Same fallback as the inequality-only path (see ``_run``).
+                # Same ray check and fallback as the inequality-only path (``_run``).
+                if check_ray:
+                    direction = _verify_recession_direction(
+                        adapter,
+                        x,
+                        None,
+                        max(float(np.max(f_true, initial=0.0)), pri_norm),
+                        outer_tol,
+                    )
+                    if direction is not None:
+                        status = 2
+                        message = (
+                            "Verified a feasible recession direction with negative "
+                            "slope."
+                        )
+                        break
                 if not stall.within_soft_tolerance:
                     raise
                 status = 1
@@ -3496,7 +3572,8 @@ class PrimalDualSolver(Solver):
                 nu = none_throws(stall.best_nu)
                 trace.on_early_stop(nit + 1)
                 break
-            if check_ray:
+            ray_steps = _ray_steps(ray_steps, x, info.step * info.delta_x)
+            if check_ray and ray_steps >= _RAY_PATIENCE:
                 direction = _verify_recession_direction(
                     adapter,
                     x,
