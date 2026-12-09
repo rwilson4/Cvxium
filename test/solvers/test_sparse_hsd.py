@@ -865,11 +865,29 @@ class ProjectionInverseTest(unittest.TestCase):
         R, w, delta, rows = self._system(explicit, 9.0)
         M = np.diag(delta) + (R.toarray() * w) @ R.toarray().T
         inverse = _ProjectionInverse(R, w, delta, rows)
-        cholesky = scipy.linalg.cho_factor(M)
+        # M's condition number is about 3e18. OpenBLAS's Cholesky factors it, but
+        # Accelerate's gives up on a leading minor; LU with partial pivoting, also
+        # backward stable, still factors it and serves as the reference there.
+        try:
+            cholesky = scipy.linalg.cho_factor(M)
+
+            def reference_solve(
+                rhs: npt.NDArray[np.float64],
+            ) -> npt.NDArray[np.float64]:
+                return np.asarray(scipy.linalg.cho_solve(cholesky, rhs))
+
+        except np.linalg.LinAlgError:
+            lu = scipy.linalg.lu_factor(M)
+
+            def reference_solve(
+                rhs: npt.NDArray[np.float64],
+            ) -> npt.NDArray[np.float64]:
+                return np.asarray(scipy.linalg.lu_solve(lu, rhs))
+
         rng = np.random.default_rng(7)
         stiff = np.asarray(R @ (w * rng.standard_normal(R.shape[1])))
         for rhs in (rng.standard_normal(R.shape[0]), stiff):
-            reference = self._residual(M, scipy.linalg.cho_solve(cholesky, rhs), rhs)
+            reference = self._residual(M, reference_solve(rhs), rhs)
             self.assertLessEqual(
                 self._residual(M, inverse(rhs), rhs), 10.0 * reference + 1e-13
             )
