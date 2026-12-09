@@ -1244,8 +1244,11 @@ class _BarrierAdapter(InteriorPointMethodSolver):
         its relative residual grows from 1e-16 at t = 1e5 to above 1 at t = 1e8, where
         a dense LU solve still reaches 1e-15. Such a step can point uphill, ending
         the centering step and the schedule early (issue #135). Refinement corrects
-        it from the residual at the cost of one product with the KKT matrix when the
-        solve is already accurate, and one more solve per correction when it is not.
+        the step from its residual, at the cost of one product with the KKT matrix
+        when the solve is already accurate and one more solve per correction when it
+        is not. It cannot help once the solve's relative error exceeds one, since a
+        correction from the same solve then fails to reduce the residual; on issue
+        #28's LP that happens at t = 1e8 under some platforms' rounding.
 
         When the solve raises ``NewtonStepError``, it is retried once with H + δ I,
         where δ is ``_SINGULAR_DAMPING`` times the curvature r^T H r / r^T r along the
