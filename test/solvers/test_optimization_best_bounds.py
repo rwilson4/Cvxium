@@ -21,6 +21,7 @@ from unittest.mock import patch
 import numpy as np
 import numpy.typing as npt
 
+from cvxium.exceptions import CenteringStepError
 from cvxium.linalg.systems import DiagonalSystem
 from cvxium.problems.linear_constraints import (
     BoundsConstraintLayer,
@@ -374,3 +375,97 @@ class GapWithinTest(unittest.TestCase):
     def test_an_uncertified_dual_counts_only_the_primal(self) -> None:
         self.assertTrue(_gap_within(1e-6 + 1e-17, 1e-6, 0.05, float("-inf")))
         self.assertFalse(_gap_within(1e-6 + 1e-12, 1e-6, 0.05, float("-inf")))
+
+
+class RecenterLaggingDualTest(unittest.TestCase):
+    """A step whose certified dual lags m / t is re-centered tighter (issue #134).
+
+    Centering stops on the barrier's Newton decrement, which can be small while the
+    dual, measured in the Lagrangian's curvature, still lags: PyRake's warm-started
+    squared-L2 rakes settled at a certified gap near 1e-6 with m / t at 1e-8.
+    """
+
+    M: int = 3
+
+    def _adapter(self) -> _BarrierAdapter:
+        problem = Problem(
+            obj=QuadraticObjective(
+                c=-np.ones(3), hessian_contribution=DiagonalSystem(np.ones(3))
+            ),
+            ineq=[BoundsConstraintLayer(lb=0.0, dimension=3)],
+        )
+        return _BarrierAdapter(problem=problem, settings=OptimizationSettings())
+
+    def _recenter(
+        self,
+        adapter: _BarrierAdapter,
+        step: _CenteringOutcome,
+        t: float,
+        outcomes: list[_CenteringOutcome | Exception],
+    ) -> tuple[_CenteringOutcome, list[float]]:
+        """Re-center ``step`` with scripted rounds; return it and their tolerances."""
+        tolerances: list[float] = []
+
+        def scripted(
+            x: npt.NDArray[np.float64], t: float, last_step: bool, outer_nit: int
+        ) -> _CenteringOutcome:
+            tolerances.append(adapter.settings.inner.tolerance)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        with patch.object(adapter, "centering_step", new=scripted):
+            result = adapter._recenter_lagging_dual(
+                step, t, last_step=True, outer_nit=10
+            )
+        return result, tolerances
+
+    def test_a_lagging_dual_is_re_centered_from_the_reached_decrement(self) -> None:
+        adapter = self._adapter()
+        t = 3e7  # m / t = 1e-7, within the 1e-6 tolerance
+        lagging = _result(5.0 + 2e-7, 5.0, 1.0)  # gap 2 m / t, decrement 2e-7
+        centered = _result(5.0 + 1e-7, 5.0, 2.0)
+        result, tolerances = self._recenter(adapter, lagging, t, [centered])
+        self.assertAlmostEqual(result.objective_value - result.dual_value, 1e-7)
+        np.testing.assert_array_equal(result.solution, np.full(3, 2.0))
+        # Tightened from the decrement reached (2e-7), not the configured 1e-6.
+        self.assertEqual(len(tolerances), 1)
+        self.assertAlmostEqual(tolerances[0], 2e-9)
+        # The rounds' iterations are merged into the step.
+        self.assertEqual(result.nits, 4)
+        self.assertEqual(len(result.suboptimalities), 2)
+        self.assertEqual(adapter.settings.inner.tolerance, 1e-6)
+
+    def test_a_step_short_of_the_tolerance_is_left_alone(self) -> None:
+        # m / t = 3e-6 > 1e-6: the next step makes up any lag.
+        adapter = self._adapter()
+        lagging = _result(5.0 + 6e-6, 5.0, 1.0)
+        result, tolerances = self._recenter(adapter, lagging, 1e6, [])
+        self.assertIs(result, lagging)
+        self.assertEqual(tolerances, [])
+
+    def test_a_dual_that_keeps_up_is_left_alone(self) -> None:
+        adapter = self._adapter()
+        close = _result(5.0 + 1.1e-7, 5.0, 1.0)  # 1.1 m / t, under the 1.25 lag
+        result, tolerances = self._recenter(adapter, close, 3e7, [])
+        self.assertIs(result, close)
+        self.assertEqual(tolerances, [])
+
+    def test_a_round_that_does_not_help_is_discarded(self) -> None:
+        adapter = self._adapter()
+        lagging = _result(5.0 + 2e-7, 5.0, 1.0)
+        worse = _result(5.0 + 3e-7, 5.0, 2.0)
+        result, tolerances = self._recenter(adapter, lagging, 3e7, [worse])
+        self.assertIs(result, lagging)
+        self.assertEqual(len(tolerances), 1)
+
+    def test_a_failed_round_keeps_the_step_and_restores_the_settings(self) -> None:
+        adapter = self._adapter()
+        lagging = _result(5.0 + 2e-7, 5.0, 1.0)
+        failure = CenteringStepError(
+            message="scripted", suboptimality=1.0, last_iterate=np.full(3, 1.0)
+        )
+        result, _ = self._recenter(adapter, lagging, 3e7, [failure])
+        self.assertIs(result, lagging)
+        self.assertEqual(adapter.settings.inner.tolerance, 1e-6)
