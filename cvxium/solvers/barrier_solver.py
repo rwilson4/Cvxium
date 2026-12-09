@@ -13,11 +13,13 @@ shared by the inequality-only and equality paths.
 from __future__ import annotations
 
 import time
+import warnings
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import numpy.typing as npt
+import scipy.linalg
 import scipy.optimize
 import scipy.sparse
 import scipy.sparse.linalg
@@ -51,6 +53,7 @@ from ..solvers.optimization import (
     TrivialFeasibilitySolver,
     _barrier_solveresult,
     _CenteringOutcome,
+    logger,
 )
 from ..solvers.phase1 import _SlackActiveLayer
 from ..solvers.settings import (
@@ -82,6 +85,113 @@ _DUAL_REGION_DECREMENT_SQ_MAX: float = 0.68**2
 # Damping of the retry after a singular Newton system, relative to the curvature
 # r^T H r / r^T r along the right-hand side r (see ``_BarrierAdapter.newton_step``).
 _SINGULAR_DAMPING: float = 1e-8
+
+# Dense fallback for a structured KKT solve that refinement cannot make accurate
+# (issue #135). A refined solve on a well-conditioned system lands at 1e-10 or below,
+# so a relative residual above _DENSE_FALLBACK_RTOL marks a structured elimination
+# that has broken down. Dense LU of the assembled KKT matrix costs O((n + p)^3), so it
+# is tried only up to _DENSE_FALLBACK_MAX_ORDER unknowns.
+_DENSE_FALLBACK_RTOL: float = 1e-8
+_DENSE_FALLBACK_MAX_ORDER: int = 2_000
+
+
+def _kkt_relative_residual(
+    system: MatrixSystem,
+    A: npt.NDArray[np.float64],
+    b_top: npt.NDArray[np.float64],
+    b_bottom: npt.NDArray[np.float64],
+    delta_x: npt.NDArray[np.float64],
+    nu: npt.NDArray[np.float64],
+) -> float:
+    """Return ‖K z - rhs‖ / ‖rhs‖ for K = [H A^T; A 0], z = [Δx; ν], rhs = [b_top; b_bottom].
+
+    Parameters
+    ----------
+     system : MatrixSystem
+        The Hessian block H.
+     A : npt.NDArray[np.float64]
+        The equality matrix, of shape (p, n).
+     b_top : npt.NDArray[np.float64]
+        Top block of the right-hand side, of length n.
+     b_bottom : npt.NDArray[np.float64]
+        Bottom block of the right-hand side, of length p.
+     delta_x : npt.NDArray[np.float64]
+        Primal step, of length n.
+     nu : npt.NDArray[np.float64]
+        Equality multipliers, of length p.
+
+    Returns
+    -------
+     residual : float
+        The relative residual; 0 when the right-hand side is zero, and non-finite
+        when the solution is.
+
+    """
+    r_top = b_top - system.multiply(delta_x) - A.T @ nu
+    r_bottom = b_bottom - A @ delta_x
+    rhs_norm = float(np.hypot(np.linalg.norm(b_top), np.linalg.norm(b_bottom)))
+    if rhs_norm == 0.0:
+        return 0.0
+    return float(np.hypot(np.linalg.norm(r_top), np.linalg.norm(r_bottom))) / rhs_norm
+
+
+def _dense_kkt_solve(
+    system: MatrixSystem,
+    A: npt.NDArray[np.float64],
+    b_top: npt.NDArray[np.float64],
+    b_bottom: npt.NDArray[np.float64],
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None:
+    r"""Solve the KKT system by dense LU of the assembled matrix, or return ``None``.
+
+    Assembles
+            _        _
+       K = |  H   A^T |
+           |_ A    0 _|
+    with H from ``system.multiply`` on the identity, O(n^2) products, and solves
+    K z = [b_top; b_bottom] by LU with partial pivoting, O((n + p)^3). Pivoting picks
+    the elimination order from the entries, where a structured solve eliminates H's
+    diagonal base first; on a degenerate LP near its optimum that order meets a
+    reduced system with condition number 1e15 or more, while the assembled K is
+    still solved to rounding (issue #135).
+
+    Parameters
+    ----------
+     system : MatrixSystem
+        The Hessian block H, of order n.
+     A : npt.NDArray[np.float64]
+        The equality matrix, of shape (p, n).
+     b_top : npt.NDArray[np.float64]
+        Top block of the right-hand side, of length n.
+     b_bottom : npt.NDArray[np.float64]
+        Bottom block of the right-hand side, of length p.
+
+    Returns
+    -------
+     solution : tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None
+        The primal step and the equality multipliers, or ``None`` when K is singular
+        to working precision or the solution is not finite.
+
+    """
+    n, p = system.dimension, A.shape[0]
+    H = np.asarray(system.multiply(np.eye(n)), dtype=np.float64)
+    # Symmetrize: the column-by-column products agree with H^T only to rounding.
+    H = 0.5 * (H + H.T)
+    K = np.block([[H, A.T], [A, np.zeros((p, p))]])
+    # lu_factor rather than solve: solve estimates the condition number and warns on
+    # exactly the ill-conditioned K this fallback exists for, where the caller judges
+    # the solution by its residual instead.
+    with warnings.catch_warnings():
+        # An exactly zero pivot warns; the non-finite check below rejects it.
+        warnings.simplefilter("ignore", scipy.linalg.LinAlgWarning)
+        try:
+            z = scipy.linalg.lu_solve(
+                scipy.linalg.lu_factor(K), np.concatenate([b_top, b_bottom])
+            )
+        except (np.linalg.LinAlgError, ValueError):
+            return None
+    if not np.all(np.isfinite(z)):
+        return None
+    return np.asarray(z[:n], dtype=np.float64), np.asarray(z[n:], dtype=np.float64)
 
 
 def _singular_damping(
@@ -1248,7 +1358,12 @@ class _BarrierAdapter(InteriorPointMethodSolver):
         when the solve is already accurate and one more solve per correction when it
         is not. It cannot help once the solve's relative error exceeds one, since a
         correction from the same solve then fails to reduce the residual; on issue
-        #28's LP that happens at t = 1e8 under some platforms' rounding.
+        #28's LP that happens at t = 1e8 under some platforms' rounding. So when the
+        refined residual stays above ``_DENSE_FALLBACK_RTOL`` and the KKT system has at
+        most ``_DENSE_FALLBACK_MAX_ORDER`` unknowns, the step is solved again by dense
+        LU of the assembled KKT matrix (``_dense_kkt_solve``), whose pivoting avoids
+        the structured elimination's breakdown, and whichever step has the smaller
+        residual is kept. A larger problem keeps the refined step.
 
         When the solve raises ``NewtonStepError``, it is retried once with H + δ I,
         where δ is ``_SINGULAR_DAMPING`` times the curvature r^T H r / r^T r along the
@@ -1312,9 +1427,28 @@ class _BarrierAdapter(InteriorPointMethodSolver):
             # No equality constraints => empty nu vector.
             return system.solve(rhs), np.zeros(0)
         assert self._problem.eq is not None
-        return self._problem.eq.saddle_system(system).solve_refined(
-            rhs, self.b - self.A @ x
+        A = self.A
+        r_eq = self.b - A @ x
+        delta_x, nu = self._problem.eq.saddle_system(system).solve_refined(rhs, r_eq)
+        # Dense fallback when refinement could not make the structured solve accurate
+        # (issue #135); see ``calculate_newton_step``.
+        if system.dimension + A.shape[0] > _DENSE_FALLBACK_MAX_ORDER:
+            return delta_x, nu
+        residual = _kkt_relative_residual(system, A, rhs, r_eq, delta_x, nu)
+        if not residual > _DENSE_FALLBACK_RTOL:
+            return delta_x, nu
+        dense = _dense_kkt_solve(system, A, rhs, r_eq)
+        if dense is None:
+            return delta_x, nu
+        dense_residual = _kkt_relative_residual(system, A, rhs, r_eq, *dense)
+        logger.debug(
+            "Structured KKT solve left relative residual %.1e; dense LU gives %.1e.",
+            residual,
+            dense_residual,
         )
+        if dense_residual < residual:
+            return dense
+        return delta_x, nu
 
     def evaluate_dual(
         self,

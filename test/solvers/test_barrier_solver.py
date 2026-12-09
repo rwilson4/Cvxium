@@ -50,6 +50,7 @@ from cvxium.problems.result import (
     SolveResult,
     SolveStatus,
 )
+from cvxium.solvers import barrier_solver
 from cvxium.solvers.barrier_solver import (
     _DUAL_REGION_DECREMENT_SQ_MAX,
     BarrierSolver,
@@ -3798,15 +3799,10 @@ class FlatPhase1BoxTest(unittest.TestCase):
             result = BarrierSolver().solve(problem)
 
         self.assertEqual(result.solver, "barrier")
-        # Seeds 0 and 3 must reach OPTIMAL. On seed 7 the structured KKT solve breaks
-        # down at t = 1e8 on some platforms' rounding (OpenBLAS on x86), beyond
-        # what refinement can recover, and the solve stops at ACCEPTABLE (#135).
-        expected = (
-            (SolveStatus.OPTIMAL,)
-            if seed != 7
-            else (SolveStatus.OPTIMAL, SolveStatus.ACCEPTABLE)
-        )
-        self.assertIn(result.status, expected, result.message)
+        # OPTIMAL, not merely ACCEPTABLE: on seed 7 the structured KKT solve breaks
+        # down at t = 1e8 beyond what refinement can recover, and without the dense
+        # fallback the solve stopped short of the tolerance (issue #135).
+        self.assertEqual(result.status, SolveStatus.OPTIMAL, result.message)
         self.assertTrue(problem.is_feasible(result.solution))
         eq = none_throws(problem.eq)
         np.testing.assert_allclose(eq.A @ result.solution, eq.b, rtol=0.0, atol=1e-10)
@@ -4173,3 +4169,73 @@ class RefinedNewtonStepTest(unittest.TestCase):
             delta_x, _ = adapter.calculate_newton_step(x, t)
 
         np.testing.assert_allclose(delta_x, exact, rtol=1e-10, atol=0.0)
+
+
+class DenseKktFallbackTest(unittest.TestCase):
+    """A broken structured solve falls back to dense LU of the KKT (issue #135).
+
+    Refinement cannot repair a solve whose relative error exceeds one: a correction
+    from the same solve does not reduce the residual. On issue #28's LP that happened
+    at t = 1e8 on x86 OpenBLAS. The breakdown is injected here as a solve that is off
+    by a factor of 3, so the test does not depend on the platform.
+    """
+
+    @staticmethod
+    def _setup() -> (
+        tuple[_BarrierAdapter, npt.NDArray[np.float64], float, npt.NDArray[np.float64]]
+    ):
+        M = 6
+        rng = np.random.default_rng(1)
+        problem = Problem(
+            obj=LinearObjective(rng.standard_normal(M)),
+            eq=EqualityConstraintLayer(A=np.ones((1, M)), b=np.array([float(M)])),
+            ineq=[BoundsConstraintLayer(lb=np.zeros(M))],
+        )
+        adapter = _BarrierAdapter(problem=problem, settings=OptimizationSettings())
+        x = rng.uniform(0.5, 1.5, M)
+        x *= M / x.sum()
+        t = 10.0
+        H = adapter._barrier_hessian(x, t)
+        H_dense = np.column_stack([H.multiply(e) for e in np.eye(M)])
+        A = adapter.A
+        K = np.block([[H_dense, A.T], [A, np.zeros((1, 1))]])
+        rhs = np.concatenate([-adapter.gradient_barrier(x, t), adapter.b - A @ x])
+        return adapter, x, t, np.linalg.solve(K, rhs)[:M]
+
+    @staticmethod
+    def _broken(
+        self: SchurComplementSaddleSystem,
+        b_top: npt.NDArray[np.float64],
+        b_bottom: npt.NDArray[np.float64] | None = None,
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        delta_x, nu = _ORIGINAL_SCHUR_SOLVE(self, b_top, b_bottom)
+        return 3.0 * delta_x, 3.0 * nu
+
+    def test_a_broken_structured_solve_falls_back_to_dense_lu(self) -> None:
+        adapter, x, t, exact = self._setup()
+        with patch.object(SchurComplementSaddleSystem, "solve", self._broken):
+            delta_x, _ = adapter.calculate_newton_step(x, t)
+        np.testing.assert_allclose(delta_x, exact, rtol=1e-10, atol=0.0)
+
+    def test_a_large_system_keeps_the_structured_step(self) -> None:
+        adapter, x, t, exact = self._setup()
+        with (
+            patch.object(SchurComplementSaddleSystem, "solve", self._broken),
+            patch.object(barrier_solver, "_DENSE_FALLBACK_MAX_ORDER", 3),
+        ):
+            delta_x, _ = adapter.calculate_newton_step(x, t)
+        # No fallback past the size cap: the broken step survives.
+        np.testing.assert_allclose(delta_x, 3.0 * exact, rtol=1e-8, atol=0.0)
+
+    def test_an_accurate_solve_never_assembles_the_matrix(self) -> None:
+        adapter, x, t, exact = self._setup()
+        with patch.object(
+            barrier_solver,
+            "_dense_kkt_solve",
+            side_effect=AssertionError("dense fallback used"),
+        ):
+            delta_x, _ = adapter.calculate_newton_step(x, t)
+        np.testing.assert_allclose(delta_x, exact, rtol=1e-10, atol=0.0)
+
+
+_ORIGINAL_SCHUR_SOLVE = SchurComplementSaddleSystem.solve
