@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 import numpy.typing as npt
+import scipy.linalg
 import scipy.sparse
 from parameterized import parameterized
 
@@ -29,6 +30,7 @@ from cvxium.solvers.sparse_hsd import (
     _factor_spd_partitioned,
     _low_degree_split,
     _NormalEquations,
+    _ProjectionInverse,
     _RestQuadratic,
     _SparseNonnegHsdEmbedding,
 )
@@ -808,6 +810,121 @@ class DispatchTest(unittest.TestCase):
         problem = _lp(np.ones(3), np.array([[1.0, 0.0, 0.0]]), np.array([1.0]))
         with self.assertRaises(ValueError):
             _SparseNonnegHsdEmbedding(problem=problem, cones=[SecondOrderCone(dim=3)])
+
+
+def _tall_lp(m: int, n: int, infeasible: bool) -> Problem:
+    """minimize c'y over D y >= b with m dense rows over n free variables.
+
+    Bounded and strictly feasible, or, with ``infeasible``, with two opposed rows
+    -D_1 y >= 1001 and D_1 y >= -1000 that no y meets.
+    """
+    rng = np.random.default_rng(5)
+    D = rng.standard_normal((m, n))
+    b = D @ rng.standard_normal(n) - rng.random(m)
+    c = D.T @ rng.random(m)
+    if infeasible:
+        D[0] = -D[1]
+        b[0], b[1] = 1001.0, -1000.0
+    layer = LinearInequalityConstraintLayer(D, cl=b)
+    return Problem.minimize(LinearObjective(c)).subject_to(ineq=[layer])
+
+
+class ProjectionInverseTest(unittest.TestCase):
+    """Issue #128: a tall M = Δ + R W R^T is inverted through an orthonormal basis
+    of its update instead of the row space's p × p matrix."""
+
+    @staticmethod
+    def _system(explicit: int, log_w_max: float) -> tuple[
+        scipy.sparse.csr_matrix,
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.intp],
+    ]:
+        """R of 600 × 10, weights from 1 to 10^log_w_max (a free variable's merged
+        halves along a certificate), Δ about 6e-7, ``explicit`` rows without a
+        slack."""
+        rng = np.random.default_rng(6)
+        p, r = 600, 10
+        R = scipy.sparse.csr_matrix(rng.standard_normal((p, r)))
+        w = 10.0 ** rng.uniform(0.0, log_w_max, r)
+        delta = rng.uniform(2e-7, 8e-7, p)
+        rows = np.arange(explicit, dtype=np.intp)
+        delta[rows] = 0.0
+        return R, w, delta, rows
+
+    @staticmethod
+    def _residual(
+        M: npt.NDArray[np.float64],
+        z: npt.NDArray[np.float64],
+        rhs: npt.NDArray[np.float64],
+    ) -> float:
+        return float(np.linalg.norm(M @ z - rhs) / np.linalg.norm(rhs))
+
+    @parameterized.expand([(0,), (5,)])
+    def test_it_is_as_accurate_as_dense_cholesky(self, explicit: int) -> None:
+        R, w, delta, rows = self._system(explicit, 9.0)
+        M = np.diag(delta) + (R.toarray() * w) @ R.toarray().T
+        inverse = _ProjectionInverse(R, w, delta, rows)
+        cholesky = scipy.linalg.cho_factor(M)
+        rng = np.random.default_rng(7)
+        stiff = np.asarray(R @ (w * rng.standard_normal(R.shape[1])))
+        for rhs in (rng.standard_normal(R.shape[0]), stiff):
+            reference = self._residual(M, scipy.linalg.cho_solve(cholesky, rhs), rhs)
+            self.assertLessEqual(
+                self._residual(M, inverse(rhs), rhs), 10.0 * reference + 1e-13
+            )
+        # A block is solved column by column; on this ill-conditioned M the columns
+        # may round differently from single solves, so compare residuals.
+        block = np.column_stack([stiff, rng.standard_normal(R.shape[0])])
+        Z = inverse(block)
+        for k in range(2):
+            alone = self._residual(M, inverse(block[:, k]), block[:, k])
+            self.assertLessEqual(
+                self._residual(M, Z[:, k], block[:, k]), 10.0 * alone + 1e-13
+            )
+
+    @parameterized.expand([(0,), (5,)])
+    def test_stiff_right_hand_sides_stay_accurate(self, explicit: int) -> None:
+        # At weights to 1e13 dense Cholesky of M fails outright; a right-hand side
+        # in the update's range, like the HSD border u, is still solved to rounding,
+        # where a one-pass projection left a relative residual of 5e-3 (issue #128).
+        R, w, delta, rows = self._system(explicit, 13.0)
+        M = np.diag(delta) + (R.toarray() * w) @ R.toarray().T
+        stiff = np.asarray(R @ (w * np.random.default_rng(7).standard_normal(10)))
+        z = _ProjectionInverse(R, w, delta, rows)(stiff)
+        self.assertLess(self._residual(M, z, stiff), 1e-9)
+
+    def test_only_a_tall_rest_block_takes_it(self) -> None:
+        R, w, delta, rows = self._system(0, 6.0)
+        coupling = np.zeros(0, dtype=np.intp)
+        with patch.object(sparse_hsd, "DENSE_FACTOR_MAX", 100):
+            self.assertIsNotNone(sparse_hsd._projection_rows(R, w, delta, coupling))
+            wide = scipy.sparse.csr_matrix(np.ones((600, 200)))
+            self.assertIsNone(
+                sparse_hsd._projection_rows(wide, np.ones(200), delta, coupling)
+            )
+            no_slack = np.zeros(600)
+            self.assertIsNone(sparse_hsd._projection_rows(R, w, no_slack, coupling))
+        self.assertIsNone(sparse_hsd._projection_rows(R, w, delta, coupling))
+
+    @parameterized.expand(
+        [(False, SolveStatus.OPTIMAL), (True, SolveStatus.INFEASIBLE)]
+    )
+    def test_tall_lps_solve_through_it(
+        self, infeasible: bool, status: SolveStatus
+    ) -> None:
+        # Along the infeasibility certificate every row fails LOOSE_RATIO, which sent
+        # the iterate to the row space: an 80,025^2 array at 80,000 rows.
+        problem = _tall_lp(1000, 10, infeasible)
+        with (
+            patch.object(sparse_hsd, "DENSE_FACTOR_MAX", 100),
+            patch.object(
+                sparse_hsd, "_ProjectionInverse", wraps=sparse_hsd._ProjectionInverse
+            ) as projection,
+        ):
+            result = HsdSolver().solve(problem)
+        self.assertIs(result.status, status, result.message)
+        self.assertEqual(projection.called, infeasible)
 
 
 if __name__ == "__main__":

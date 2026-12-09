@@ -24,6 +24,12 @@ cheaper for A's structure:
   the tight rows. They are eliminated first, and only the Schur complement on the
   remaining dense core is factored densely: on RadOptLIB's rt-qp-0062, an order of
   1,415 instead of 8,665, which cut its diagnosis from 150 s to 17 s (issue #95).
+- A tall rest block (many rows, few columns, as in an inequality-form LP with few
+  variables) whose row space would be a large p × p matrix is inverted instead
+  through an orthonormal basis of the update R W R^T (``_ProjectionInverse``),
+  with the rows without a slack kept explicit. Along an infeasibility certificate
+  a free variable's merged weight grows without bound, every row then fails the
+  elimination ratio, and the row space at 80,000 rows needed 48 GiB (issue #128).
 The reduced matrix is factored by dense Cholesky when it is small or dense, and by
 SuperLU otherwise. Each Newton step's bordered system is refined against the true M,
 applied as A (d ∘ (A^T z)), so the Woodbury identity and any regularization cost no
@@ -100,6 +106,16 @@ all 20,000 placements, filled S_L to 20,000 x 20,000, 3 GB, and the solve ran ou
 of memory; kept explicit, S_L is diagonal and the explicit block 50 x 50). The
 row-space M is then factored by eliminating the other rows first, so the dense rows
 fill only their own Schur complement (``_factor_spd_partitioned``)."""
+
+PROJECTION_MAX_COLUMNS: int = 2000
+"""Most rest columns for which a tall M is inverted by ``_ProjectionInverse``."""
+
+PROJECTION_MIN_ASPECT: int = 4
+"""Fewest rows per rest column for ``_ProjectionInverse``: its dense p × r copy of R
+and O(p r^2) preparation pay off only when R is much taller than wide."""
+
+PROJECTION_MAX_ENTRIES: int = 50_000_000
+"""Largest dense copy of R, in entries (400 MB), that ``_ProjectionInverse`` makes."""
 
 LOOSE_RATIO: float = 1e-6
 """A row is eliminated through its slack when Δ_i ≥ LOOSE_RATIO (R W R^T)_ii; the
@@ -401,6 +417,191 @@ def _dense_rows(R: scipy.sparse.csc_matrix) -> npt.NDArray[np.intp]:
     if dense.size > COUPLING_ROWS_MAX:
         return none
     return dense
+
+
+def _projection_rows(
+    R: scipy.sparse.spmatrix,
+    w: npt.NDArray[np.float64],
+    delta: npt.NDArray[np.float64],
+    coupling_rows: npt.NDArray[np.intp],
+) -> npt.NDArray[np.intp] | None:
+    """Return the explicit rows of ``_ProjectionInverse``, or ``None`` when it does not apply.
+
+    It applies to a tall R, more rows than ``DENSE_FACTOR_MAX`` and at least
+    ``PROJECTION_MIN_ASPECT`` times its columns, at most ``PROJECTION_MAX_COLUMNS``
+    of them, whose dense copy fits in
+    ``PROJECTION_MAX_ENTRIES``: exactly where the row space would form a p × p
+    matrix (issue #128). Rows without a slack (Δ_i = 0) and the coupling rows are
+    kept explicit, at most min(p / 2, ``DENSE_FACTOR_MAX``) of them, and the
+    others must still outnumber the columns.
+
+    Parameters
+    ----------
+     R : scipy.sparse.spmatrix
+        The rest columns, of shape (p, r).
+     w : npt.NDArray[np.float64]
+        Their weights.
+     delta : npt.NDArray[np.float64]
+        The slack weights Δ.
+     coupling_rows : npt.NDArray[np.intp]
+        Rows that the column analysis keeps explicit.
+
+    Returns
+    -------
+     explicit : npt.NDArray[np.intp] | None
+        The explicit rows, possibly none; ``None`` when the form does not apply.
+
+    """
+    p, r = (int(k) for k in R.shape)
+    if not (
+        p > DENSE_FACTOR_MAX
+        and 0 < r <= PROJECTION_MAX_COLUMNS
+        and PROJECTION_MIN_ASPECT * r <= p
+        and p * r <= PROJECTION_MAX_ENTRIES
+        and bool(np.all(w > 0.0))
+    ):
+        return None
+    explicit = delta <= 0.0
+    explicit[coupling_rows] = True
+    count = int(np.count_nonzero(explicit))
+    if count > min(p // 2, DENSE_FACTOR_MAX) or p - count < r:
+        return None
+    return np.flatnonzero(explicit).astype(np.intp)
+
+
+class _ProjectionInverse:
+    """Invert a tall M = Δ + R W R^T through an orthonormal basis of its update.
+
+    Split the rows into S, with Δ_S > 0, and a few explicit rows E (no slack, or
+    coupling rows). With B = Δ_S^{-1/2} R_S W^{1/2}, of shape |S| × r, the block
+    M_SS = Δ_S^{1/2} (I + B B^T) Δ_S^{1/2}, and the thin QR factorization B = Q U and
+    the SVD U = V Σ V_t^T give, with Q_V = Q V orthonormal,
+       M_SS^{-1} = Δ_S^{-1/2} [(I - Q_V Q_V^T) + Q_V diag(1 / (1 + σ^2)) Q_V^T] Δ_S^{-1/2}.
+    It is the Woodbury identity, but the large directions of the update are removed
+    by an orthogonal projection, applied twice (re-orthogonalization), and their
+    small remainder 1 / (1 + σ^2) is applied separately rather than as
+    1 - σ^2 / (1 + σ^2); so the error does not grow with the update's weight. That
+    weight can be enormous: along an infeasibility certificate the merged weight of
+    a free variable's halves reached 1e13 while every Δ_i was about 6e-7, and a
+    Woodbury elimination left a relative residual above 1 where this form keeps it
+    at rounding (issue #128).
+    The explicit rows enter through the same factors, again without a difference
+    of large terms:
+       W R_S^T M_SS^{-1} = W^{1/2} V_t diag(σ / (1 + σ^2)) Q_V^T Δ_S^{-1/2} =: K,
+       C = Δ_E + R_E W^{1/2} V_t diag(1 / (1 + σ^2)) V_t^T W^{1/2} R_E^T,
+    the Schur complement of M_SS (by the Woodbury identity), and then
+       z_E = C^{-1} (h_E - R_E K h_S),   z_S = M_SS^{-1} h_S - K^T R_E^T z_E.
+    It costs O(p r^2 + |E| r^2 + |E|^3) to prepare and O(p r) per solve, against the
+    row space's p × p matrix.
+
+    Parameters
+    ----------
+     R : scipy.sparse.spmatrix
+        The rest columns, of shape (p, r).
+     w : npt.NDArray[np.float64]
+        Their weights W, of length r, positive.
+     delta : npt.NDArray[np.float64]
+        The slack weights Δ, of length p, positive off ``explicit``.
+     explicit : npt.NDArray[np.intp]
+        The rows E kept explicit (``_projection_rows``).
+
+    Raises
+    ------
+     np.linalg.LinAlgError
+        Propagated from ``_factor_spd`` when C cannot be factored.
+
+    """
+
+    def __init__(
+        self,
+        R: scipy.sparse.spmatrix,
+        w: npt.NDArray[np.float64],
+        delta: npt.NDArray[np.float64],
+        explicit: npt.NDArray[np.intp],
+    ) -> None:
+        p = int(R.shape[0])
+        rows = np.ones(p, dtype=bool)
+        rows[explicit] = False
+        self._S = np.flatnonzero(rows)
+        self._E = explicit
+        R_csr = scipy.sparse.csr_matrix(R)
+        self._root = np.sqrt(delta[self._S])
+        self._w_root = np.sqrt(w)
+        B = np.asarray(R_csr[self._S].toarray(), dtype=np.float64)
+        B *= self._w_root[None, :]
+        B /= self._root[:, None]
+        Q, U = np.linalg.qr(B)
+        V, sigma, Vh = np.linalg.svd(U)
+        self._basis = Q @ V
+        self._keep = 1.0 / (1.0 + sigma * sigma)
+        self._mix = sigma * self._keep
+        self._Vt = Vh.T
+        self._R_E = R_csr[explicit]
+        self._solve_C: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]]
+        if explicit.size:
+            F = np.asarray(self._R_E @ (self._w_root[:, None] * self._Vt))
+            C = (F * self._keep) @ F.T
+            C = 0.5 * (C + C.T)
+            C[np.diag_indices_from(C)] += delta[explicit]
+            self._solve_C = _factor_spd(C)
+
+    def _solve_S(
+        self, h: npt.NDArray[np.float64]
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Return M_SS^{-1} h and Q_V^T Δ_S^{-1/2} h.
+
+        Parameters
+        ----------
+         h : npt.NDArray[np.float64]
+            A vector of length |S|, or a (|S|, j) block.
+
+        Returns
+        -------
+         z : npt.NDArray[np.float64]
+            M_SS^{-1} h.
+         a : npt.NDArray[np.float64]
+            The coordinates of Δ_S^{-1/2} h in the basis Q_V.
+
+        """
+        v = _scale_rows(1.0 / self._root, h)
+        Q = self._basis
+        a = Q.T @ v
+        # (I - Q Q^T) v twice: one pass leaves rounding of order ε |v| in range(Q),
+        # which M multiplies by its largest eigenvalue; the second leaves ε times
+        # the complement's own size, small when v lies mostly in range(Q).
+        rest = v - Q @ a
+        rest = rest - Q @ (Q.T @ rest)
+        z = _scale_rows(1.0 / self._root, rest + Q @ _scale_rows(self._keep, a))
+        return z, a
+
+    def __call__(self, rhs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Apply M^{-1}.
+
+        Parameters
+        ----------
+         rhs : npt.NDArray[np.float64]
+            A vector of length p, or a (p, j) block.
+
+        Returns
+        -------
+         z : npt.NDArray[np.float64]
+            M^{-1} rhs, shaped like ``rhs``.
+
+        """
+        S, E = self._S, self._E
+        z_S, a = self._solve_S(rhs[S])
+        z = np.empty_like(rhs)
+        if E.size:
+            # K h_S = W^{1/2} V_t diag(σ / (1 + σ^2)) a.
+            t = _scale_rows(self._w_root, self._Vt @ _scale_rows(self._mix, a))
+            z_E = self._solve_C(rhs[E] - np.asarray(self._R_E @ t))
+            # K^T y = Δ_S^{-1/2} Q_V diag(σ / (1 + σ^2)) V_t^T W^{1/2} y.
+            y = _scale_rows(self._w_root, np.asarray(self._R_E.T @ z_E))
+            back = self._basis @ _scale_rows(self._mix, self._Vt.T @ y)
+            z_S = z_S - _scale_rows(1.0 / self._root, back)
+            z[E] = z_E
+        z[S] = z_S
+        return z
 
 
 def _block_inverse(K: scipy.sparse.spmatrix) -> scipy.sparse.csr_matrix | None:
@@ -866,7 +1067,17 @@ class _NormalEquations:
         T = np.flatnonzero(~loose)
         self.num_tight = int(T.size)
         P_R = None if quadratic is None else quadratic.P_R
-        if L.size == 0 or T.size > min(p // 2, DENSE_FACTOR_MAX):
+        row_space = L.size == 0 or T.size > min(p // 2, DENSE_FACTOR_MAX)
+        explicit = (
+            _projection_rows(R, w_rest, delta, structure.coupling_rows)
+            if row_space and P_R is None
+            else None
+        )
+        if explicit is not None:
+            self._approx = _ProjectionInverse(R, w_rest, delta, explicit)
+            self.space = "projection"
+            return
+        if row_space:
             # Row space: few rows can be eliminated through their slacks.
             # The rest columns weigh in through K_R^{-1}: W for an LP, and with a
             # quadratic objective (diag(1 / w) + P_R)^{-1}, formed block by block.
