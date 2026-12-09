@@ -89,6 +89,16 @@ baseline): a write merges into the file it targets, so it keeps entries for test
 no longer exist. Counts below 8 iterations are not guarded, and known-bimodal tests are listed
 under the baseline's `__ignore__` key.
 
+The baseline holds CI's counts: Linux, Python 3.11, and the two settings in `ci.yml`,
+`OPENBLAS_NUM_THREADS=1` (multi-threaded reductions sum in a run-dependent order) and
+`OPENBLAS_CORETYPE=Haswell` (OpenBLAS otherwise picks different kernels on different
+runner CPUs; before the pin, `UnboundedPhase1Test`'s shift-50 case took 93 iterations on
+one runner and 105 on another). A local run on macOS uses Accelerate and can differ by
+an iteration or two within the guard's band. To regenerate after a change that moves
+counts, have CI write the snapshot: temporarily give the pytest step
+`CVXIUM_PERF_BASELINE_WRITE=1` and `CVXIUM_PERF_BASELINE_OUT`, upload the file from each
+of the fast and slow jobs, and merge the two.
+
 ## Architecture
 
 Cvxium separates the *statement* of a problem from the *algorithm* that solves it.
