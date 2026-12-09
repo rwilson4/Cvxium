@@ -2400,11 +2400,11 @@ class BaseInteriorPointMethodSolver(Optimizer):
             if ray_steps >= _RAY_PATIENCE:
                 d = self.prepare_recession_direction(delta_x)
                 d_norm = float(np.linalg.norm(d))
+                slope = None
                 if 0.0 < d_norm < math.inf:
-                    d = d / d_norm
-                    slope = self.recession_slope(x, d)
-                else:
-                    slope = None
+                    verified = self.recession_ray(x, d / d_norm)
+                    if verified is not None:
+                        d, slope = verified
                 if slope is None:
                     witness = self.find_structured_recession_direction(x)
                     if witness is not None:
@@ -2790,6 +2790,37 @@ class BaseInteriorPointMethodSolver(Optimizer):
     ) -> npt.NDArray[np.float64]:
         """Prepare a step for recession verification."""
         return d
+
+    def recession_ray(
+        self,
+        x: npt.NDArray[np.float64],
+        d: npt.NDArray[np.float64],
+    ) -> tuple[npt.NDArray[np.float64], float] | None:
+        """Verify a candidate recession direction, returning it cleaned with its slope.
+
+        The base class checks d itself (``recession_slope``); an implementation that
+        can clean a candidate (snap rounding noise, make nearly tight rows exact)
+        returns the cleaned unit direction instead, so the certificate it reports is
+        the direction that passed.
+
+        Parameters
+        ----------
+         x : npt.NDArray[np.float64]
+            The current iterate.
+         d : npt.NDArray[np.float64]
+            The candidate direction, of unit length.
+
+        Returns
+        -------
+         ray : tuple[npt.NDArray[np.float64], float] | None
+            The verified unit direction and the objective's slope along it, with the
+            meaning ``recession_slope`` gives the slope; ``None`` when not verified.
+
+        """
+        slope = self.recession_slope(x, d)
+        if slope is None:
+            return None
+        return d, slope
 
     def recession_slope(
         self,

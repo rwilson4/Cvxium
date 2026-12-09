@@ -84,8 +84,17 @@ farther along the direction.
 
 Lifted objectives and constraints apply their checks to the
 coordinates they use. The solvers perform the checks in floating
-point. In particular, the Newton-step verifier allows a residual
-tolerance for affine equalities.
+point, where a computed direction never makes $Qd$ or $Bd$ exactly
+zero. For the linear, quadratic and QCQ programs of the next section,
+every candidate goes through the same verification as a ray found
+through the dual (`verify_ray`). It sets rounding noise to zero and
+makes nearly tight rows exact by a correction of at most $10^{-6}$ of
+the direction. It then requires each row and the curvature
+($Gd$, $Ad$, $Qd$, $Bd$) to vanish, or keep its sign, to $10^{-9}$ of
+the magnitudes it cancels. Curvature above that level along the ray
+rejects it. Curvature below it is indistinguishable from rounding. Along such a
+direction from $x$, the objective keeps falling up to a step of
+$-\nabla f(x)^Td/(d^TQd)$, which is enormous at that level.
 
 `BarrierSolver` looks for a run of centering steps that grow the
 iterate geometrically. `PrimalDualSolver` checks candidate Newton

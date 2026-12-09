@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -39,6 +39,7 @@ from ..problems.result import (
     SolveResult,
     SolveStatus,
 )
+from ..problems.unboundedness import DualFeasibilityProblem, verify_ray
 from ..solvers.line_search import (
     ArmijoBarrierMerit,
     LineSearch,
@@ -342,6 +343,9 @@ class _BarrierAdapter(InteriorPointMethodSolver):
         )
         self._problem = problem
         self._searched_recession = False
+        # The problem's dual feasibility system, built on the first ray check (False
+        # until then, None when the problem is not one the dual check reads).
+        self._ray_dual: DualFeasibilityProblem | None | bool = False
         # The last H_ft assembled, keyed on its exact (x, t); see _barrier_hessian.
         self._hessian_cache: (
             tuple[npt.NDArray[np.float64], float, MatrixSystem] | None
@@ -774,15 +778,78 @@ class _BarrierAdapter(InteriorPointMethodSolver):
         norm = float(np.linalg.norm(d))
         if not 0.0 < norm < np.inf:
             return None
-        d = d / norm
-        # The LP generates a candidate. Check the original equations before
-        # accepting it, since a small residual can grow without bound on a ray.
-        if eq is not None and not np.all(eq.A @ d == 0.0):
-            return None
-        slope = self.recession_slope(x, d)
-        if slope is not None and slope < 0.0:
-            return d, slope
+        # The LP generates a candidate; ``recession_ray`` checks it against the
+        # original rows, since a small residual can grow without bound on a ray.
+        verified = self.recession_ray(x, d / norm)
+        if verified is not None and verified[1] < 0.0:
+            return verified
         return None
+
+    def _dual_system(self) -> DualFeasibilityProblem | None:
+        """Return the problem's dual feasibility system, built once, or None.
+
+        Returns
+        -------
+         dual : DualFeasibilityProblem | None
+            ``Problem.make_dual_feasibility``, or ``None`` when the problem is not a
+            linear program, convex QP or QCQP that it reads.
+
+        """
+        if self._ray_dual is False:
+            try:
+                self._ray_dual = self._problem.make_dual_feasibility()
+            except ValueError:
+                self._ray_dual = None
+        return cast("DualFeasibilityProblem | None", self._ray_dual)
+
+    def recession_ray(
+        self,
+        x: npt.NDArray[np.float64],
+        d: npt.NDArray[np.float64],
+    ) -> tuple[npt.NDArray[np.float64], float] | None:
+        """Verify a candidate recession direction, cleaning it first where possible.
+
+        For a program the dual check reads, a descending candidate goes through
+        ``verify_ray``, the same check that certifies rays found through the dual:
+        rounding noise is snapped, nearly tight rows are made exact by a correction of
+        at most ``_RAY_REPAIR_RTOL``, and every row, and the objective's curvature,
+        must then vanish to ``_RAY_RTOL`` relative to the magnitudes it cancels. A
+        computed direction (a Newton step, an LP vertex) never makes P d or B d
+        exactly zero, so the exact checks of ``recession_slope`` alone almost never
+        certify one (issue #47). Otherwise, and for a flat direction (slope 0, which
+        ``verify_ray`` does not certify), the candidate goes through
+        ``recession_slope``.
+
+        Parameters
+        ----------
+         x : npt.NDArray[np.float64]
+            The current iterate, feasible.
+         d : npt.NDArray[np.float64]
+            The candidate direction, of unit length.
+
+        Returns
+        -------
+         ray : tuple[npt.NDArray[np.float64], float] | None
+            The verified unit direction and the objective's slope along it, or
+            ``None``.
+
+        """
+        obj = none_throws(self._problem.obj)
+        dual = self._dual_system() if obj.feasibility_threshold is None else None
+        if dual is not None:
+            try:
+                ray = verify_ray(dual, d)
+            except (ValueError, ArithmeticError):
+                ray = None
+            if ray is not None:
+                norm = float(np.linalg.norm(ray))
+                if 0.0 < norm < np.inf:
+                    # verify_ray scales to c'd = -1, and P d = 0 on the ray.
+                    return ray / norm, -1.0 / norm
+        slope = self.recession_slope(x, d)
+        if slope is None:
+            return None
+        return d, slope
 
     def recession_slope(
         self,

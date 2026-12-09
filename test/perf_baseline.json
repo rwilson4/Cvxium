@@ -314,6 +314,15 @@
   "test.problems.test_unboundedness.HsdCertificatePrecedenceTest.test_nearly_feasible_system_keeps_its_certificate": [
     8
   ],
+  "test.problems.test_unboundedness.InSolverRayTest.test_curvature_along_the_ray_is_still_rejected": [
+    3
+  ],
+  "test.problems.test_unboundedness.InSolverRayTest.test_dense_low_rank_nullspace_ray_is_certified_directly_0": [
+    1
+  ],
+  "test.problems.test_unboundedness.InSolverRayTest.test_dense_low_rank_nullspace_ray_is_certified_directly_1": [
+    3
+  ],
   "test.problems.test_unboundedness.ManyFreeCoordinatesTest.test_verdicts_0_no": [
     0,
     6
@@ -325,10 +334,10 @@
     2
   ],
   "test.problems.test_unboundedness.QuadraticConstraintTest.test_solve_reports_a_slight_cylinder_descent_0": [
-    16
+    12
   ],
   "test.problems.test_unboundedness.QuadraticConstraintTest.test_solve_reports_a_slight_cylinder_descent_1": [
-    279
+    1
   ],
   "test.problems.test_unboundedness.QuadraticUnboundedTest.test_bounded_qp_gives_a_valid_lower_bound_0_diagonal": [
     4
@@ -351,7 +360,7 @@
     5
   ],
   "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_03": [
-    5
+    4
   ],
   "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_04": [
     1
@@ -384,10 +393,10 @@
     1
   ],
   "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_14": [
-    49
+    1
   ],
   "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_15": [
-    39
+    1
   ],
   "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_16": [
     1
@@ -418,6 +427,9 @@
   "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_opting_out_keeps_the_solver_outcome": [
     5
   ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_the_barrier_certifies_the_weak_ray_itself": [
+    1
+  ],
   "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_unbounded_above_when_maximizing": [
     5
   ],
@@ -433,8 +445,17 @@
   "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_03": [
     5
   ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_04": [
+    1
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_05": [
+    1
+  ],
   "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_06": [
-    71
+    1
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_07": [
+    1
   ],
   "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_08": [
     5
