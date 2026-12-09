@@ -16,6 +16,7 @@ from cvxium.linalg.systems import (
     DenseSystem,
     DiagonalSystem,
     MatrixSystem,
+    ZeroSystem,
 )
 from cvxium.problems.linear_constraints import (
     BoundsConstraintLayer,
@@ -53,6 +54,7 @@ from cvxium.solvers.primal_dual_solver import (
     PrimalDualSolver,
     _clamp_dual_after_update,
     _PrimalDualKernel,
+    _ray_steps,
     _StallWatch,
 )
 from cvxium.solvers.settings import (
@@ -2129,3 +2131,43 @@ def test_damped_retry_reuses_the_undamped_hessian() -> None:
     # One assembly per step, retries included; the dual evaluation of this
     # curved problem uses the Lagrangian Hessian, which is assembled separately.
     assert build.call_count == steps
+
+
+class RayWatchGateTest(unittest.TestCase):
+    """The ray check waits for evidence of unboundedness (issue #46)."""
+
+    def _least_squares_on_simplex(self) -> tuple[Problem, npt.NDArray[np.float64]]:
+        rng = np.random.default_rng(0)
+        n, k = 400, 20
+        K = rng.standard_normal((n, k))
+        y = rng.standard_normal(k)
+        obj = QuadraticObjective(-2 * K @ y, ZeroSystem(n).low_rank_update(K, 2.0))
+        problem = Problem(
+            obj=obj,
+            ineq=[BoundsConstraintLayer(lb=0.0, dimension=n)],
+            eq=EqualityConstraintLayer(A=np.ones((1, n)), b=np.ones(1)),
+        )
+        return problem, np.full(n, 1.0 / n)
+
+    def test_bounded_solve_never_checks_for_a_ray(self) -> None:
+        # Before: a ray check on every iteration, and one auxiliary LP per solve.
+        problem, x0 = self._least_squares_on_simplex()
+        with (
+            patch.object(
+                _BarrierAdapter, "recession_ray", autospec=True
+            ) as recession_ray,
+            patch.object(
+                _BarrierAdapter, "find_structured_recession_direction", autospec=True
+            ) as search,
+        ):
+            result = PrimalDualSolver().solve(problem, x0)
+        self.assertIs(result.status, SolveStatus.OPTIMAL, result.message)
+        recession_ray.assert_not_called()
+        search.assert_not_called()
+
+    def test_growth_counts_only_above_unit_norm(self) -> None:
+        tiny = np.full(4, 0.01)
+        self.assertEqual(_ray_steps(2, tiny, 2.0 * tiny), 0)
+        big = np.full(4, 10.0)
+        self.assertEqual(_ray_steps(2, big, big), 3)
+        self.assertEqual(_ray_steps(2, big, 0.1 * big), 0)

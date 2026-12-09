@@ -186,7 +186,7 @@
   ],
   "test.problems.test_safe_bound.SafeBoundTest.test_opting_out_and_certificates_leave_it_unset": [
     11,
-    1
+    3
   ],
   "test.problems.test_safe_bound.SafeBoundTest.test_quadratic_program_0_PrimalDualSolver": [
     11,
@@ -334,7 +334,7 @@
     2
   ],
   "test.problems.test_unboundedness.QuadraticConstraintTest.test_solve_reports_a_slight_cylinder_descent_0": [
-    12
+    16
   ],
   "test.problems.test_unboundedness.QuadraticConstraintTest.test_solve_reports_a_slight_cylinder_descent_1": [
     1
@@ -351,22 +351,22 @@
     5
   ],
   "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_00": [
-    1
-  ],
-  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_01": [
-    1
-  ],
-  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_02": [
-    5
-  ],
-  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_03": [
     4
   ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_01": [
+    5
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_02": [
+    7
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_03": [
+    6
+  ],
   "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_04": [
-    1
+    5
   ],
   "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_05": [
-    1
+    6
   ],
   "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_06": [
     10
@@ -440,10 +440,10 @@
     5
   ],
   "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_02": [
-    5
+    6
   ],
   "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_03": [
-    5
+    6
   ],
   "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_04": [
     1
@@ -687,28 +687,28 @@
     1
   ],
   "test.solvers.test_barrier_solver.RecessionDirectionTest.test_certify_quadratic_recession_2_primal_dual_bounds": [
-    1
+    3
   ],
   "test.solvers.test_barrier_solver.RecessionDirectionTest.test_certify_quadratic_recession_3_primal_dual_norm": [
-    1
+    3
   ],
   "test.solvers.test_barrier_solver.RecessionDirectionTest.test_search_low_rank_nullspace_0_barrier": [
     1
   ],
   "test.solvers.test_barrier_solver.RecessionDirectionTest.test_search_low_rank_nullspace_1_primal_dual": [
-    1
+    3
   ],
   "test.solvers.test_barrier_solver.RecessionDirectionTest.test_search_respects_norm_constraint_0_barrier_norm": [
     1
   ],
   "test.solvers.test_barrier_solver.RecessionDirectionTest.test_search_respects_norm_constraint_1_primal_dual_norm": [
-    1
+    12
   ],
   "test.solvers.test_barrier_solver.RecessionDirectionTest.test_search_respects_norm_constraint_2_barrier_lifted_squared_norm": [
     1
   ],
   "test.solvers.test_barrier_solver.RecessionDirectionTest.test_search_respects_norm_constraint_3_primal_dual_lifted_squared_norm": [
-    1
+    4
   ],
   "test.solvers.test_barrier_solver.RecessionDirectionTest.test_the_ray_respects_the_equality": [
     1
@@ -908,7 +908,7 @@
     3
   ],
   "test.solvers.test_lineality_space.LinealitySpaceTest.test_an_unbounded_lp_is_certified_1_primal_dual": [
-    3
+    5
   ],
   "test.solvers.test_linear_programs.FreeVariableLinearProgramTest.test_matches_highs_0_barrier_noeq_warm": [
     62
@@ -1153,13 +1153,13 @@
     6
   ],
   "test.solvers.test_primal_dual_solver.PrimalDualCertificationTest.test_certify_unbounded_linear_problem_0_equality_warm_start": [
-    1
+    3
   ],
   "test.solvers.test_primal_dual_solver.PrimalDualCertificationTest.test_certify_unbounded_linear_problem_1_equality_cold_start": [
-    1
+    3
   ],
   "test.solvers.test_primal_dual_solver.PrimalDualCertificationTest.test_certify_unbounded_linear_problem_2_equality_scaled_start": [
-    1
+    3
   ],
   "test.solvers.test_primal_dual_solver.PrimalDualCertificationTest.test_certify_unbounded_linear_problem_3_mixed_bounds": [
     3
@@ -1254,6 +1254,9 @@
   ],
   "test.solvers.test_primal_dual_solver.PrimalDualSolverWithEqualityTest.test_returns_pd_specific_diagnostics": [
     7
+  ],
+  "test.solvers.test_primal_dual_solver.RayWatchGateTest.test_bounded_solve_never_checks_for_a_ray": [
+    11
   ],
   "test.solvers.test_scale_invariance.LargeEqualityDataTest.test_solves_00_barrier_seed_1_warm": [
     63
@@ -1696,7 +1699,7 @@
   ],
   "test.test_documentation.DocumentationExamplesTest.test_unbounded_problems_guide_examples_run": [
     1,
-    1,
+    3,
     1,
     5,
     0,
