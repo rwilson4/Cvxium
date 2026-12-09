@@ -169,6 +169,288 @@
   "test.problems.test_problem.ProblemMaximizeTest.test_solve_reports_the_maximization_value_and_dual_bound": [
     1
   ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_an_unmet_free_coordinate_bounds_nothing": [
+    5
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_dual_degenerate_multipliers_need_the_correction_program": [
+    74
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_dual_value_above_the_optimum_is_corrected": [
+    8
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_maximization_gives_an_upper_bound": [
+    74
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_norm_constrained_program": [
+    13
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_opting_out_and_certificates_leave_it_unset": [
+    11,
+    1
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_quadratic_program_0_PrimalDualSolver": [
+    11,
+    11
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_quadratic_program_1_BarrierSolver": [
+    11,
+    72
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_quadratic_program_2_HsdSolver": [
+    11,
+    9
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_00_PrimalDualSolver": [
+    12
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_01_PrimalDualSolver": [
+    11
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_02_PrimalDualSolver": [
+    14
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_03_PrimalDualSolver": [
+    12
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_04_PrimalDualSolver": [
+    12
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_05_PrimalDualSolver": [
+    12
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_06_PrimalDualSolver": [
+    6
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_07_PrimalDualSolver": [
+    6
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_08_PrimalDualSolver": [
+    6
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_09_BarrierSolver": [
+    74
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_10_BarrierSolver": [
+    66
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_11_BarrierSolver": [
+    65
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_12_BarrierSolver": [
+    71
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_13_BarrierSolver": [
+    74
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_14_BarrierSolver": [
+    71
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_15_BarrierSolver": [
+    75
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_16_BarrierSolver": [
+    72
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_17_BarrierSolver": [
+    67
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_18_HsdSolver": [
+    11
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_19_HsdSolver": [
+    10
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_20_HsdSolver": [
+    11
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_21_HsdSolver": [
+    9
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_22_HsdSolver": [
+    10
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_23_HsdSolver": [
+    10
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_24_HsdSolver": [
+    6
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_25_HsdSolver": [
+    6
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_random_lp_bound_is_valid_and_tight_26_HsdSolver": [
+    6
+  ],
+  "test.problems.test_safe_bound.SafeBoundTest.test_weakly_unbounded_program_has_no_finite_bound": [
+    5
+  ],
+  "test.problems.test_unboundedness.FindUnboundedRayTest.test_bounded_lp_gives_a_valid_lower_bound_0": [
+    1
+  ],
+  "test.problems.test_unboundedness.FindUnboundedRayTest.test_bounded_lp_gives_a_valid_lower_bound_1": [
+    5
+  ],
+  "test.problems.test_unboundedness.FindUnboundedRayTest.test_bounded_lp_gives_a_valid_lower_bound_2": [
+    1
+  ],
+  "test.problems.test_unboundedness.FindUnboundedRayTest.test_free_coordinates_with_an_equality_0": [
+    1
+  ],
+  "test.problems.test_unboundedness.FindUnboundedRayTest.test_free_coordinates_with_an_equality_1": [
+    5,
+    6
+  ],
+  "test.problems.test_unboundedness.FindUnboundedRayTest.test_free_lineality_space_is_bounded_1": [
+    5
+  ],
+  "test.problems.test_unboundedness.FindUnboundedRayTest.test_infeasible_primal_is_not_unbounded_1": [
+    5,
+    5
+  ],
+  "test.problems.test_unboundedness.FindUnboundedRayTest.test_unbounded_along_a_mixed_ray_1": [
+    5,
+    5
+  ],
+  "test.problems.test_unboundedness.HsdCertificatePrecedenceTest.test_nearly_feasible_system_keeps_its_certificate": [
+    8
+  ],
+  "test.problems.test_unboundedness.ManyFreeCoordinatesTest.test_verdicts_0_no": [
+    0,
+    6
+  ],
+  "test.problems.test_unboundedness.ManyFreeCoordinatesTest.test_verdicts_1_one_sided": [
+    11
+  ],
+  "test.problems.test_unboundedness.QuadraticConstraintTest.test_a_parabola_has_no_ray_and_is_not_called_bounded": [
+    2
+  ],
+  "test.problems.test_unboundedness.QuadraticConstraintTest.test_solve_reports_a_slight_cylinder_descent_0": [
+    16
+  ],
+  "test.problems.test_unboundedness.QuadraticConstraintTest.test_solve_reports_a_slight_cylinder_descent_1": [
+    279
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_bounded_qp_gives_a_valid_lower_bound_0_diagonal": [
+    4
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_bounded_qp_gives_a_valid_lower_bound_1_dense": [
+    1,
+    5
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_bounded_qp_gives_a_valid_lower_bound_2_low_rank": [
+    1,
+    5
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_00": [
+    1
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_01": [
+    1
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_02": [
+    5
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_03": [
+    5
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_04": [
+    1
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_05": [
+    1
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_06": [
+    10
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_07": [
+    10
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_08": [
+    11
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_09": [
+    10
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_10": [
+    11
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_11": [
+    10
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_12": [
+    1
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_13": [
+    1
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_14": [
+    49
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_15": [
+    39
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_16": [
+    1
+  ],
+  "test.problems.test_unboundedness.QuadraticUnboundedTest.test_solve_reports_unbounded_17": [
+    1
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_a_bounded_solve_is_left_alone_0": [
+    6,
+    6
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_a_bounded_solve_is_left_alone_1": [
+    5,
+    5
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_a_bounded_solve_is_left_alone_2": [
+    50,
+    50
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_a_bounded_solve_that_stops_short_keeps_its_status": [
+    6,
+    1,
+    1
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_no_finite_dual_value_bounds_nothing": [
+    5
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_opting_out_keeps_the_solver_outcome": [
+    5
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_unbounded_above_when_maximizing": [
+    5
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_00": [
+    5
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_01": [
+    5
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_02": [
+    5
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_03": [
+    5
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_06": [
+    71
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_08": [
+    5
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_09": [
+    5
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_10": [
+    9
+  ],
+  "test.problems.test_unboundedness.SolveCertifiesUnboundedTest.test_weak_descent_is_unbounded_11": [
+    9
+  ],
+  "test.problems.test_unboundedness.SparseUnboundedTest.test_a_coordinate_no_row_touches_1": [
+    11
+  ],
   "test.saddle.test_stationarity_solver.PrimalDualStationaritySolverTest.test_a_seed_that_makes_no_progress_is_recentered_and_retried": [
     0,
     1
@@ -1276,6 +1558,12 @@
   "test.solvers.test_sparse_hsd.LowDegreeEliminationTest.test_diagnosis_with_epigraph_slacks": [
     9
   ],
+  "test.solvers.test_sparse_hsd.ProjectionInverseTest.test_tall_lps_solve_through_it_0": [
+    16
+  ],
+  "test.solvers.test_sparse_hsd.ProjectionInverseTest.test_tall_lps_solve_through_it_1": [
+    6
+  ],
   "test.solvers.test_sparse_hsd.QuadraticStepTest.test_no_k_factorization_and_matches_dense_0": [
     9,
     9
@@ -1387,11 +1675,16 @@
   ],
   "test.test_documentation.DocumentationExamplesTest.test_unbounded_problems_guide_examples_run": [
     1,
-    1
+    1,
+    1,
+    5,
+    0,
+    11,
+    5
   ],
   "test.test_documentation.DocumentationExamplesTest.test_usage_guide_examples_run": {
-    "solves": 45,
-    "total": 2083,
+    "solves": 47,
+    "total": 2136,
     "max": 79
   }
 }

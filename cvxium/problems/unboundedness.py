@@ -114,6 +114,24 @@ reported beside it (``UnboundednessDiagnosis.dual_residual``).
 """
 
 
+_SAFE_MARGIN: float = 1e-12
+"""Margin, relative to the magnitudes it cancels, that ``repair`` gives a reduced cost.
+
+A one-sided coordinate whose reduced cost has the wrong sign is corrected to this
+fraction of (|c| + |D| |y|)_i on the right side of zero rather than to zero itself, so
+that the rounding in recomputing r cannot flip it back; the bound loses
+r_i l_i, nothing when the bound is zero.
+"""
+
+_SAFE_RESIDUAL: float = 1e-9
+"""Largest free-coordinate residual at which ``safe_bound`` reports a finite bound.
+
+``lower_bound`` takes a free coordinate's term r_i w_i as zero and returns the
+relative residual beside it. ``repair`` drives that residual to rounding level when
+the free rows can be met at all; one above this is a failed repair (the free rows have
+no solution with λ ≥ 0), and the bound it would give is no bound.
+"""
+
 _DENSE_EQUALITY_ENTRIES: int = 1_000_000
 """Largest equality block of the dual system, in entries, that is stored dense.
 
@@ -829,6 +847,244 @@ class DualFeasibilityProblem:
             f = self.free
             scale = self._scale(y)
             residual = float(np.max(np.abs(r[f]) / np.maximum(scale[f], 1e-300)))
+        return bound, residual
+
+    def _stacked_rows(self) -> scipy.sparse.csr_matrix:
+        """Return D = [G_genᵀ  Aᵀ  Nᵀ], so that r = c + D y.
+
+        Returns
+        -------
+         D : scipy.sparse.csr_matrix
+            Of shape (M, m + p + k).
+
+        """
+        blocks = [self.G.T, *([] if self.A is None else [self.A.T]), self.N.T]
+        return cast(
+            "scipy.sparse.csr_matrix", scipy.sparse.hstack(blocks, format="csr")
+        )
+
+    def _signs(self) -> npt.NDArray[np.float64]:
+        """Return +1 on the lower-only coordinates, -1 on the upper-only, else 0.
+
+        Returns
+        -------
+         sign : npt.NDArray[np.float64]
+            Of length M: the side of zero each one-sided coordinate's r_i must be on.
+
+        """
+        sign = np.zeros(self.c.size)
+        sign[self.lower_only] = 1.0
+        sign[self.upper_only] = -1.0
+        return sign
+
+    def _pin(
+        self,
+        y: npt.NDArray[np.float64],
+        D: scipy.sparse.csr_matrix,
+        rows: npt.NDArray[np.bool_],
+        movable: npt.NDArray[np.bool_],
+    ) -> npt.NDArray[np.float64]:
+        """Move y by the minimum-norm δ that pins the chosen rows' reduced costs.
+
+        Solves (D δ)_T = t_T - r_T by least squares (``lsqr``, two passes) over the
+        rows T: t_i = 0 on a free coordinate and the ``_SAFE_MARGIN`` on the right side
+        of zero on a one-sided one. Only the ``movable`` entries of y change; an entry
+        of λ that the step would take below zero is set to zero, made immovable, and
+        the step recomputed.
+
+        Parameters
+        ----------
+         y : npt.NDArray[np.float64]
+            The dual point, with λ ≥ 0; not modified.
+         D : scipy.sparse.csr_matrix
+            ``_stacked_rows``.
+         rows : npt.NDArray[np.bool_]
+            T, as a mask over the M coordinates.
+         movable : npt.NDArray[np.bool_]
+            The entries of y that may change, as a mask; updated in place.
+
+        Returns
+        -------
+         y : npt.NDArray[np.float64]
+            The moved point.
+
+        """
+        y = y.copy()
+        m = self.num_general_rows
+        T = np.flatnonzero(rows)
+        sign = self._signs()[T]
+        # Each pass fixes at least one more entry of λ at zero, so this ends.
+        for _ in range(m + 1):
+            cols = np.flatnonzero(movable)
+            if not T.size or not cols.size:
+                return y
+            r = self.reduced_costs(y)[T]
+            rest = sign * _SAFE_MARGIN * self._scale(y)[T] - r
+            B = D[T][:, cols]
+            delta = np.zeros(cols.size)
+            for _ in range(2):
+                step = scipy.sparse.linalg.lsqr(B, rest, atol=1e-15, btol=1e-15)[0]
+                delta += step
+                rest = rest - np.asarray(B @ step).ravel()
+            negative = cols[(cols < m) & (y[cols] + delta < 0.0)]
+            if not negative.size:
+                y[cols] += delta
+                return y
+            movable[negative] = False
+            y[negative] = 0.0
+        return y
+
+    def _correction_lp(
+        self, y: npt.NDArray[np.float64], D: scipy.sparse.csr_matrix
+    ) -> npt.NDArray[np.float64] | None:
+        """Return the least 1-norm correction δ that makes y + δ dual feasible, or None.
+
+        The linear program, in δ = δ⁺ - δ⁻ with δ⁺, δ⁻ ≥ 0, is
+           minimize    Σ δ⁺ + Σ δ⁻
+           subject to  (D δ)_F = -r_F,
+                       s_i (D δ)_i ≥ margin_i - s_i r_i  on the one-sided coordinates,
+                       δ⁻_j ≤ λ_j                         on the entries of λ,
+        with s_i the sign ``_signs`` asks for; it is solved by HiGHS. Its vertex meets
+        the constraints only to HiGHS's tolerances, so the caller polishes it.
+
+        Parameters
+        ----------
+         y : npt.NDArray[np.float64]
+            The dual point, with λ ≥ 0.
+         D : scipy.sparse.csr_matrix
+            ``_stacked_rows``.
+
+        Returns
+        -------
+         delta : npt.NDArray[np.float64] | None
+            The correction; ``None`` when HiGHS finds the program infeasible or fails.
+
+        """
+        import scipy.optimize
+
+        n_y = y.size
+        m = self.num_general_rows
+        r = self.reduced_costs(y)
+        sign = self._signs()
+        one_sided = np.flatnonzero(sign != 0.0)
+        margin = _SAFE_MARGIN * self._scale(y)
+        DD = scipy.sparse.hstack([D, -D], format="csr")
+        F = self.free
+        A_eq = DD[F] if F.size else None
+        b_eq = -r[F] if F.size else None
+        A_ub = None
+        b_ub = None
+        if one_sided.size:
+            A_ub = -scipy.sparse.diags(sign[one_sided]) @ DD[one_sided]
+            b_ub = -(margin[one_sided] - sign[one_sided] * r[one_sided])
+        upper = np.full(2 * n_y, np.inf)
+        upper[n_y : n_y + m] = y[:m]
+        try:
+            lp = scipy.optimize.linprog(
+                np.ones(2 * n_y),
+                A_ub=A_ub,
+                b_ub=b_ub,
+                A_eq=A_eq,
+                b_eq=b_eq,
+                bounds=np.column_stack([np.zeros(2 * n_y), upper]),
+                method="highs",
+                options={
+                    "primal_feasibility_tolerance": 1e-10,
+                    "dual_feasibility_tolerance": 1e-10,
+                },
+            )
+        except (ValueError, MemoryError):
+            return None
+        if lp.status != 0:
+            return None
+        x = np.asarray(lp.x, dtype=np.float64)
+        return x[:n_y] - x[n_y:]
+
+    def repair(self, y: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Return a point near y = [λ; ν; η] at which ``lower_bound`` is finite, if any.
+
+        An interior-point solve meets stationarity only to its tolerance, so its
+        multipliers leave the reduced costs r = c + D y of the free coordinates at
+        about that size, and those of one-sided coordinates sometimes on the wrong
+        side of zero; either makes the bound -inf. Any point that ``lower_bound``
+        accepts gives a valid bound, so the repair only chooses one, close to y so that
+        the bound stays close to the solver's dual value. In order:
+        - the minimum-norm step (``_pin``) that zeroes the free rows' r and puts the
+          wrong-signed ones ``_SAFE_MARGIN`` on the right side of zero, which is
+          enough when the signs that are off are few and independent;
+        - otherwise, when a dual-degenerate solution leaves many reduced costs at
+          noise level on either side of zero, the least 1-norm correction that satisfies
+          every sign condition as an inequality (``_correction_lp``), followed by the
+          same minimum-norm step on its active set (the free rows and the one-sided
+          rows it left at the margin, with the entries of λ it took to zero held
+          there) to remove HiGHS's tolerance.
+
+        Parameters
+        ----------
+         y : npt.NDArray[np.float64]
+            The dual point, of length m + p + k.
+
+        Returns
+        -------
+         y : npt.NDArray[np.float64]
+            The repaired point; λ ≥ 0 always holds, the sign conditions only if the
+            repair succeeded (``lower_bound`` checks them).
+
+        """
+        y = np.array(y, dtype=np.float64)
+        m = self.num_general_rows
+        y[:m] = np.maximum(y[:m], 0.0)
+        sign = self._signs()
+        if self.free.size == 0 and not np.any(sign * self.reduced_costs(y) < 0.0):
+            return y
+        D = self._stacked_rows()
+        rows = np.zeros(self.c.size, dtype=bool)
+        rows[self.free] = True
+        rows |= sign * self.reduced_costs(y) < 0.0
+        movable = np.ones(y.size, dtype=bool)
+        movable[:m] = y[:m] > 0.0
+        pinned = self._pin(y, D, rows, movable)
+        if np.isfinite(self.lower_bound(pinned)[0]):
+            return pinned
+        delta = self._correction_lp(y, D)
+        if delta is None:
+            return pinned
+        corrected = y + delta
+        corrected[:m] = np.maximum(corrected[:m], 0.0)
+        r = self.reduced_costs(corrected)
+        margin = _SAFE_MARGIN * self._scale(corrected)
+        rows = np.zeros(self.c.size, dtype=bool)
+        rows[self.free] = True
+        # A one-sided row the program left within its tolerance of the margin is
+        # active; the rest have room to spare.
+        rows |= (sign != 0.0) & (sign * r < margin + 1e-8 * self._scale(corrected))
+        movable = np.ones(y.size, dtype=bool)
+        movable[:m] = corrected[:m] > 0.0
+        polished = self._pin(corrected, D, rows, movable)
+        if np.isfinite(self.lower_bound(polished)[0]):
+            return polished
+        return corrected
+
+    def safe_bound(self, y: npt.NDArray[np.float64]) -> tuple[float, float]:
+        """Return ``lower_bound`` at the ``repair`` of y, -inf unless it is safe.
+
+        Parameters
+        ----------
+         y : npt.NDArray[np.float64]
+            The dual point, of length m + p + k, typically from ``dual_point``.
+
+        Returns
+        -------
+         bound : float
+            The bound; -inf when the repair left a sign wrong or a free coordinate's
+            residual above ``_SAFE_RESIDUAL``.
+         residual : float
+            The free coordinates' relative residual at the repaired point.
+
+        """
+        bound, residual = self.lower_bound(self.repair(y))
+        if residual > _SAFE_RESIDUAL:
+            return -np.inf, residual
         return bound, residual
 
     def dual_point(
@@ -1552,6 +1808,7 @@ def certify_unbounded(
     solver: Solver,
     result: SolveResult | None = None,
     error: BaseException | None = None,
+    dual: DualFeasibilityProblem | None = None,
 ) -> SolveResult | None:
     """Turn a doubtful solve into ``UNBOUNDED`` when the dual proves it.
 
@@ -1578,6 +1835,8 @@ def certify_unbounded(
      error : BaseException | None
         The solver's failure, when it raised (an ``OptimizationError``,
         ``NewtonStepError`` or ``BacktrackingLineSearchError``).
+     dual : DualFeasibilityProblem | None
+        The problem's dual feasibility system, when already built.
 
     Returns
     -------
@@ -1604,10 +1863,11 @@ def certify_unbounded(
     if any(isinstance(layer, SquaredNormConstraintLayer) for layer in problem.ineq):
         # A ball makes the feasible set compact: there is nothing to certify.
         return None
-    try:
-        dual = problem.make_dual_feasibility()
-    except ValueError:
-        return None
+    if dual is None:
+        try:
+            dual = problem.make_dual_feasibility()
+        except ValueError:
+            return None
     if result is not None and not _needs_dual_check(dual, result):
         return None
     base = result if result is not None else getattr(error, "result", None)
@@ -1669,4 +1929,71 @@ def certify_unbounded(
         n_iterations=0,
         objective=outcome,
         certificate=certificate,
+    )
+
+
+def attach_safe_bound(
+    problem: Problem,
+    result: SolveResult,
+    dual: DualFeasibilityProblem | None = None,
+) -> SolveResult:
+    """Return ``result`` with ``objective.safe_bound`` filled in, when it can be.
+
+    The solver's multipliers are mapped onto the dual feasibility system
+    (``DualFeasibilityProblem.dual_point``), repaired into a dual-feasible point
+    (``repair``) and turned into a bound (``lower_bound``), in the style of
+    Neumaier and Shcherbina: weak duality makes any dual-feasible point a lower bound,
+    however loosely the solve converged. ``problem`` is the minimization the solver
+    ran (``Problem.solve`` negates a maximization's outcome afterwards). A result
+    without an objective, without multipliers, or with a certificate (``UNBOUNDED``,
+    ``INFEASIBLE``) is returned unchanged, as is every result of a problem the dual
+    system does not read; so is any failure inside this function, which is advisory.
+
+    Parameters
+    ----------
+     problem : Problem
+        The problem as written, after the solver's result is restored from presolve.
+     result : SolveResult
+        The solver's result.
+     dual : DualFeasibilityProblem | None
+        The problem's dual feasibility system, when already built.
+
+    Returns
+    -------
+     result : SolveResult
+        The result, with ``safe_bound`` and ``safe_bound_residual`` set when computed.
+
+    """
+    from dataclasses import replace
+
+    from .result import SolveResult, SolveStatus
+
+    if not isinstance(cast("object", result), SolveResult):
+        return result
+    objective = result.objective
+    if (
+        objective is None
+        or result.duals is None
+        or problem.obj is None
+        or result.status in (SolveStatus.UNBOUNDED, SolveStatus.INFEASIBLE)
+    ):
+        return result
+    try:
+        if dual is None:
+            dual = problem.make_dual_feasibility()
+        y = dual.dual_point(
+            result.duals.inequality_multipliers,
+            result.duals.equality_multipliers,
+            result.solution,
+        )
+        if y is None or not np.all(np.isfinite(y)):
+            return result
+        bound, residual = dual.safe_bound(y)
+    except Exception:
+        return result
+    return replace(
+        result,
+        objective=replace(
+            objective, safe_bound=float(bound), safe_bound_residual=float(residual)
+        ),
     )

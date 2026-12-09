@@ -871,13 +871,33 @@ class ObjectiveOutcome:
         Bound on the achieved suboptimality, a nonnegative magnitude.
      dual_value : float | None
         Value of the Lagrangian dual at the solution, or ``None`` when the solver did
-        not compute one.
+        not compute one. It comes from approximate multipliers, so it is accurate to
+        the solve's tolerance but is not guaranteed to be a bound.
+     safe_bound : float | None
+        A bound on the optimal value that holds whatever the solve's tolerance: a lower
+        bound for a minimization, an upper bound for a maximization. ``Problem.solve``
+        computes it for linear programs, convex QPs and the QCQPs the dual check reads
+        (``cvxium.problems.unboundedness.attach_safe_bound``), from the solver's
+        multipliers after a small repair; -inf (+inf for a maximization) when no
+        repair made them dual feasible, ``None`` when it was not computed. It is valid
+        up to rounding in its own evaluation and the residual below.
+     safe_bound_residual : float | None
+        The largest relative reduced cost left on a coordinate without bounds,
+        |r_i| / (|c_i| + (|D|ᵀ |y|)_i), at the dual point y that gave ``safe_bound``,
+        with D the stacked constraint rows. A strict bound needs r_i = 0 there; with
+        r_i ≠ 0 the reported bound can exceed the optimal value by at most
+        Σ |r_i| |w*_i| over those coordinates at an optimal point w*. The repair drives
+        it to rounding level (about 1e-16), and ``safe_bound`` is -inf whenever it is
+        above 1e-9. 0 when there are no such coordinates; ``None`` with
+        ``safe_bound``.
 
     """
 
     value: float
     suboptimality: float
     dual_value: float | None = None
+    safe_bound: float | None = None
+    safe_bound_residual: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-ready dict.
@@ -885,13 +905,15 @@ class ObjectiveOutcome:
         Returns
         -------
          d : dict[str, Any]
-            The three fields.
+            The five fields.
 
         """
         return {
             "value": self.value,
             "suboptimality": self.suboptimality,
             "dual_value": self.dual_value,
+            "safe_bound": self.safe_bound,
+            "safe_bound_residual": self.safe_bound_residual,
         }
 
     @staticmethod
@@ -911,13 +933,16 @@ class ObjectiveOutcome:
         Raises
         ------
          KeyError
-            When an entry is missing.
+            When one of the first three entries is missing; the safe bound's two,
+            absent from dicts written before they existed, default to ``None``.
 
         """
         return ObjectiveOutcome(
             value=d["value"],
             suboptimality=d["suboptimality"],
             dual_value=d["dual_value"],
+            safe_bound=d.get("safe_bound"),
+            safe_bound_residual=d.get("safe_bound_residual"),
         )
 
     @property
@@ -946,20 +971,22 @@ class ObjectiveOutcome:
         The solvers only minimize; ``Problem.maximize(g)`` has them minimize -g, so
         ``value`` and ``dual_value`` describe that minimization. Negating both recovers
         the maximization view: ``value`` becomes g(x_star) and ``dual_value`` the
-        corresponding upper bound on g. ``suboptimality`` is a nonnegative magnitude and
-        does not depend on the sense, so it carries over unchanged, as does
-        ``duality_gap``.
+        corresponding upper bound on g, and ``safe_bound`` likewise. ``suboptimality``
+        is a nonnegative magnitude and does not depend on the sense, so it carries over
+        unchanged, as do ``duality_gap`` and ``safe_bound_residual``.
 
         Returns
         -------
          outcome : ObjectiveOutcome
-            The outcome with ``value`` and ``dual_value`` negated.
+            The outcome with ``value``, ``dual_value`` and ``safe_bound`` negated.
 
         """
         return ObjectiveOutcome(
             value=-self.value,
             suboptimality=self.suboptimality,
             dual_value=None if self.dual_value is None else -self.dual_value,
+            safe_bound=None if self.safe_bound is None else -self.safe_bound,
+            safe_bound_residual=self.safe_bound_residual,
         )
 
 

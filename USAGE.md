@@ -696,7 +696,9 @@ exactly when the problem has that structure:
   `UNBOUNDED`), `succeeded`, `message`, `n_iterations`.
 - With an objective: `objective_value`, `dual_value`, `suboptimality`
   (the duality-gap bound). A feasibility problem has none, and reading
-  them raises `NoObjectiveError`.
+  them raises `NoObjectiveError`. For linear and quadratic programs,
+  `objective.safe_bound` is also a guaranteed bound on the optimum
+  (section 5d).
 - With constraints: `equality_multipliers` (shape (p,)) and
   `inequality_multipliers`, one flat array stacked across the layers in
   order. Reading an absent one raises `NoDualsError`.
@@ -822,6 +824,32 @@ from cvxium import find_unbounded_ray
 diagnosis = find_unbounded_ray(ray)
 assert diagnosis.outcome == "unbounded"
 np.testing.assert_allclose(diagnosis.ray, [0.5, 0.5])  # scaled so c'd = -1
+```
+
+`dual_value` comes from the solver's approximate multipliers, so it is
+accurate only to the solve's tolerance and can land on the wrong side
+of the optimum. For the same programs `problem.solve` also reports
+`result.objective.safe_bound`, a bound that holds whatever the
+tolerance (lower for a minimization, upper for a maximization). It
+repairs the multipliers into an exactly dual-feasible point: a
+least-squares step, or a small linear program when the solution is
+dual degenerate. Weak duality then makes that point's dual value a
+bound. The bound is `-inf` when no repair succeeds, as for a problem
+that is in fact unbounded. `objective.safe_bound_residual` reports what
+is left on coordinates without bounds, where exact cancellation is
+needed (at rounding level after the repair). Pass `safe_bound=False`
+to skip it.
+
+```python
+lp = Problem.minimize(LinearObjective(np.array([1.0, 2.0]))).subject_to(
+    ineq=[
+        BoundsConstraintLayer(lb=np.zeros(2)),
+        LinearInequalityConstraintLayer(-np.ones((1, 2)), cu=-np.ones(1)),
+    ]
+)
+lp_result = lp.solve(solver=BarrierSolver())
+assert lp_result.objective.safe_bound <= 1.0  # the optimum, at w = (1, 0)
+assert lp_result.objective.safe_bound > 1.0 - 1e-6
 ```
 
 ## 6. Initialize the barrier parameter to match the problem
