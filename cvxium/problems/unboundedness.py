@@ -314,10 +314,12 @@ def _quadratic_form(
         return DiagonalSystem(np.full(M, 2.0)), np.zeros(M), -layer.phi
     if isinstance(layer, ObjectiveConstraintLayer):
         objective = layer._f
+        # Classify first: the origin need not lie in a general objective's domain.
+        curvature = _objective_hessian(objective, M)
         origin = np.zeros(M)
         q = np.asarray(objective.gradient(origin), dtype=np.float64).ravel()
         offset = float(objective.evaluate(origin)) - layer._phi
-        return _objective_hessian(objective, M), q, offset
+        return curvature, q, offset
     return None
 
 
@@ -561,9 +563,12 @@ class DualFeasibilityProblem:
             raise ValueError("make_dual_feasibility needs an objective; got None.")
         M = problem.dimension
         origin = np.zeros(M)
+        # Classify before evaluating: the origin need not lie in a general objective's
+        # domain (KL divergence takes log w), and Problem.solve builds this system
+        # after every solve for its safe bound.
+        hessian = _objective_hessian(obj, M)
         c = np.asarray(obj.gradient(origin), dtype=np.float64).ravel()
         constant = float(obj.evaluate(origin))
-        hessian = _objective_hessian(obj, M)
         if hessian is None:
             P_mat = scipy.sparse.csr_matrix((M, M))
             F = scipy.sparse.csr_matrix((M, 0))

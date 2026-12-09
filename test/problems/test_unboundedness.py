@@ -23,7 +23,11 @@ from cvxium.problems.linear_constraints import (
     EqualityConstraintLayer,
     LinearInequalityConstraintLayer,
 )
-from cvxium.problems.objective import LinearObjective, QuadraticObjective
+from cvxium.problems.objective import (
+    LinearObjective,
+    Objective,
+    QuadraticObjective,
+)
 from cvxium.problems.problem import Problem
 from cvxium.problems.quadratic_constraints import (
     NormConstraintLayer,
@@ -743,3 +747,59 @@ class InSolverRayTest(unittest.TestCase):
         self.assertIsNotNone(_BarrierAdapter(problem).recession_ray(x_c, d))
         curved, *_ = _dense_low_rank_qp(shift=1e-6)
         self.assertIsNone(_BarrierAdapter(curved).recession_ray(x_c, d))
+
+
+class _PositiveDomainObjective(Objective):
+    """f0(w) = -sum log w, which refuses to be evaluated off its domain w > 0."""
+
+    def __init__(self, dimension: int) -> None:
+        self._dimension = dimension
+
+    @property
+    def dimension(self) -> int:
+        return self._dimension
+
+    def evaluate(self, w: npt.NDArray[np.float64]) -> float:
+        if np.any(w <= 0.0):
+            raise AssertionError("evaluated off the domain")
+        return float(-np.sum(np.log(w)))
+
+    def gradient(self, w: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        if np.any(w <= 0.0):
+            raise AssertionError("gradient taken off the domain")
+        return np.asarray(-1.0 / w)
+
+    def hessian_multiply(
+        self, w: npt.NDArray[np.float64], v: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        return np.asarray(v / np.square(w))
+
+    def hessian_contribution(self, w: npt.NDArray[np.float64]) -> MatrixSystem:
+        return DiagonalSystem(1.0 / np.square(w))
+
+
+class GeneralObjectiveDomainTest(unittest.TestCase):
+    """The dual check declines a general objective without touching the origin.
+
+    Problem.solve builds the dual system after every solve for its safe bound. An
+    objective whose domain excludes the origin (KL divergence, log barrier) must be
+    declined before it is evaluated there: PyRake's KL calibrations otherwise warned
+    on log(0) at every solve.
+    """
+
+    def test_objective_is_declined_before_evaluation(self) -> None:
+        problem = Problem.minimize(_PositiveDomainObjective(3)).subject_to(
+            ineq=[BoundsConstraintLayer(lb=np.zeros(3), ub=np.ones(3))],
+        )
+        with self.assertRaises(ValueError):
+            problem.make_dual_feasibility()
+
+    def test_objective_constraint_is_declined_before_evaluation(self) -> None:
+        problem = Problem.minimize(LinearObjective(np.ones(3))).subject_to(
+            ineq=[
+                BoundsConstraintLayer(lb=np.zeros(3), ub=np.ones(3)),
+                ObjectiveConstraintLayer(_PositiveDomainObjective(3), 10.0),
+            ],
+        )
+        with self.assertRaises(ValueError):
+            problem.make_dual_feasibility()
