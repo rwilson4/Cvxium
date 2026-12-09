@@ -186,6 +186,47 @@ def _certified_gap(
     return max(0.0, surrogate), True
 
 
+# Relative rounding allowance in the barrier's gap tests: the certified gap is a
+# difference of a primal and a dual value, each accumulated over sums of terms, so
+# it carries rounding of a few eps times their magnitude.
+_GAP_ROUNDING: float = 64.0 * sys.float_info.epsilon
+
+
+def _gap_within(
+    gap: float, threshold: float, objective_value: float, dual_value: float
+) -> bool:
+    r"""Whether a duality gap meets a threshold, allowing for rounding.
+
+    The barrier schedule plans its last step to land exactly on m / t = ε, and at
+    that step the certified gap f0(x) - g(λ) equals m / t up to rounding (B&V
+    11.2.2). A strict test gap ≤ ε then passes or fails by the sign of an error
+    of order eps (|f0| + |g|), so the test allows that much:
+       gap ≤ threshold + 64 eps (|f0(x)| + |g(λ)|),
+    with |g| omitted when no dual is certified (g = -inf).
+
+    Parameters
+    ----------
+     gap : float
+        The duality gap, nonnegative.
+     threshold : float
+        The tolerance times the gap scale S.
+     objective_value : float
+        f0 at the best primal, the upper bound in the gap.
+     dual_value : float
+        The best dual value, the lower bound in the gap, or -inf.
+
+    Returns
+    -------
+     within : bool
+        True when the gap meets the threshold up to rounding.
+
+    """
+    magnitude = abs(objective_value)
+    if math.isfinite(dual_value):
+        magnitude += abs(dual_value)
+    return gap <= threshold + _GAP_ROUNDING * magnitude
+
+
 # Relative margin a Phase I dual value must clear to certify infeasibility.
 # Rounding in a dual value is about eps times the Lagrangian's magnitude, so a
 # value a hair above zero carries no information about its sign (issue #70).
@@ -1214,10 +1255,12 @@ class BaseInteriorPointMethodSolver(Optimizer):
                 best_bounds_gap = max(
                     0.0, best_primal.objective_value - best_dual.dual_value
                 )
-                if (
-                    best_bounds_gap
-                    <= self.settings.outer.tolerance
-                    * self._gap_scale_at(best_primal.solution)
+                if _gap_within(
+                    best_bounds_gap,
+                    self.settings.outer.tolerance
+                    * self._gap_scale_at(best_primal.solution),
+                    best_primal.objective_value,
+                    best_dual.dual_value,
                 ):
                     self.settings.trace.on_converged(nit + 1, best_bounds_gap)
                     break
@@ -1680,13 +1723,14 @@ class BaseInteriorPointMethodSolver(Optimizer):
         # failed the hard requirement.
         outer = self.settings.outer
         scale = self._gap_scale_at(best_primal.solution)
-        if gap <= outer.tolerance * scale:
+        p_val, d_val = best_primal.objective_value, best_dual.dual_value
+        if _gap_within(gap, outer.tolerance * scale, p_val, d_val):
             status: Literal[0, 1, 2] = 0
             message = (
                 "Interior Point Method converged to the desired tolerance "
                 f"(duality gap {gap:.3g}, {basis})."
             )
-        elif gap <= outer.tolerance_soft * scale:
+        elif _gap_within(gap, outer.tolerance_soft * scale, p_val, d_val):
             status = 1
             message = (
                 "Interior Point Method reached an acceptable tolerance "

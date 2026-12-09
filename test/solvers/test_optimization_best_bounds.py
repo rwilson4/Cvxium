@@ -38,6 +38,7 @@ from cvxium.solvers.barrier_solver import (
 from cvxium.solvers.optimization import (
     _CenteringOutcome,
     _certified_gap,
+    _gap_within,
 )
 from cvxium.solvers.settings import (
     OptimizationSettings,
@@ -350,3 +351,26 @@ class CertifiedGapTest(unittest.TestCase):
         self.assertEqual(_certified_gap(5.0, 5.0 + 1e-12, 1e-9), (0.0, False))
         self.assertEqual(_certified_gap(5.0, float("-inf"), 1e-9), (1e-9, True))
         self.assertEqual(_certified_gap(5.0, float("nan"), 2e-9), (2e-9, True))
+
+
+class GapWithinTest(unittest.TestCase):
+    """The gap tests allow rounding in the certified gap.
+
+    The schedule lands its last step on m / t = ε exactly, where the certified gap
+    is ε up to rounding. PyRake's max-weight rake (p* = 0.0507) certified a gap of
+    1e-6 + 8.4e-17 and reported ACCEPTABLE rather than OPTIMAL.
+    """
+
+    def test_a_gap_over_by_rounding_meets_the_tolerance(self) -> None:
+        p_star = 0.05074944034524647
+        gap = 1e-6 + 8.4e-17
+        self.assertTrue(_gap_within(gap, 1e-6, p_star, p_star - gap))
+
+    def test_a_gap_over_by_more_than_rounding_misses_it(self) -> None:
+        self.assertFalse(_gap_within(1e-6 * (1.0 + 1e-7), 1e-6, 0.05, 0.05 - 1e-6))
+        # The allowance grows with the bounds' size, not without limit.
+        self.assertFalse(_gap_within(2e-6, 1e-6, 1e3, 1e3 - 2e-6))
+
+    def test_an_uncertified_dual_counts_only_the_primal(self) -> None:
+        self.assertTrue(_gap_within(1e-6 + 1e-17, 1e-6, 0.05, float("-inf")))
+        self.assertFalse(_gap_within(1e-6 + 1e-12, 1e-6, 0.05, float("-inf")))
