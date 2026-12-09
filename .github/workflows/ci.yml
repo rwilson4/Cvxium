@@ -63,4 +63,14 @@ jobs:
       run: uv run python -m mypy
 
     - name: Run tests with pytest
+      env:
+        CVXIUM_PERF_BASELINE_WRITE: '1'
+        CVXIUM_PERF_BASELINE_OUT: ${{ github.workspace }}/fresh_baseline.json
       run: uv run python -m pytest --verbose -m "${{ matrix.marker }}"
+
+    - name: Upload the fresh baseline
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: perf-baseline-${{ matrix.suite }}
+        path: fresh_baseline.json
