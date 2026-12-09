@@ -26,6 +26,7 @@ from cvxium.problems.linear_constraints import (
 )
 from cvxium.problems.objective import (
     LinearObjective,
+    Objective,
     QuadraticObjective,
 )
 from cvxium.problems.problem import Problem
@@ -2172,3 +2173,113 @@ class RayWatchGateTest(unittest.TestCase):
         big = np.full(4, 10.0)
         self.assertEqual(_ray_steps(2, big, big), 3)
         self.assertEqual(_ray_steps(2, big, 0.1 * big), 0)
+
+
+class _HuberObjective(Objective):
+    r"""PyRake's Huber distance to 1, (1 / M) Σᵢ h(wᵢ - 1).
+
+    h(d) = d² for |d| ≤ δ and δ (2 |d| - δ) beyond, so the Hessian is 2 / M inside
+    the band and zero outside: a nonlinear objective whose dual residual is not
+    affine along a Newton step.
+    """
+
+    def __init__(self, dimension: int, delta: float = 0.1) -> None:
+        self._dimension = dimension
+        self.delta = delta
+
+    @property
+    def dimension(self) -> int:
+        return self._dimension
+
+    def evaluate(self, w: npt.NDArray[np.float64]) -> float:
+        d = w - 1.0
+        h = np.where(
+            np.abs(d) <= self.delta,
+            np.square(d),
+            self.delta * (2.0 * np.abs(d) - self.delta),
+        )
+        return float(np.sum(h)) / self._dimension
+
+    def gradient(self, w: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        d = w - 1.0
+        g = np.where(np.abs(d) <= self.delta, 2.0 * d, 2.0 * self.delta * np.sign(d))
+        return np.asarray(g / self._dimension, dtype=np.float64)
+
+    def hessian_contribution(self, w: npt.NDArray[np.float64]) -> MatrixSystem:
+        inside = np.abs(w - 1.0) <= self.delta
+        return DiagonalSystem(np.where(inside, 2.0 / self._dimension, 0.0))
+
+
+class WarmStartOnABoundTest(unittest.TestCase):
+    """A start on a row's boundary does not collapse the starting duals (#142).
+
+    PyRake's frontier sweeps warm-start each solve from the last, which can leave a
+    row at -f = 4e-17. When λ = 1 is badly scaled, the start rescales the barrier's
+    centering direction -1 / f; that row's 1 / s set the scale, every other λ fell
+    near 1e-15 against a dual residual of 0.1, and solves took hundreds of
+    iterations or hit the cap. Such a start now falls back to a uniform λ.
+    """
+
+    M: int = 400
+
+    def _problem(self) -> Problem:
+        M = self.M
+        v = np.random.default_rng(0).uniform(0.0, 2.0, M)
+        # (1 / M) ‖w - v‖² up to a constant: ‖∇f0‖ is small against ‖G^T 1‖ = √M,
+        # so the start rescales.
+        return Problem(
+            obj=QuadraticObjective(
+                c=-(2.0 / M) * v,
+                hessian_contribution=DiagonalSystem(np.full(M, 2.0 / M)),
+            ),
+            ineq=[BoundsConstraintLayer(lb=np.zeros(M))],
+            eq=EqualityConstraintLayer(A=np.ones((1, M)) / M, b=np.ones(1)),
+        )
+
+    def _start(self) -> npt.NDArray[np.float64]:
+        x0 = np.ones(self.M)
+        x0[0] = 1e-16
+        x0[1] += 1.0 - 1e-16
+        return x0
+
+    def test_the_start_falls_back_to_the_uniform_scale(self) -> None:
+        problem, x0 = self._problem(), self._start()
+        lmbda = PrimalDualSolver._central_path_duals(problem, x0)
+        # The centered start would put every other row near 1e-17; the uniform start
+        # matches magnitudes, ‖G^T λ‖ = ‖∇f0‖, with ‖G^T 1‖ = √M for the bounds.
+        gradient = none_throws(problem.obj).gradient(x0)
+        uniform = float(np.linalg.norm(gradient)) / np.sqrt(self.M)
+        np.testing.assert_allclose(lmbda, uniform, rtol=1e-12)
+
+    def test_the_solve_takes_a_handful_of_iterations(self) -> None:
+        # 40 iterations with the collapsed start.
+        result = PrimalDualSolver().solve(self._problem(), self._start())
+        self.assertIs(result.status, SolveStatus.OPTIMAL, result.message)
+        self.assertLessEqual(result.n_iterations, 15)
+
+
+class NonlinearDualResidualTest(unittest.TestCase):
+    """A Mehrotra step must cut the dual residual on a nonlinear objective (#142).
+
+    The step's safeguard tested only the surrogate gap η. On PyRake's Huber rakes the
+    dual residual is not affine along the step, and accepted steps held ‖r_dual‖ near
+    1e-2, some raising it fivefold, while η fell.
+    """
+
+    @parameterized.expand([(1,), (2,), (3,)])
+    def test_a_huber_rake_converges(self, seed: int) -> None:
+        # Without the test: 125 and 72 iterations, and seed 3 hit MAX_ITERATIONS.
+        M, p = 100, 20
+        rng = np.random.default_rng(seed)
+        X = rng.standard_normal((M, p))
+        mu = X.T @ rng.uniform(0.5, 2.0, size=M) / M
+        problem = Problem(
+            obj=_HuberObjective(M),
+            ineq=[BoundsConstraintLayer(lb=np.zeros(M))],
+            eq=EqualityConstraintLayer(A=X.T / M, b=mu),
+        )
+
+        result = PrimalDualSolver().solve(problem, np.ones(M))
+
+        self.assertIs(result.status, SolveStatus.OPTIMAL, result.message)
+        self.assertLessEqual(result.n_iterations, 45)

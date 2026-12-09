@@ -1146,6 +1146,15 @@
     8,
     7
   ],
+  "test.solvers.test_primal_dual_solver.NonlinearDualResidualTest.test_a_huber_rake_converges_0": [
+    30
+  ],
+  "test.solvers.test_primal_dual_solver.NonlinearDualResidualTest.test_a_huber_rake_converges_1": [
+    20
+  ],
+  "test.solvers.test_primal_dual_solver.NonlinearDualResidualTest.test_a_huber_rake_converges_2": [
+    23
+  ],
   "test.solvers.test_primal_dual_solver.PdResultDiagnosticsAndPlotsTest.test_equality_residual_histories_populated": [
     6
   ],
@@ -1257,6 +1266,9 @@
   ],
   "test.solvers.test_primal_dual_solver.RayWatchGateTest.test_bounded_solve_never_checks_for_a_ray": [
     11
+  ],
+  "test.solvers.test_primal_dual_solver.WarmStartOnABoundTest.test_the_solve_takes_a_handful_of_iterations": [
+    8
   ],
   "test.solvers.test_scale_invariance.LargeEqualityDataTest.test_solves_00_barrier_seed_1_warm": [
     63
