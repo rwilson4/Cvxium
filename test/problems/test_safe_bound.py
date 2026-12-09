@@ -153,7 +153,11 @@ class SafeBoundTest(unittest.TestCase):
         self.assertLessEqual(bound, -optimum + 1e-4)
 
     def test_dual_value_above_the_optimum_is_corrected(self) -> None:
-        # The example of issue #127: HSD's dual value lies above its own objective.
+        # The example of issue #127: with OpenBLAS, HSD's dual value lies above the
+        # optimum, so it bounds nothing. Which side it lands on is a matter of
+        # rounding (with Accelerate it lands 1e-7 below), but the safe bound comes
+        # from the repaired multipliers, not the dual value, and must be valid and
+        # tight on either side.
         rng = np.random.default_rng(2)
         G = rng.standard_normal((40, 10))
         h = G @ rng.standard_normal(10) + rng.random(40)
@@ -167,8 +171,9 @@ class SafeBoundTest(unittest.TestCase):
             ).fun
         )
         outcome = none_throws(problem.solve(solver=HsdSolver()).objective)
-        self.assertGreater(none_throws(outcome.dual_value), optimum)
-        self.assertLessEqual(none_throws(outcome.safe_bound), optimum + 1e-12)
+        safe_bound = none_throws(outcome.safe_bound)
+        self.assertLessEqual(safe_bound, optimum + 1e-12 * max(1.0, abs(optimum)))
+        self.assertGreaterEqual(safe_bound, optimum - 1e-4 * max(1.0, abs(optimum)))
 
     def test_weakly_unbounded_program_has_no_finite_bound(self) -> None:
         # The other example of issue #127: without the dual check HSD calls this
