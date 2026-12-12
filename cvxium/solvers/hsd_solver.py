@@ -79,6 +79,7 @@ if TYPE_CHECKING:
         OnInfeasible,
         Problem,
     )
+    from .admm_warm_start import AdmmSettings, AdmmWarmStart
 
 
 class HsdSolver(Solver):
@@ -123,6 +124,17 @@ class HsdSolver(Solver):
         and the dense ``_HsdEmbedding`` otherwise. A subclass can override ``residuals`` and
         ``kkt_solve`` with a structure-exploiting kernel, as
         ``second_order_cone_programs`` does.
+     warm_start : Literal["admm"] | None
+        Experimental. ``"admm"`` starts the sparse nonnegative-orthant embedding from
+        a path-following ADMM point (``admm_warm_start``, after Aslani et al., 2026)
+        instead of the canonical one: x = w, y, s, τ = 1, κ = μ with w ∘ s = μ e.
+        Other embeddings ignore it. ``None`` (the default) keeps the canonical start.
+        On RadOptLIB rt-qp-0062 it saved at most 5 of 23 iterations and was slower
+        end to end in every setting tried, since an ADMM iteration there costs about
+        a thirtieth of an interior-point one.
+     admm_settings : AdmmSettings | None
+        The ADMM knobs (``admm_warm_start.AdmmSettings``); ``None`` uses the
+        defaults. Read only with ``warm_start="admm"``.
 
     """
 
@@ -131,6 +143,8 @@ class HsdSolver(Solver):
         cones: list[Cone] | OptimizationSettings | None = None,
         settings: OptimizationSettings | None = None,
         embedding_class: type[_HsdEmbedding] | None = None,
+        warm_start: Literal["admm"] | None = None,
+        admm_settings: AdmmSettings | None = None,
     ) -> None:
         # ``HsdSolver(settings)`` reads like the other solvers' constructors.
         if isinstance(cones, OptimizationSettings):
@@ -140,6 +154,12 @@ class HsdSolver(Solver):
         super().__init__(settings=settings)
         self._cones: list[Cone] | None = None if cones is None else list(cones)
         self._embedding_class: type[_HsdEmbedding] | None = embedding_class
+        if warm_start not in (None, "admm"):
+            raise ValueError(f"Unknown warm_start {warm_start!r}; use None or 'admm'.")
+        self._warm_start: Literal["admm"] | None = warm_start
+        self._admm_settings: AdmmSettings | None = admm_settings
+        self.last_warm_start: AdmmWarmStart | None = None
+        """The ADMM warm start of the latest solve, or ``None`` without one."""
 
     def _choose_embedding_class(
         self,
@@ -338,6 +358,9 @@ class HsdSolver(Solver):
             else embedding_class(problem=problem, cones=cones, quadratic=quadratic)
         )
         embedding.initial_iterate()
+        self.last_warm_start = None
+        if self._warm_start == "admm":
+            self._admm_warm_start(embedding)
 
         # OptimizationSettings has no outer-iteration cap; use a generous
         # hardcoded ceiling. The Mehrotra predictor-corrector typically needs
@@ -384,6 +407,32 @@ class HsdSolver(Solver):
             gap_history=gap_history,
             soft_tol=settings.outer.tolerance_soft,
         )
+
+    def _admm_warm_start(self, embedding: _HsdEmbedding) -> None:
+        """Move the embedding's iterate to a path-following ADMM warm start.
+
+        Runs ``admm_warm_start.path_following_admm`` on the embedding's standard
+        form and starts the embedding at x = w, y, s, τ = 1, κ = μ, where w ∘ s = μ e.
+        Only the sparse nonnegative-orthant embedding supports it; other embeddings
+        keep the canonical start.
+
+        Parameters
+        ----------
+         embedding : _HsdEmbedding
+            The embedding, at its canonical start; moved in place.
+
+        """
+        # Imported lazily: ``sparse_hsd`` subclasses ``_HsdEmbedding``.
+        from .admm_warm_start import path_following_admm
+        from .sparse_hsd import _SparseNonnegHsdEmbedding
+
+        if not isinstance(embedding, _SparseNonnegHsdEmbedding):
+            return
+        warm = path_following_admm(embedding, self._admm_settings)
+        if not (np.all(np.isfinite(warm.x)) and np.all(np.isfinite(warm.y))):
+            return
+        embedding.restore((warm.x, warm.y, 1.0, warm.s, warm.mu))
+        self.last_warm_start = warm
 
     def _run_iteration_loop(
         self,

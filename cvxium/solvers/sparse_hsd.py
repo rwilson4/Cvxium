@@ -1902,6 +1902,86 @@ class _SparseNonnegHsdEmbedding(_HsdEmbedding):
             )
         return delta_y, delta_tau
 
+    def admm_x_solver(self, rho: npt.NDArray[np.float64]) -> Callable[
+        [npt.NDArray[np.float64], npt.NDArray[np.float64]],
+        tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+    ]:
+        """Factor the ADMM x-update system and return a refined solver for it.
+
+        The system, for the path-following ADMM warm start (``admm_warm_start``), is
+           (P + diag(ρ)) x - A^T z = f,   A x = e,
+        the reduced interior-point system with W^2 = diag(1 / ρ), so it is factored by
+        the same ``_NormalEquations`` (or, without equality rows, the same
+        ``_QuadraticWeight``) as the Newton steps. Each solve is refined against the
+        true system, as ``_iterate_factors_quadratic`` refines its second solve.
+
+        Parameters
+        ----------
+         rho : npt.NDArray[np.float64]
+            The ADMM penalties, one per column, positive.
+
+        Returns
+        -------
+         solve : Callable
+            Maps (f, e) to (x, z).
+
+        Raises
+        ------
+         np.linalg.LinAlgError
+            Propagated from the factorization.
+
+        """
+        d = 1.0 / rho
+        A, P = self._A, self._P
+        p = self._num_eq
+        if p == 0:
+            if P is None:
+                return lambda f, e: (f / rho, np.zeros(0))
+            assert self._support is not None
+            weight = _QuadraticWeight(P, self._support, d)
+            return lambda f, e: (weight.solve(f), np.zeros(0))
+        normal = _NormalEquations(self._structure, A, d, self._rest_quadratic)
+
+        def raw(
+            f: npt.NDArray[np.float64], e: npt.NDArray[np.float64]
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+            if P is not None:
+                return normal.augmented_solve(f, e)
+            z = normal.approx_solve(e - np.asarray(A @ (d * f)).ravel())
+            return d * (np.asarray(A.T @ z).ravel() + f), z
+
+        def residual(
+            x: npt.NDArray[np.float64],
+            z: npt.NDArray[np.float64],
+            f: npt.NDArray[np.float64],
+            e: npt.NDArray[np.float64],
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], float]:
+            Kx = rho * x
+            if P is not None:
+                Kx = Kx + np.asarray(P @ x).ravel()
+            r_f = f - (Kx - np.asarray(A.T @ z).ravel())
+            r_e = e - np.asarray(A @ x).ravel()
+            return r_f, r_e, float(np.linalg.norm(r_f) + np.linalg.norm(r_e))
+
+        def solve(
+            f: npt.NDArray[np.float64], e: npt.NDArray[np.float64]
+        ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+            x, z = raw(f, e)
+            r_f, r_e, best = residual(x, z, f, e)
+            scale = float(np.linalg.norm(f) + np.linalg.norm(e))
+            for _ in range(REFINEMENT_STEPS):
+                if best <= 1e-10 * max(scale, 1e-300):
+                    break
+                cx, cz = raw(r_f, r_e)
+                cand_x, cand_z = x + cx, z + cz
+                cand_f, cand_e, cand = residual(cand_x, cand_z, f, e)
+                if not cand < best:
+                    break
+                x, z, r_f, r_e, best = cand_x, cand_z, cand_f, cand_e, cand
+            return x, z
+
+        return solve
+
     def kkt_solve(
         self,
         rhs_p: npt.NDArray[np.float64],
